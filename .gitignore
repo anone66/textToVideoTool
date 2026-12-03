@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/nuitka_build/
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

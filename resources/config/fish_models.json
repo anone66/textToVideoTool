@@ -1,0 +1,65 @@
+{
+  "default_model": "s3-pro-free",
+  "models": [
+    {
+      "id": "s3-pro-free",
+      "label": "S3 Pro 免费版 (推荐默认)",
+      "price_per_m_bytes_usd": 0.0,
+      "is_free": true,
+      "supports_scoped_tags": true,
+      "supports_natural_direction": true,
+      "allowed_latencies": ["normal", "balanced"],
+      "default_concurrency": 2,
+      "default_min_interval_ms": 300,
+      "notes": "与 s3-pro 同模型，免费使用，受合理使用限流约束，不支持 latency=low。"
+    },
+    {
+      "id": "s3-pro",
+      "label": "S3 Pro 正式版 ($15/百万字节)",
+      "price_per_m_bytes_usd": 15.0,
+      "is_free": false,
+      "supports_scoped_tags": true,
+      "supports_natural_direction": true,
+      "allowed_latencies": ["normal", "balanced", "low"],
+      "default_concurrency": 4,
+      "default_min_interval_ms": 50,
+      "notes": "官方推荐生产模型，音质与发音稳定。"
+    },
+    {
+      "id": "drama-3",
+      "label": "Drama 3 演绎版 ($50/百万字节)",
+      "price_per_m_bytes_usd": 50.0,
+      "is_free": false,
+      "supports_scoped_tags": true,
+      "supports_natural_direction": true,
+      "allowed_latencies": ["normal", "balanced"],
+      "default_concurrency": 4,
+      "default_min_interval_ms": 50,
+      "notes": "面向戏剧演绎，中文自然语言指令表现力最强。"
+    },
+    {
+      "id": "s2.1-pro",
+      "label": "S2.1 Pro ($15/百万字节)",
+      "price_per_m_bytes_usd": 15.0,
+      "is_free": false,
+      "supports_scoped_tags": false,
+      "supports_natural_direction": true,
+      "allowed_latencies": ["normal", "balanced"],
+      "default_concurrency": 4,
+      "default_min_interval_ms": 50,
+      "notes": "上一代模型，不支持成对作用域标签（渲染器自动降级）。"
+    },
+    {
+      "id": "s2-pro",
+      "label": "S2 Pro ($15/百万字节)",
+      "price_per_m_bytes_usd": 15.0,
+      "is_free": false,
+      "supports_scoped_tags": false,
+      "supports_natural_direction": true,
+      "allowed_latencies": ["normal", "balanced"],
+      "default_concurrency": 4,
+      "default_min_interval_ms": 50,
+      "notes": "S2 初代模型，不支持成对作用域标签（渲染器自动降级）。"
+    }
+  ]
+}

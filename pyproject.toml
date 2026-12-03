@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "novelvoice-studio"
+version = "0.1.0"
+description = "NovelVoice Studio - 简体中文小说章节有声化桌面工具（DeepSeek + Fish Audio）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6-Essentials>=6.8.0",
+    "PySide6-Addons>=6.8.0",
+    "httpx[socks]>=0.27.0",
+    "pydantic>=2.9.0",
+    "charset-normalizer>=3.3.0",
+    "pypinyin>=0.53.0",
+    "mutagen>=1.47.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+build = [
+    "nuitka>=2.5.0",
+    "ordered-set>=4.1.0",
+    "zstandard>=0.23.0",
+]
+
+[project.scripts]
+novelvoice = "novelvoice.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/novelvoice"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

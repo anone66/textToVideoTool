@@ -1,0 +1,377 @@
+"""Chrome 风格居中单列设置页：工作流模式、DeepSeek/LLM、Fish Audio、音频导出、代理与浅/深主题。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from novelvoice.core.models import WorkflowMode
+from novelvoice.ui.context import AppContext
+from novelvoice.ui.theme.tokens import LIGHT_TOKENS, M3Tokens
+from novelvoice.ui.widgets.m3_widgets import M3Button, M3Card, M3Chip
+
+
+class SettingsPage(QWidget):
+    theme_changed = Signal(str)
+    settings_saved = Signal()
+    notify_requested = Signal(str)
+
+    def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.ctx = ctx
+        self._tokens = LIGHT_TOKENS
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll_host = QWidget()
+        scroll_host.setAutoFillBackground(False)
+        scroll_host.setObjectName("ScrollCanvas")
+        center_row = QHBoxLayout(scroll_host)
+        center_row.setContentsMargins(24, 20, 24, 28)
+
+        col = QVBoxLayout()
+        col.setSpacing(16)
+        col_wrap = QWidget()
+        col_wrap.setMaximumWidth(780)
+        col_wrap.setLayout(col)
+
+        center_row.addStretch()
+        center_row.addWidget(col_wrap, 1)
+        center_row.addStretch()
+
+        # 顶栏
+        head = QHBoxLayout()
+        title = QLabel("设置")
+        title.setObjectName("PageTitle")
+        self._save_btn = M3Button("保存全部设置", variant="filled", icon_name="check")
+        self._save_btn.clicked.connect(self._save_all)
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(self._save_btn)
+        col.addLayout(head)
+
+        # 1. 工作流与外观卡
+        general_card = M3Card(padding=18)
+        g_title = QLabel("工作流与界面外观")
+        g_title.setObjectName("SectionTitle")
+        general_card.body_layout.addWidget(g_title)
+        g_form = QFormLayout()
+        g_form.setSpacing(10)
+
+        self._wf_combo = QComboBox()
+        self._wf_combo.addItem("全自动模式（导入后一键完成标注、选角、合成与混音导出）", WorkflowMode.AUTO.value)
+        self._wf_combo.addItem("审校模式（LLM 标注后停在剧本页等待人工确认再合成）", WorkflowMode.REVIEW.value)
+
+        self._theme_combo = QComboBox()
+        self._theme_combo.addItem("浅色主题（Google Material 3 默认）", "light")
+        self._theme_combo.addItem("深色主题（Material 3 Dark）", "dark")
+
+        self._density_combo = QComboBox()
+        self._density_combo.addItem("低（仅关键转折加情绪）", "low")
+        self._density_combo.addItem("中（推荐默认：旁白平稳、台词适度演绎）", "medium")
+        self._density_combo.addItem("高（精细刻画情绪、停顿与重音）", "high")
+
+        g_form.addRow("默认工作流模式：", self._wf_combo)
+        g_form.addRow("界面主题：", self._theme_combo)
+        g_form.addRow("LLM 标注密度：", self._density_combo)
+        general_card.body_layout.addLayout(g_form)
+        col.addWidget(general_card)
+
+        # 2. DeepSeek / LLM 配置卡
+        llm_card = M3Card(padding=18)
+        llm_head = QHBoxLayout()
+        llm_t = QLabel("文本标注大模型（默认 DeepSeek，兼容 OpenAI 协议）")
+        llm_t.setObjectName("SectionTitle")
+        self._test_llm_btn = M3Button("测试连接", variant="outlined")
+        self._test_llm_btn.clicked.connect(self._test_llm)
+        llm_head.addWidget(llm_t)
+        llm_head.addStretch()
+        llm_head.addWidget(self._test_llm_btn)
+        llm_card.body_layout.addLayout(llm_head)
+
+        llm_form = QFormLayout()
+        llm_form.setSpacing(10)
+        self._preset_combo = QComboBox()
+        for preset in ctx.catalog.llm_presets:
+            self._preset_combo.addItem(preset["name"], preset["id"])
+        self._preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+
+        self._llm_base_edit = QLineEdit()
+        self._llm_model_combo = QComboBox()
+        self._llm_model_combo.setEditable(True)
+        self._llm_key_edit = QLineEdit()
+        self._llm_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._llm_key_edit.setPlaceholderText("输入 DeepSeek 或对应服务商 API Key（DPAPI 加密保存）")
+        self._llm_temp_spin = QDoubleSpinBox()
+        self._llm_temp_spin.setRange(0.0, 1.5)
+        self._llm_temp_spin.setSingleStep(0.1)
+        self._llm_json_cb = QCheckBox("启用 JSON Mode（推荐，DeepSeek 支持）")
+
+        llm_form.addRow("服务商预设：", self._preset_combo)
+        llm_form.addRow("API Base URL：", self._llm_base_edit)
+        llm_form.addRow("模型名称：", self._llm_model_combo)
+        llm_form.addRow("API Key：", self._llm_key_edit)
+        llm_form.addRow("Temperature：", self._llm_temp_spin)
+        llm_form.addRow("", self._llm_json_cb)
+        llm_card.body_layout.addLayout(llm_form)
+        self._llm_test_chip = M3Chip("未测试", "neutral")
+        llm_card.body_layout.addWidget(self._llm_test_chip, 0, Qt.AlignmentFlag.AlignLeft)
+        col.addWidget(llm_card)
+
+        # 3. Fish Audio 配置卡
+        fish_card = M3Card(padding=18)
+        fish_head = QHBoxLayout()
+        fish_t = QLabel("Fish Audio 音频模型配置")
+        fish_t.setObjectName("SectionTitle")
+        self._test_fish_btn = M3Button("测试连接", variant="outlined")
+        self._test_fish_btn.clicked.connect(self._test_fish)
+        fish_head.addWidget(fish_t)
+        fish_head.addStretch()
+        fish_head.addWidget(self._test_fish_btn)
+        fish_card.body_layout.addLayout(fish_head)
+
+        fish_form = QFormLayout()
+        fish_form.setSpacing(10)
+        self._fish_key_edit = QLineEdit()
+        self._fish_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._fish_key_edit.setPlaceholderText("输入 Fish Audio API Key（DPAPI 加密保存）")
+
+        self._fish_model_combo = QComboBox()
+        for m in ctx.catalog.fish_models:
+            self._fish_model_combo.addItem(m["label"], m["id"])
+        self._fish_model_combo.currentIndexChanged.connect(self._on_fish_model_changed)
+
+        self._fish_latency_combo = QComboBox()
+        self._fish_conc_spin = QSpinBox()
+        self._fish_conc_spin.setRange(1, 50)
+        self._fish_interval_spin = QSpinBox()
+        self._fish_interval_spin.setRange(0, 5000)
+        self._fish_interval_spin.setSuffix(" ms")
+        self._read_title_cb = QCheckBox("每章开头用旁白朗读章节标题")
+        self._qg_cb = QCheckBox("启用 quality-guard 质量守护（实验性）")
+
+        fish_form.addRow("Fish API Key：", self._fish_key_edit)
+        fish_form.addRow("TTS 模型（严选枚举）：", self._fish_model_combo)
+        fish_form.addRow("延迟模式：", self._fish_latency_combo)
+        fish_form.addRow("并发请求数：", self._fish_conc_spin)
+        fish_form.addRow("最小请求间隔：", self._fish_interval_spin)
+        fish_form.addRow("", self._read_title_cb)
+        fish_form.addRow("", self._qg_cb)
+        fish_card.body_layout.addLayout(fish_form)
+        self._fish_test_chip = M3Chip("未测试", "neutral")
+        fish_card.body_layout.addWidget(self._fish_test_chip, 0, Qt.AlignmentFlag.AlignLeft)
+        col.addWidget(fish_card)
+
+        # 4. 音频导出与网络代理卡
+        net_card = M3Card(padding=18)
+        net_t = QLabel("音频导出与网络代理")
+        net_t.setObjectName("SectionTitle")
+        net_card.body_layout.addWidget(net_t)
+        net_form = QFormLayout()
+        net_form.setSpacing(10)
+
+        self._export_fmt_combo = QComboBox()
+        self._export_fmt_combo.addItems(["mp3", "wav", "opus"])
+        self._loudnorm_cb = QCheckBox("导出前对人声执行 EBU R128 响度归一（-16 LUFS，略增导出耗时）")
+
+        self._proxy_mode_combo = QComboBox()
+        self._proxy_mode_combo.addItem("跟随系统代理", "system")
+        self._proxy_mode_combo.addItem("直连（不使用代理）", "none")
+        self._proxy_mode_combo.addItem("自定义代理", "custom")
+        self._llm_proxy_edit = QLineEdit()
+        self._llm_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891")
+        self._fish_proxy_edit = QLineEdit()
+        self._fish_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890")
+
+        net_form.addRow("导出音频格式：", self._export_fmt_combo)
+        net_form.addRow("", self._loudnorm_cb)
+        net_form.addRow("代理模式：", self._proxy_mode_combo)
+        net_form.addRow("LLM 自定义代理：", self._llm_proxy_edit)
+        net_form.addRow("Fish 自定义代理：", self._fish_proxy_edit)
+        net_card.body_layout.addLayout(net_form)
+        col.addWidget(net_card)
+
+        scroll.setWidget(scroll_host)
+        outer.addWidget(scroll)
+
+        self.ctx.runtime.task_finished.connect(self._on_test_finished)
+        self.ctx.runtime.task_failed.connect(self._on_test_failed)
+        self.load_from_config()
+
+    def apply_theme(self, tokens: M3Tokens) -> None:
+        self._tokens = tokens
+        for w in (self._save_btn, self._test_llm_btn, self._test_fish_btn, self._llm_test_chip, self._fish_test_chip):
+            w.apply_theme(tokens)
+
+    def load_from_config(self) -> None:
+        cfg = self.ctx.config
+        self._wf_combo.setCurrentIndex(max(0, self._wf_combo.findData(cfg.default_workflow_mode.value)))
+        self._theme_combo.setCurrentIndex(max(0, self._theme_combo.findData(cfg.theme)))
+        self._density_combo.setCurrentIndex(max(0, self._density_combo.findData(cfg.annotation.density)))
+
+        profile = cfg.get_active_llm_profile()
+        self._preset_combo.blockSignals(True)
+        self._preset_combo.setCurrentIndex(max(0, self._preset_combo.findData(profile.preset_id)))
+        self._preset_combo.blockSignals(False)
+        self._llm_base_edit.setText(profile.base_url)
+        self._populate_preset_models(profile.preset_id, profile.model)
+        self._llm_key_edit.setText(self.ctx.secrets.get(profile.secret_key_name))
+        self._llm_temp_spin.setValue(profile.temperature)
+        self._llm_json_cb.setChecked(profile.use_json_mode)
+
+        self._fish_key_edit.setText(self.ctx.secrets.get(cfg.fish.secret_key_name))
+        self._fish_model_combo.blockSignals(True)
+        self._fish_model_combo.setCurrentIndex(max(0, self._fish_model_combo.findData(cfg.fish.model)))
+        self._fish_model_combo.blockSignals(False)
+        self._refresh_latency_options(cfg.fish.model, cfg.fish.latency)
+        self._fish_conc_spin.setValue(cfg.fish.concurrency)
+        self._fish_interval_spin.setValue(cfg.fish.min_interval_ms)
+        self._read_title_cb.setChecked(cfg.fish.read_chapter_title)
+        self._qg_cb.setChecked(cfg.fish.quality_guard)
+
+        self._export_fmt_combo.setCurrentText(cfg.audio.format)
+        self._loudnorm_cb.setChecked(cfg.audio.normalize_loudness)
+        self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
+        self._llm_proxy_edit.setText(cfg.proxy.llm_proxy)
+        self._fish_proxy_edit.setText(cfg.proxy.fish_proxy)
+
+    def _populate_preset_models(self, preset_id: str, selected_model: str) -> None:
+        self._llm_model_combo.clear()
+        for preset in self.ctx.catalog.llm_presets:
+            if preset["id"] == preset_id:
+                for m in preset.get("models", []):
+                    self._llm_model_combo.addItem(m)
+                break
+        self._llm_model_combo.setCurrentText(selected_model)
+
+    def _on_preset_changed(self, _idx: int) -> None:
+        pid = str(self._preset_combo.currentData() or "deepseek")
+        for preset in self.ctx.catalog.llm_presets:
+            if preset["id"] == pid:
+                self._llm_base_edit.setText(preset["base_url"])
+                self._populate_preset_models(pid, preset["default_model"])
+                break
+
+    def _refresh_latency_options(self, model_id: str, preferred_latency: str) -> None:
+        info = self.ctx.catalog.get_fish_model_info(model_id)
+        allowed = info.get("allowed_latencies", ["normal", "balanced"])
+        self._fish_latency_combo.clear()
+        labels = {
+            "normal": "normal（最稳定，有声书推荐）",
+            "balanced": "balanced（均衡速度与质量）",
+            "low": "low（最低延迟，仅付费 s3-pro 支持）",
+        }
+        for lat in allowed:
+            self._fish_latency_combo.addItem(labels.get(lat, lat), lat)
+        idx = self._fish_latency_combo.findData(preferred_latency)
+        self._fish_latency_combo.setCurrentIndex(max(0, idx))
+
+    def _on_fish_model_changed(self, _idx: int) -> None:
+        model_id = str(self._fish_model_combo.currentData() or "s3-pro-free")
+        info = self.ctx.catalog.get_fish_model_info(model_id)
+        self._refresh_latency_options(model_id, self.ctx.config.fish.latency)
+        self._fish_conc_spin.setValue(int(info.get("default_concurrency", 2)))
+        self._fish_interval_spin.setValue(int(info.get("default_min_interval_ms", 300)))
+
+    def _save_all(self) -> None:
+        cfg = self.ctx.config
+        cfg.default_workflow_mode = WorkflowMode(self._wf_combo.currentData())
+        new_theme = str(self._theme_combo.currentData() or "light")
+        theme_changed = new_theme != cfg.theme
+        cfg.theme = new_theme  # type: ignore[assignment]
+        cfg.annotation.density = str(self._density_combo.currentData() or "medium")  # type: ignore[assignment]
+
+        profile = cfg.get_active_llm_profile()
+        profile.preset_id = str(self._preset_combo.currentData() or "deepseek")
+        profile.base_url = self._llm_base_edit.text().strip() or "https://api.deepseek.com"
+        profile.model = self._llm_model_combo.currentText().strip() or "deepseek-chat"
+        profile.temperature = float(self._llm_temp_spin.value())
+        profile.use_json_mode = self._llm_json_cb.isChecked()
+        self.ctx.secrets.set(profile.secret_key_name, self._llm_key_edit.text())
+
+        cfg.fish.model = str(self._fish_model_combo.currentData() or "s3-pro-free")
+        cfg.fish.latency = str(self._fish_latency_combo.currentData() or "normal")  # type: ignore[assignment]
+        cfg.fish.concurrency = int(self._fish_conc_spin.value())
+        cfg.fish.min_interval_ms = int(self._fish_interval_spin.value())
+        cfg.fish.read_chapter_title = self._read_title_cb.isChecked()
+        cfg.fish.quality_guard = self._qg_cb.isChecked()
+        self.ctx.secrets.set(cfg.fish.secret_key_name, self._fish_key_edit.text())
+
+        # 若已打开项目，也同步更新项目的 Fish 模型选择
+        if self.ctx.current_book and self.ctx.current_repo:
+            self.ctx.current_book.fish_model = cfg.fish.model
+            self.ctx.current_repo.save_book(self.ctx.current_book)
+
+        cfg.audio.format = self._export_fmt_combo.currentText()  # type: ignore[assignment]
+        cfg.audio.normalize_loudness = self._loudnorm_cb.isChecked()
+        cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
+        cfg.proxy.llm_proxy = self._llm_proxy_edit.text().strip()
+        cfg.proxy.fish_proxy = self._fish_proxy_edit.text().strip()
+
+        self.ctx.save_config()
+        if theme_changed:
+            self.theme_changed.emit(new_theme)
+        self.settings_saved.emit()
+        self.notify_requested.emit("全部设置已安全保存")
+
+    def _test_llm(self) -> None:
+        self._save_all()
+        self._llm_test_chip.set_chip("测试连接中...", "info")
+        self._test_llm_btn.setEnabled(False)
+
+        async def _job() -> tuple[bool, str, int]:
+            c = self.ctx.create_llm_client()
+            try:
+                return await c.test_connection()
+            finally:
+                await c.aclose()
+
+        self.ctx.runtime.submit("test_llm", _job, "测试 LLM 连接")
+
+    def _test_fish(self) -> None:
+        self._save_all()
+        self._fish_test_chip.set_chip("测试连接中...", "info")
+        self._test_fish_btn.setEnabled(False)
+
+        async def _job() -> tuple[bool, str, int]:
+            c = self.ctx.create_fish_client()
+            try:
+                return await c.test_connection()
+            finally:
+                await c.aclose()
+
+        self.ctx.runtime.submit("test_fish", _job, "测试 Fish Audio 连接")
+
+    def _on_test_finished(self, task_id: str, result: object) -> None:
+        if task_id == "test_llm":
+            self._test_llm_btn.setEnabled(True)
+            ok, msg, _ = result  # type: ignore[misc]
+            self._llm_test_chip.set_chip(msg, "success" if ok else "error")
+        elif task_id == "test_fish":
+            self._test_fish_btn.setEnabled(True)
+            ok, msg, _ = result  # type: ignore[misc]
+            self._fish_test_chip.set_chip(msg, "success" if ok else "error")
+
+    def _on_test_failed(self, task_id: str, err: str) -> None:
+        if task_id == "test_llm":
+            self._test_llm_btn.setEnabled(True)
+            self._llm_test_chip.set_chip(f"测试失败：{err}", "error")
+        elif task_id == "test_fish":
+            self._test_fish_btn.setEnabled(True)
+            self._fish_test_chip.set_chip(f"测试失败：{err}", "error")

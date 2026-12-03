@@ -1,0 +1,106 @@
+"""Windows 11 免安装便携版（Nuitka standalone）一键打包脚本。
+
+使用方式（在 Windows 11 环境中）：
+    uv sync --extra build
+    uv run python build/build_win.py --ffmpeg C:\\path\\to\\ffmpeg.exe
+
+产出：
+    dist/NovelVoice/NovelVoice.exe     （解压即用目录）
+    dist/NovelVoice-win64-portable.zip （便携压缩包）
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DIST_DIR = ROOT / "dist"
+BUILD_OUT = DIST_DIR / "nuitka_build"
+PORTABLE_DIR = DIST_DIR / "NovelVoice"
+
+
+def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -> Path:
+    if sys.platform != "win32":
+        print("[提示] 当前非 Windows 平台，Nuitka 无法交叉编译 Windows exe。请在 Windows 11 或 GitHub Actions windows-latest 上运行本脚本。")
+        raise SystemExit(1)
+
+    BUILD_OUT.mkdir(parents=True, exist_ok=True)
+    if PORTABLE_DIR.exists():
+        shutil.rmtree(PORTABLE_DIR)
+
+    entry = ROOT / "src" / "novelvoice" / "main.py"
+    cmd = [
+        sys.executable,
+        "-m",
+        "nuitka",
+        "--standalone",
+        "--windows-console-mode=disable",
+        "--enable-plugin=pyside6",
+        "--include-qt-plugins=platforms,styles,imageformats,multimedia,svg",
+        f"--output-dir={BUILD_OUT}",
+        "--output-filename=NovelVoice.exe",
+        "--company-name=NovelVoice",
+        "--product-name=NovelVoice Studio",
+        "--file-version=0.1.0.0",
+        "--product-version=0.1.0.0",
+        "--assume-yes-for-downloads",
+        str(entry),
+    ]
+    print("执行 Nuitka 打包命令：", " ".join(cmd))
+    subprocess.run(cmd, check=True, cwd=str(ROOT))
+
+    nuitka_dist = BUILD_OUT / "main.dist"
+    if not nuitka_dist.is_dir():
+        raise FileNotFoundError(f"未找到 Nuitka 输出目录：{nuitka_dist}")
+
+    shutil.copytree(nuitka_dist, PORTABLE_DIR)
+
+    # 复制 resources 配置文件与提示词模板
+    shutil.copytree(ROOT / "resources", PORTABLE_DIR / "resources", dirs_exist_ok=True)
+
+    # 复制便携版内置 ffmpeg.exe
+    tools_dir = PORTABLE_DIR / "tools"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    resolved_ffmpeg = ffmpeg_path or (Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg") else None)
+    if resolved_ffmpeg and resolved_ffmpeg.is_file():
+        shutil.copy2(resolved_ffmpeg, tools_dir / "ffmpeg.exe")
+        print(f"已内置 FFmpeg：{resolved_ffmpeg}")
+    else:
+        print("[警告] 未找到 ffmpeg.exe，便携包将在运行时尝试从系统 PATH 查找 ffmpeg。")
+
+    # 预先创建便携 data 目录与空 BGM 目录
+    (PORTABLE_DIR / "data" / "bgm").mkdir(parents=True, exist_ok=True)
+
+    if not include_zip:
+        return PORTABLE_DIR
+
+    zip_path = DIST_DIR / "NovelVoice-win64-portable.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file in PORTABLE_DIR.rglob("*"):
+            if file.is_file():
+                arcname = Path("NovelVoice") / file.relative_to(PORTABLE_DIR)
+                zf.write(file, arcname)
+
+    size_mb = zip_path.stat().st_size / (1024 * 1024)
+    print(f"打包完成：{zip_path}（{size_mb:.1f} MB）")
+    return zip_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="构建 NovelVoice Studio Windows 11 免安装便携版")
+    parser.add_argument("--ffmpeg", type=Path, default=None, help="ffmpeg.exe 本地路径（可选，不填则从 PATH 查找）")
+    parser.add_argument("--no-zip", action="store_true", help="只输出便携目录，不压缩 zip")
+    args = parser.parse_args()
+    build_windows_portable(args.ffmpeg, include_zip=not args.no_zip)
+
+
+if __name__ == "__main__":
+    main()

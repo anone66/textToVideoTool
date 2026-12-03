@@ -1,0 +1,30 @@
+{
+  "emotions": [
+    "happy", "sad", "angry", "excited", "calm", "nervous", "confident",
+    "surprised", "satisfied", "delighted", "scared", "worried", "upset",
+    "frustrated", "depressed", "empathetic", "embarrassed", "disgusted",
+    "moved", "proud", "relaxed", "grateful", "curious", "sarcastic",
+    "disdainful", "unhappy", "anxious", "hysterical", "indifferent",
+    "uncertain", "doubtful", "confused", "disappointed", "regretful",
+    "guilty", "ashamed", "jealous", "envious", "hopeful", "optimistic",
+    "pessimistic", "nostalgic", "lonely", "bored", "contemptuous",
+    "sympathetic", "compassionate", "determined", "resigned"
+  ],
+  "tones": [
+    "in a hurry tone", "shouting", "screaming", "whispering", "soft tone", "emphasis"
+  ],
+  "sfx": [
+    "laughing", "chuckling", "sobbing", "crying loudly", "sighing",
+    "groaning", "panting", "gasping", "yawning", "snoring", "clear throat",
+    "audience laughing", "background laughter", "crowd laughing"
+  ],
+  "pauses": [
+    "break", "long-break"
+  ],
+  "scoped_tags": [
+    "whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful"
+  ],
+  "bgm_moods": [
+    "none", "calm", "warm", "tense", "battle", "sad", "mysterious", "epic"
+  ]
+}

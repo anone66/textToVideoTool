@@ -1,0 +1,68 @@
+{
+  "default_preset_id": "deepseek",
+  "presets": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek（推荐默认）",
+      "base_url": "https://api.deepseek.com",
+      "default_model": "deepseek-chat",
+      "models": ["deepseek-chat", "deepseek-reasoner"],
+      "supports_json_mode": true,
+      "reasoning_models": ["deepseek-reasoner"]
+    },
+    {
+      "id": "dashscope",
+      "name": "通义千问 (DashScope)",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "default_model": "qwen-plus",
+      "models": ["qwen-plus", "qwen-max", "qwen-turbo"],
+      "supports_json_mode": true,
+      "reasoning_models": []
+    },
+    {
+      "id": "moonshot",
+      "name": "Kimi (Moonshot)",
+      "base_url": "https://api.moonshot.cn/v1",
+      "default_model": "moonshot-v1-32k",
+      "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+      "supports_json_mode": true,
+      "reasoning_models": []
+    },
+    {
+      "id": "zhipu",
+      "name": "智谱 GLM",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "default_model": "glm-4-plus",
+      "models": ["glm-4-plus", "glm-4-air", "glm-4-flash"],
+      "supports_json_mode": true,
+      "reasoning_models": []
+    },
+    {
+      "id": "siliconflow",
+      "name": "硅基流动 (SiliconFlow)",
+      "base_url": "https://api.siliconflow.cn/v1",
+      "default_model": "deepseek-ai/DeepSeek-V3",
+      "models": ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1", "Qwen/Qwen2.5-72B-Instruct"],
+      "supports_json_mode": true,
+      "reasoning_models": ["deepseek-ai/DeepSeek-R1"]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "default_model": "gpt-4o-mini",
+      "models": ["gpt-4o-mini", "gpt-4o"],
+      "supports_json_mode": true,
+      "reasoning_models": ["o1", "o3-mini"]
+    },
+    {
+      "id": "ollama",
+      "name": "Ollama 本地模型",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "default_model": "qwen2.5:14b",
+      "models": ["qwen2.5:14b", "deepseek-r1:14b"],
+      "supports_json_mode": true,
+      "reasoning_models": []
+    }
+  ]
+}
