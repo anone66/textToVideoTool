@@ -34,6 +34,7 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         shutil.rmtree(PORTABLE_DIR)
 
     entry = ROOT / "src" / "novelvoice" / "main.py"
+    icon_file = ROOT / "resources" / "icons" / "app_logo.ico"
     cmd = [
         sys.executable,
         "-m",
@@ -49,8 +50,10 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         "--file-version=0.2.0.0",
         "--product-version=0.2.0.0",
         "--assume-yes-for-downloads",
-        str(entry),
     ]
+    if icon_file.is_file():
+        cmd.append(f"--windows-icon-from-ico={icon_file}")
+    cmd.append(str(entry))
     print("执行 Nuitka 打包命令：", " ".join(cmd))
     subprocess.run(cmd, check=True, cwd=str(ROOT))
 

@@ -11,8 +11,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableView,
     QVBoxLayout,
     QWidget,
@@ -150,6 +153,56 @@ class SegmentTableModel(QAbstractTableModel):
         return True
 
 
+class ReviewItemDelegate(QStyledItemDelegate):
+    """剧本审校表专用编辑器：说话人/情绪/氛围使用下拉框，指令/正文使用宽松不裁切的输入框。"""
+
+    def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.ctx = ctx
+
+    def createEditor(self, parent: QWidget, option: QStyleOptionViewItem, index: QModelIndex) -> QWidget:
+        col = index.column()
+        if col in (1, 2, 5):
+            combo = QComboBox(parent)
+            combo.setMinimumHeight(32)
+            if col == 1:
+                chars = self.ctx.current_repo.list_characters() if self.ctx.current_repo else []
+                for ch in chars:
+                    combo.addItem(ch.name)
+            elif col == 2:
+                combo.addItem("")
+                for emo in sorted(self.ctx.catalog.emotions):
+                    combo.addItem(emo)
+            elif col == 5:
+                combo.addItem("")
+                for mood in sorted(self.ctx.catalog.bgm_moods):
+                    combo.addItem(mood)
+            return combo
+
+        editor = QLineEdit(parent)
+        editor.setMinimumHeight(32)
+        return editor
+
+    def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:
+        val = str(index.data(Qt.ItemDataRole.EditRole) or "")
+        if isinstance(editor, QComboBox):
+            idx = editor.findText(val)
+            editor.setCurrentIndex(max(0, idx))
+        elif isinstance(editor, QLineEdit):
+            editor.setText(val)
+
+    def setModelData(self, editor: QWidget, model: Any, index: QModelIndex) -> None:
+        if isinstance(editor, QComboBox):
+            model.setData(index, editor.currentText(), Qt.ItemDataRole.EditRole)
+        elif isinstance(editor, QLineEdit):
+            model.setData(index, editor.text(), Qt.ItemDataRole.EditRole)
+
+    def updateEditorGeometry(self, editor: QWidget, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        # 填满整个单元格并留 2px 精致呼吸边
+        rect = option.rect.adjusted(2, 2, -2, -2)
+        editor.setGeometry(rect)
+
+
 class ReviewPage(QWidget):
     preview_segment_requested = Signal(object, bool)  # Segment, bypass_cache
     synthesize_chapter_requested = Signal(str)  # chapter_id
@@ -198,7 +251,9 @@ class ReviewPage(QWidget):
         self._model.segment_edited.connect(self._on_segment_edited)
         self._table = QTableView()
         self._table.setModel(self._model)
+        self._table.setItemDelegate(ReviewItemDelegate(ctx, self._table))
         self._table.verticalHeader().setVisible(False)
+        self._table.verticalHeader().setDefaultSectionSize(42)
         self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self._table.selectionModel().currentRowChanged.connect(self._on_row_selected)

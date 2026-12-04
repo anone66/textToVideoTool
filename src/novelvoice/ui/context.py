@@ -10,6 +10,7 @@ from novelvoice.core.audio_engine import AudioEngine
 from novelvoice.core.fish_client import FishAudioClient
 from novelvoice.core.llm_client import LlmClient
 from novelvoice.core.models import AppConfig, BgmTrack, Book, VoiceBookmark
+from novelvoice.core.voice_cache import VoiceLibraryCache
 from novelvoice.infra.config import ConfigStore, ResourceCatalog
 from novelvoice.infra.paths import PortablePaths, resolve_paths
 from novelvoice.infra.secrets import SecretStore
@@ -25,6 +26,8 @@ class AppContext:
         self.config: AppConfig = self.config_store.load_config()
         self.secrets = SecretStore(self.paths.secrets_file)
         self.project_manager = ProjectManager(self.paths)
+        self.voice_library_cache = VoiceLibraryCache(self.paths.data_dir / "voice_library_cache.json", ttl_sec=300.0)
+        self.voice_samples_dir = self.paths.data_dir / "voice_samples"
         self.runtime = AsyncRuntime()
         self.runtime.start()
 

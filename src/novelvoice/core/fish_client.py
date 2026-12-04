@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -252,6 +253,29 @@ class FishAudioClient:
                 )
             )
         return total, items
+
+    async def download_sample_audio(self, sample_url: str, dest_path: Path) -> Path:
+        """下载音色库官方示例音频到本地缓存文件（不消耗 TTS 额度）。"""
+        url = sample_url.strip()
+        if not url:
+            raise FishError("该音色未提供官方示例音频链接", status_code=400, kind="bad_request")
+        if dest_path.is_file() and dest_path.stat().st_size > 200:
+            return dest_path
+
+        client = self._get_client()
+        try:
+            r = await client.get(url, follow_redirects=True)
+        except httpx.HTTPError as exc:
+            raise FishError(f"下载示例音频失败：{exc}", kind="network") from exc
+
+        if r.status_code != 200 or not r.content:
+            raise FishError(f"示例音频无法下载（HTTP {r.status_code}）", status_code=r.status_code)
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_path.with_suffix(dest_path.suffix + ".tmp")
+        tmp.write_bytes(r.content)
+        tmp.replace(dest_path)
+        return dest_path
 
     async def test_connection(self) -> tuple[bool, str, int]:
         """不消耗 TTS 额度，通过 GET /model 验证 API Key 连通性。"""

@@ -49,6 +49,14 @@ def _is_inside_input_control(widget: QWidget | None) -> bool:
     return False
 
 
+def _safe_clear_focus(widget: QWidget) -> None:
+    try:
+        widget.clearFocus()
+    except RuntimeError:
+        # 表格内嵌 delegate 编辑器在回车提交后可能已被 Qt 销毁
+        pass
+
+
 class WheelAndFocusGuard(QObject):
     """安装于 QApplication 的全局事件过滤器。"""
 
@@ -64,7 +72,7 @@ class WheelAndFocusGuard(QObject):
         self._hooked_combos.add(key)
 
         def _clear_later(_idx: int = 0) -> None:
-            QTimer.singleShot(0, combo.clearFocus)
+            QTimer.singleShot(0, lambda: _safe_clear_focus(combo))
 
         combo.activated.connect(_clear_later)
         combo.destroyed.connect(lambda _=None, k=key: self._hooked_combos.discard(k))
@@ -100,10 +108,10 @@ class WheelAndFocusGuard(QObject):
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
                 if isinstance(watched, (QLineEdit, QAbstractSpinBox, QComboBox)):
                     # 使用 singleShot(0) 确保 returnPressed / editingFinished 信号先正常触发，再释放焦点
-                    QTimer.singleShot(0, watched.clearFocus)
+                    QTimer.singleShot(0, lambda w=watched: _safe_clear_focus(w))
                     parent_w = watched.parentWidget()
                     if isinstance(parent_w, (QComboBox, QAbstractSpinBox)):
-                        QTimer.singleShot(0, parent_w.clearFocus)
+                        QTimer.singleShot(0, lambda p=parent_w: _safe_clear_focus(p))
 
         # 4. 点击非输入区域（卡片、标签、空白背景、按钮）时自动让当前输入框/选择框失焦
         if etype == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget):

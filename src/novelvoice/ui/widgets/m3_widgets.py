@@ -54,14 +54,20 @@ class M3Button(QPushButton):
         *,
         variant: ButtonVariant = "filled",
         icon_name: str = "",
+        compact: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(text, parent)
         self._variant = variant
         self._icon_name = icon_name
+        self._compact = compact
         self.setProperty("variant", variant)
+        if compact:
+            self.setProperty("compact", "true")
+            self.setFixedHeight(30)
+        else:
+            self.setMinimumHeight(36)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumHeight(36)
 
     def apply_theme(self, tokens: M3Tokens) -> None:
         if not self._icon_name:
@@ -76,8 +82,9 @@ class M3Button(QPushButton):
             color = tokens.primary
         else:
             color = tokens.text_secondary
-        self.setIcon(render_svg_icon(self._icon_name, color, 18))
-        self.setIconSize(QSize(18, 18))
+        icon_sz = 15 if self._compact else 18
+        self.setIcon(render_svg_icon(self._icon_name, color, icon_sz))
+        self.setIconSize(QSize(icon_sz, icon_sz))
 
 
 class M3Chip(QLabel):

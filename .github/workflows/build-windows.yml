@@ -11,10 +11,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
 
       - name: Set up Python 3.12
         run: uv python install 3.12
@@ -22,25 +24,26 @@ jobs:
       - name: Install dependencies (including Nuitka)
         run: uv sync --python 3.12 --extra dev --extra build
 
-      - name: Run test suite
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: uv run pytest tests/ -v
-
       - name: Download Windows FFmpeg essentials
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
           Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
           $exe = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          New-Item -ItemType Directory -Force -Path "tools_dl" | Out-Null
-          Copy-Item $exe.FullName -Destination "tools_dl/ffmpeg.exe"
+          New-Item -ItemType Directory -Force -Path "tools" | Out-Null
+          Copy-Item $exe.FullName -Destination "tools/ffmpeg.exe"
+          Remove-Item -Recurse -Force "ffmpeg.zip", "ffmpeg_tmp"
+
+      - name: Run test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest tests/ -v
 
       - name: Build Nuitka standalone portable zip
-        run: uv run python build/build_win.py --ffmpeg tools_dl/ffmpeg.exe
+        run: uv run python build/build_win.py --ffmpeg tools/ffmpeg.exe
 
       - name: Upload portable zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: NovelVoice-win64-portable
           path: dist/NovelVoice-win64-portable.zip

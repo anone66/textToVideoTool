@@ -235,26 +235,20 @@ class ChaptersPage(QWidget):
             act_lay.setContentsMargins(4, 4, 4, 4)
             act_lay.setSpacing(6)
 
-            rev_btn = M3Button("剧本审校", variant="text")
-            rev_btn.setFixedHeight(30)
-            rev_btn.setStyleSheet("padding: 2px 10px; border-radius: 14px;")
+            rev_btn = M3Button("剧本审校", variant="text", compact=True)
             rev_btn.apply_theme(self._tokens)
             rev_btn.clicked.connect(lambda _=False, cid=ch.id: self.open_review_requested.emit(cid))
             act_lay.addWidget(rev_btn)
 
             if ch.export_path and Path(ch.export_path).is_file():
-                play_btn = M3Button("播放", variant="tonal")
-                play_btn.setFixedHeight(30)
-                play_btn.setStyleSheet("padding: 2px 12px; border-radius: 14px;")
+                play_btn = M3Button("播放", variant="tonal", compact=True)
                 play_btn.apply_theme(self._tokens)
                 play_btn.clicked.connect(
                     lambda _=False, p=ch.export_path, t=ch.title: self.play_audio_requested.emit(p, t)
                 )
                 act_lay.addWidget(play_btn)
 
-                add_q_btn = M3Button("+列表", variant="outlined")
-                add_q_btn.setFixedHeight(30)
-                add_q_btn.setStyleSheet("padding: 2px 10px; border-radius: 14px;")
+                add_q_btn = M3Button("+列表", variant="outlined", compact=True)
                 add_q_btn.setToolTip("加入播放列表循环播放")
                 add_q_btn.apply_theme(self._tokens)
                 add_q_btn.clicked.connect(

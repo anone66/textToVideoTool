@@ -172,13 +172,11 @@ class BgmPage(QWidget):
             al = QHBoxLayout(act)
             al.setContentsMargins(4, 4, 4, 4)
             al.setSpacing(6)
-            play_btn = M3Button("试听", variant="tonal")
-            play_btn.setMinimumHeight(28)
+            play_btn = M3Button("试听", variant="tonal", compact=True)
             play_btn.apply_theme(self._tokens)
             play_btn.clicked.connect(lambda _=False, p=track.file_path, n=track.name: self.play_audio_requested.emit(p, f"BGM · {n}"))
 
-            del_btn = M3Button("移除", variant="text")
-            del_btn.setMinimumHeight(28)
+            del_btn = M3Button("移除", variant="text", compact=True)
             del_btn.apply_theme(self._tokens)
             del_btn.clicked.connect(lambda _=False, tid=track.id: self._delete_track(tid))
 

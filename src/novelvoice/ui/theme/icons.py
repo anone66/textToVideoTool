@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
@@ -53,3 +55,26 @@ def render_svg_icon(name: str, color: str, size: int = 20) -> QIcon:
     painter.end()
     pixmap.setDevicePixelRatio(2.0)
     return QIcon(pixmap)
+
+
+def render_app_logo_pixmap(icons_dir: Path, size: int = 30) -> QPixmap:
+    svg_file = icons_dir / "app_logo.svg"
+    if svg_file.is_file():
+        renderer = QSvgRenderer(str(svg_file))
+        pixmap = QPixmap(size * 2, size * 2)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+        pixmap.setDevicePixelRatio(2.0)
+        return pixmap
+    return render_svg_icon("auto_awesome", "#0B57D0", size).pixmap(size, size)
+
+
+def load_app_logo_icon(icons_dir: Path) -> QIcon:
+    ico_file = icons_dir / "app_logo.ico"
+    if ico_file.is_file():
+        icon = QIcon(str(ico_file))
+        if not icon.isNull():
+            return icon
+    return QIcon(render_app_logo_pixmap(icons_dir, 64))

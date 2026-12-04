@@ -1,8 +1,12 @@
-"""角色圣经与声音选角页：角色音色绑定、Fish 中文音色库浏览弹窗、合并角色与兜底音色池。"""
+"""角色圣经与声音选角页：5 分钟缓存音色库浏览、官方示例/合成试听、合并角色与兜底音色池。"""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+import hashlib
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -25,72 +29,157 @@ from novelvoice.core.models import Character, VoiceAssignment
 from novelvoice.core.voice_resolver import extract_reference_id
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.theme.tokens import LIGHT_TOKENS, M3Tokens
-from novelvoice.ui.widgets.m3_widgets import M3Button, M3Card, M3Chip
+from novelvoice.ui.widgets.m3_widgets import M3Button, M3Card
+
+DEFAULT_VOICE_PREVIEW_TEXT = "你好，我是你的有声书配音演员，希望我的声音能带你走进这个精彩的故事。"
 
 
 class FishVoicePickerDialog(QDialog):
-    """检索 Fish Audio 公共/我的中文音色库并一键选中 reference_id。"""
+    """检索 Fish Audio 公共/我的中文音色库（带 5 分钟本地缓存与即点即听）。"""
 
-    def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        ctx: AppContext,
+        tokens: M3Tokens = LIGHT_TOKENS,
+        preview_hint_text: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.ctx = ctx
-        self.setWindowTitle("浏览 Fish Audio 中文音色库")
-        self.resize(780, 520)
+        self._tokens = tokens
+        self.setWindowTitle("Fish Audio 中文音色库（已开启 5 分钟缓存与试听）")
+        self.resize(880, 580)
         self.selected_voice: FishVoiceModel | None = None
         self._items: list[FishVoiceModel] = []
+        self._last_query_meta: tuple[str, bool] = ("", False)
+
+        # 内置轻量试听播放器
+        self._audio_out = QAudioOutput(self)
+        self._audio_out.setVolume(0.9)
+        self._player = QMediaPlayer(self)
+        self._player.setAudioOutput(self._audio_out)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
 
+        # 第一行：搜索栏 + 范围 + 搜索/刷新
         bar = QHBoxLayout()
         self._query = QLineEdit()
-        self._query.setPlaceholderText("输入关键词（如：旁白、御姐、少年、古风、沉稳）...")
-        self._query.returnPressed.connect(self._search)
+        self._query.setPlaceholderText("输入关键词（留空显示热门中文音色；支持：旁白、御姐、少年、古风、沉稳）...")
+        self._query.returnPressed.connect(lambda: self._search(force_refresh=False))
         self._scope = QComboBox()
         self._scope.addItem("公共中文音色", False)
         self._scope.addItem("我的音色", True)
+        self._scope.currentIndexChanged.connect(lambda _=0: self._search(force_refresh=False))
+
         self._search_btn = M3Button("搜索音色", variant="filled", icon_name="search")
-        self._search_btn.clicked.connect(self._search)
+        self._search_btn.apply_theme(tokens)
+        self._search_btn.clicked.connect(lambda: self._search(force_refresh=False))
+
+        self._refresh_btn = M3Button("强制刷新", variant="outlined", icon_name="refresh")
+        self._refresh_btn.setToolTip("忽略 5 分钟缓存，立即从 Fish Audio 拉取最新列表")
+        self._refresh_btn.apply_theme(tokens)
+        self._refresh_btn.clicked.connect(lambda: self._search(force_refresh=True))
+
         bar.addWidget(self._query, 1)
         bar.addWidget(self._scope)
         bar.addWidget(self._search_btn)
+        bar.addWidget(self._refresh_btn)
         root.addLayout(bar)
 
-        self._status = QLabel("点击「搜索音色」从 Fish Audio 实时拉取中文音色列表")
+        # 第二行：自定义试听台词
+        sample_bar = QHBoxLayout()
+        sample_lbl = QLabel("试听台词：")
+        self._preview_edit = QLineEdit(preview_hint_text.strip() or DEFAULT_VOICE_PREVIEW_TEXT)
+        self._preview_edit.setPlaceholderText("输入任意中文句子用于合成试听...")
+        self._stop_btn = M3Button("停止试听", variant="text", icon_name="stop", compact=True)
+        self._stop_btn.apply_theme(tokens)
+        self._stop_btn.clicked.connect(self._stop_preview)
+        sample_bar.addWidget(sample_lbl)
+        sample_bar.addWidget(self._preview_edit, 1)
+        sample_bar.addWidget(self._stop_btn)
+        root.addLayout(sample_bar)
+
+        self._status = QLabel("正在加载中文音色库...")
         self._status.setObjectName("MutedText")
         root.addWidget(self._status)
 
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["音色名称", "标签", "使用量", "Reference ID"])
+        self._table = QTableWidget(0, 5)
+        self._table.setHorizontalHeaderLabels(["音色名称", "标签", "使用量", "Reference ID", "试听"])
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self._table.setColumnWidth(2, 90)
-        self._table.setColumnWidth(3, 240)
+        h = self._table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        h.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        h.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(2, 86)
+        self._table.setColumnWidth(3, 210)
+        self._table.setColumnWidth(4, 152)
         self._table.doubleClicked.connect(self._choose_current)
         root.addWidget(self._table, 1)
 
         bottom = QHBoxLayout()
-        bottom.addStretch()
+        self._playing_lbl = QLabel("")
+        self._playing_lbl.setObjectName("MutedText")
+        bottom.addWidget(self._playing_lbl, 1)
+
         cancel_btn = M3Button("取消", variant="text")
+        cancel_btn.apply_theme(tokens)
         cancel_btn.clicked.connect(self.reject)
+
         ok_btn = M3Button("使用选中音色", variant="filled", icon_name="check")
+        ok_btn.apply_theme(tokens)
         ok_btn.clicked.connect(self._choose_current)
+
         bottom.addWidget(cancel_btn)
         bottom.addWidget(ok_btn)
         root.addLayout(bottom)
 
         self.ctx.runtime.task_finished.connect(self._on_task_finished)
         self.ctx.runtime.task_failed.connect(self._on_task_failed)
+        self.finished.connect(self._cleanup)
 
-    def _search(self) -> None:
+        # 打开弹窗立即自动加载（命中 5 分钟缓存则 0ms 秒开）
+        self._search(force_refresh=False)
+
+    def _cleanup(self) -> None:
+        self._stop_preview()
+        try:
+            self.ctx.runtime.task_finished.disconnect(self._on_task_finished)
+            self.ctx.runtime.task_failed.disconnect(self._on_task_failed)
+        except RuntimeError:
+            pass
+
+    def _stop_preview(self) -> None:
+        self._player.stop()
+        self._player.setSource(QUrl())
+        self._playing_lbl.setText("")
+
+    def _search(self, *, force_refresh: bool = False) -> None:
         q = self._query.text().strip()
         self_only = bool(self._scope.currentData())
-        self._status.setText("正在向 Fish Audio 查询音色...")
+        self._last_query_meta = (q, self_only)
+
+        if not force_refresh:
+            cached = self.ctx.voice_library_cache.get(q, language="zh", self_only=self_only)
+            if cached is not None:
+                total, items, remain = cached
+                mins = int(remain // 60)
+                secs = int(remain % 60)
+                self._populate_table(
+                    total,
+                    items,
+                    f"已命中 5 分钟本地缓存（剩余 {mins} 分 {secs:02d} 秒，无需重复搜索；共 {total} 个音色）",
+                )
+                return
+
+        self._status.setText("正在向 Fish Audio 查询中文音色...")
         self._search_btn.setEnabled(False)
+        self._refresh_btn.setEnabled(False)
 
         async def _job() -> tuple[int, list[FishVoiceModel]]:
             client = self.ctx.create_fish_client()
@@ -101,25 +190,99 @@ class FishVoicePickerDialog(QDialog):
 
         self.ctx.runtime.submit("voice_search", _job, "检索 Fish 音色库")
 
-    def _on_task_finished(self, task_id: str, result: object) -> None:
-        if task_id != "voice_search":
-            return
-        self._search_btn.setEnabled(True)
-        total, items = result  # type: ignore[misc]
+    def _populate_table(self, total: int, items: list[FishVoiceModel], status_text: str) -> None:
         self._items = list(items)
-        self._status.setText(f"共找到 {total} 个音色，当前显示前 {len(self._items)} 个（双击即可选用）")
+        self._status.setText(status_text)
         self._table.setRowCount(len(self._items))
         for row, v in enumerate(self._items):
+            self._table.setRowHeight(row, 48)
             self._table.setItem(row, 0, QTableWidgetItem(v.title))
             self._table.setItem(row, 1, QTableWidgetItem(", ".join((v.tags or [])[:4])))
-            self._table.setItem(row, 2, QTableWidgetItem(f"{v.task_count:,}"))
+            cnt_it = QTableWidgetItem(f"{v.task_count:,}")
+            cnt_it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._table.setItem(row, 2, cnt_it)
             self._table.setItem(row, 3, QTableWidgetItem(v.id))
 
+            act = QWidget()
+            al = QHBoxLayout(act)
+            al.setContentsMargins(4, 4, 4, 4)
+            al.setSpacing(6)
+
+            sample_btn = M3Button("示例", variant="outlined", icon_name="play", compact=True)
+            sample_btn.setToolTip("播放官方示例音频（不消耗额度）" if v.sample_audio_url else "无官方示例，自动合成试听")
+            sample_btn.apply_theme(self._tokens)
+            sample_btn.clicked.connect(lambda _=False, voice=v: self._audition_voice(voice, use_tts=not bool(voice.sample_audio_url)))
+
+            tts_btn = M3Button("试听句", variant="tonal", compact=True)
+            tts_btn.setToolTip("使用上方自定义台词通过 s3-pro-free 实时合成试听")
+            tts_btn.apply_theme(self._tokens)
+            tts_btn.clicked.connect(lambda _=False, voice=v: self._audition_voice(voice, use_tts=True))
+
+            al.addWidget(sample_btn)
+            al.addWidget(tts_btn)
+            al.addStretch()
+            self._table.setCellWidget(row, 4, act)
+
+    def _audition_voice(self, voice: FishVoiceModel, *, use_tts: bool) -> None:
+        preview_text = self._preview_edit.text().strip() or DEFAULT_VOICE_PREVIEW_TEXT
+        self._playing_lbl.setText(
+            f"正在准备「{voice.title}」的{'合成试听' if use_tts else '官方示例'}..."
+        )
+        samples_dir = self.ctx.voice_samples_dir
+
+        async def _job() -> tuple[str, str]:
+            client = self.ctx.create_fish_client()
+            try:
+                if not use_tts and voice.sample_audio_url:
+                    dest = samples_dir / f"sample_{voice.id}.mp3"
+                    path = await client.download_sample_audio(voice.sample_audio_url, dest)
+                    return str(path), f"官方示例 · {voice.title}"
+
+                h = hashlib.sha256(f"{voice.id}|{preview_text}".encode("utf-8")).hexdigest()[:16]
+                dest = samples_dir / f"tts_{voice.id}_{h}.mp3"
+                if not (dest.is_file() and dest.stat().st_size > 200):
+                    audio_bytes = await client.synthesize(
+                        text=preview_text,
+                        reference_id=voice.id,
+                        model_id="s3-pro-free",
+                        audio_format="mp3",
+                        latency="normal",
+                    )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(audio_bytes)
+                return str(dest), f"台词试听 · {voice.title}"
+            finally:
+                await client.aclose()
+
+        self.ctx.runtime.submit("voice_audition", _job, f"试听音色 {voice.title}")
+
+    def _on_task_finished(self, task_id: str, result: object) -> None:
+        if task_id == "voice_search":
+            self._search_btn.setEnabled(True)
+            self._refresh_btn.setEnabled(True)
+            total, items = result  # type: ignore[misc]
+            q, self_only = self._last_query_meta
+            self.ctx.voice_library_cache.put(q, language="zh", self_only=self_only, total=int(total), items=list(items))
+            self._populate_table(
+                int(total),
+                list(items),
+                f"已从 Fish Audio 获取并缓存 5 分钟（共 {total} 个，当前展示前 {len(items)} 个；双击即可选用）",
+            )
+        elif task_id == "voice_audition":
+            audio_path, label = result  # type: ignore[misc]
+            p = Path(audio_path)
+            if p.is_file():
+                self._playing_lbl.setText(f"▶ 正在播放：{label}")
+                self._player.setSource(QUrl.fromLocalFile(str(p.resolve())))
+                self._player.play()
+
     def _on_task_failed(self, task_id: str, err: str) -> None:
-        if task_id != "voice_search":
-            return
-        self._search_btn.setEnabled(True)
-        self._status.setText(f"查询失败：{err}")
+        if task_id == "voice_search":
+            self._search_btn.setEnabled(True)
+            self._refresh_btn.setEnabled(True)
+            self._status.setText(f"查询失败：{err}")
+        elif task_id == "voice_audition":
+            self._playing_lbl.setText(f"试听失败：{err}")
 
     def _choose_current(self) -> None:
         row = self._table.currentRow()
@@ -130,6 +293,7 @@ class FishVoicePickerDialog(QDialog):
 
 class RolesPage(QWidget):
     extract_roles_requested = Signal()
+    preview_voice_requested = Signal(str, str, float, float)  # reference_id, label, speed, volume_db
     notify_requested = Signal(str)
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
@@ -177,12 +341,12 @@ class RolesPage(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(0, 130)
-        self._table.setColumnWidth(1, 105)
-        self._table.setColumnWidth(2, 68)
+        self._table.setColumnWidth(0, 128)
+        self._table.setColumnWidth(1, 102)
+        self._table.setColumnWidth(2, 64)
         self._table.setColumnWidth(4, 86)
         self._table.setColumnWidth(5, 86)
-        self._table.setColumnWidth(6, 148)
+        self._table.setColumnWidth(6, 214)
         role_card.body_layout.addWidget(self._table)
         root.addWidget(role_card, 3)
 
@@ -222,7 +386,6 @@ class RolesPage(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        # 刷新兜底池显示
         vp = self.ctx.config.voice_pool
         self._narrator_pool_edit.setText(vp.narrator_voice_id)
         self._male_pool_edit.setText(", ".join(vp.pools.get("male_young", [])))
@@ -240,10 +403,12 @@ class RolesPage(QWidget):
 
         self._table.setRowCount(len(self._characters))
         for row, ch in enumerate(self._characters):
-            self._table.setRowHeight(row, 48)
+            self._table.setRowHeight(row, 52)
             va = assignments.get(ch.id)
 
-            name_item = QTableWidgetItem(f"● {ch.name}" + (f" ({','.join(ch.aliases[:2])})" if ch.aliases and not ch.is_special else ""))
+            name_item = QTableWidgetItem(
+                f"● {ch.name}" + (f" ({','.join(ch.aliases[:2])})" if ch.aliases and not ch.is_special else "")
+            )
             name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self._table.setItem(row, 0, name_item)
 
@@ -275,22 +440,41 @@ class RolesPage(QWidget):
             act_w = QWidget()
             act_l = QHBoxLayout(act_w)
             act_l.setContentsMargins(4, 4, 4, 4)
-            act_l.setSpacing(4)
-            pick_btn = M3Button("音色库", variant="text")
-            pick_btn.setMinimumHeight(28)
+            act_l.setSpacing(6)
+
+            audition_btn = M3Button("试听", variant="outlined", compact=True)
+            audition_btn.setToolTip("使用当前行音色、语速和音量即时试听")
+            audition_btn.apply_theme(self._tokens)
+
+            pick_btn = M3Button("音色库", variant="text", compact=True)
             pick_btn.apply_theme(self._tokens)
-            save_btn = M3Button("保存", variant="tonal")
-            save_btn.setMinimumHeight(28)
+
+            save_btn = M3Button("保存", variant="tonal", compact=True)
             save_btn.apply_theme(self._tokens)
 
+            audition_btn.clicked.connect(lambda _=False, r=row, c=ch: self._audition_row(r, c))
             pick_btn.clicked.connect(lambda _=False, r=row, c=ch: self._open_picker_for_row(r, c))
             save_btn.clicked.connect(lambda _=False, r=row, c=ch: self._save_row_assignment(r, c))
+
+            act_l.addWidget(audition_btn)
             act_l.addWidget(pick_btn)
             act_l.addWidget(save_btn)
+            act_l.addStretch()
             self._table.setCellWidget(row, 6, act_w)
 
+    def _audition_row(self, row: int, ch: Character) -> None:
+        ref_edit = self._table.cellWidget(row, 3)
+        spd = self._table.cellWidget(row, 4)
+        vol = self._table.cellWidget(row, 5)
+        if not isinstance(ref_edit, QLineEdit) or not isinstance(spd, QDoubleSpinBox) or not isinstance(vol, QDoubleSpinBox):
+            return
+        ref_id = extract_reference_id(ref_edit.text())
+        if not ref_id and ch.id == "narrator":
+            ref_id = self.ctx.config.voice_pool.narrator_voice_id.strip()
+        self.preview_voice_requested.emit(ref_id, ch.name, float(spd.value()), float(vol.value()))
+
     def _open_picker_for_row(self, row: int, ch: Character) -> None:
-        dlg = FishVoicePickerDialog(self.ctx, self)
+        dlg = FishVoicePickerDialog(self.ctx, tokens=self._tokens, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.selected_voice:
             ref_edit = self._table.cellWidget(row, 3)
             if isinstance(ref_edit, QLineEdit):

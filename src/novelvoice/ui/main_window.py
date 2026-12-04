@@ -32,8 +32,8 @@ from novelvoice.ui.pages.queue_page import QueuePage
 from novelvoice.ui.pages.review_page import ReviewPage
 from novelvoice.ui.pages.roles_page import RolesPage
 from novelvoice.ui.pages.settings_page import SettingsPage
-from novelvoice.ui.theme.icons import render_svg_icon
-from novelvoice.ui.theme.tokens import M3Tokens, build_stylesheet, get_tokens
+from novelvoice.ui.theme.icons import load_app_logo_icon, render_app_logo_pixmap
+from novelvoice.ui.theme.tokens import M3Tokens, build_palette, build_stylesheet, get_tokens
 from novelvoice.ui.widgets.focus_guard import install_focus_guard
 from novelvoice.ui.widgets.m3_widgets import (
     M3Button,
@@ -53,6 +53,12 @@ class MainWindow(QMainWindow):
         self.ctx = ctx
         self._tokens: M3Tokens = get_tokens(ctx.config.theme)
         self.setWindowTitle("NovelVoice Studio · 有声书工坊")
+        icons_dir = ctx.paths.resources_dir / "icons"
+        app_icon = load_app_logo_icon(icons_dir)
+        self.setWindowIcon(app_icon)
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            app_inst.setWindowIcon(app_icon)
         self.setMinimumSize(1180, 720)
         self.resize(1360, 820)
 
@@ -74,7 +80,7 @@ class MainWindow(QMainWindow):
         brand_wrap = QHBoxLayout()
         brand_wrap.setSpacing(10)
         self._logo_lbl = QLabel()
-        self._logo_lbl.setFixedSize(28, 28)
+        self._logo_lbl.setFixedSize(30, 30)
         brand_text = QLabel("NovelVoice")
         brand_text.setStyleSheet("font-size: 18px; font-weight: 600;")
         brand_wrap.addWidget(self._logo_lbl)
@@ -224,6 +230,7 @@ class MainWindow(QMainWindow):
         self.chapters_page.mode_changed.connect(lambda m: self.show_toast(f"已切换为{'全自动模式' if m == 'auto' else '审校后合成模式'}"))
 
         self.roles_page.extract_roles_requested.connect(self._extract_roles)
+        self.roles_page.preview_voice_requested.connect(self._preview_role_voice)
         self.roles_page.notify_requested.connect(self.show_toast)
 
         self.review_page.preview_segment_requested.connect(self._preview_segment)
@@ -253,11 +260,19 @@ class MainWindow(QMainWindow):
 
     def apply_theme(self, theme_name: str) -> None:
         self._tokens = get_tokens(theme_name)
+        icons_dir = self.ctx.paths.resources_dir / "icons"
         app = QApplication.instance()
         if isinstance(app, QApplication):
-            app.setStyleSheet(build_stylesheet(self._tokens))
+            # 强制同步 Qt ColorScheme 与完整 QPalette，彻底杜绝 Windows 11 系统暗色模式渗漏到亮色主题
+            try:
+                scheme = Qt.ColorScheme.Dark if theme_name == "dark" else Qt.ColorScheme.Light
+                app.styleHints().setColorScheme(scheme)
+            except Exception:
+                pass
+            app.setPalette(build_palette(self._tokens))
+            app.setStyleSheet(build_stylesheet(self._tokens, icons_dir))
 
-        self._logo_lbl.setPixmap(render_svg_icon("auto_awesome", self._tokens.primary, 26).pixmap(26, 26))
+        self._logo_lbl.setPixmap(render_app_logo_pixmap(icons_dir, 30))
         self._theme_btn._icon_name = "light_mode" if theme_name == "dark" else "dark_mode"
         self._theme_btn.apply_theme(self._tokens)
         self._fab_new.apply_theme(self._tokens)
@@ -424,6 +439,38 @@ class MainWindow(QMainWindow):
 
         self.ctx.runtime.submit("extract_roles", _job, "DeepSeek 抽取角色圣经")
 
+    def _preview_role_voice(self, reference_id: str, role_name: str, speed: float, volume_db: float) -> None:
+        if not self._ensure_keys_ready(need_llm=False, need_fish=True):
+            return
+        import hashlib
+
+        text = f"你好，我是{role_name}。这是一段角色音色试听，希望能呈现出贴合人物性格的语气。"
+        self.show_toast(f"正在生成「{role_name}」音色试听...")
+        samples_dir = self.ctx.voice_samples_dir
+
+        async def _job() -> tuple[str, str]:
+            client = self.ctx.create_fish_client()
+            try:
+                h = hashlib.sha256(f"{reference_id}|{speed:.2f}|{volume_db:.1f}|{text}".encode("utf-8")).hexdigest()[:16]
+                dest = samples_dir / f"role_{h}.mp3"
+                if not (dest.is_file() and dest.stat().st_size > 200):
+                    audio_bytes = await client.synthesize(
+                        text=text,
+                        reference_id=reference_id,
+                        model_id="s3-pro-free",
+                        speed=speed,
+                        volume_db=volume_db,
+                        audio_format="mp3",
+                        latency="normal",
+                    )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(audio_bytes)
+                return str(dest), f"角色试听 · {role_name}"
+            finally:
+                await client.aclose()
+
+        self.ctx.runtime.submit("preview_seg", _job, f"试听角色 {role_name}")
+
     def _preview_segment(self, seg: Segment, bypass_cache: bool) -> None:
         book = self.ctx.current_book
         if not book or not self._ensure_keys_ready(need_llm=False, need_fish=True):
@@ -536,7 +583,7 @@ class MainWindow(QMainWindow):
                 self.show_toast(f"处理完成（导出 {done_n} 章 / 待审校 {ann_n} 章）")
 
     def _on_task_failed(self, task_id: str, err: str) -> None:
-        if task_id in ("test_llm", "test_fish", "voice_search", "check_update", "download_update"):
+        if task_id in ("test_llm", "test_fish", "voice_search", "voice_audition", "check_update", "download_update"):
             return
         self.queue_page.set_running_state("任务异常中止", False, "error")
         self.queue_page.append_log(f"[错误] {err}")

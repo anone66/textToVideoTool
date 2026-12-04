@@ -26,7 +26,10 @@ from PySide6.QtWidgets import (
 )
 
 from novelvoice.core.audio_engine import batch_export_chapters_structured
-from novelvoice.core.models import Chapter, ChapterStatus
+from novelvoice.core.fish_client import FishAudioClient, FishVoiceModel
+from novelvoice.core.models import Chapter, ChapterStatus, FishSettings
+from novelvoice.core.voice_cache import VoiceLibraryCache
+from novelvoice.infra.config import ResourceCatalog
 from novelvoice.infra.paths import resolve_paths
 from novelvoice.infra.updater import (
     UpdateError,
@@ -323,3 +326,60 @@ async def test_data_safe_updater_online_and_local_zip(tmp_path: Path) -> None:
     assert "/XD data" in bat_text
     assert "robocopy" in bat_text
     bat.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+async def test_voice_library_5min_cache_and_sample_download(tmp_path: Path) -> None:
+    cache_file = tmp_path / "voice_cache.json"
+    cache = VoiceLibraryCache(cache_file, ttl_sec=300.0)
+    sample_voices = [
+        FishVoiceModel(
+            id="9a9cf47702da476aa4629e2506d4a857",
+            title="沉稳旁白男声",
+            tags=["旁白", "男声"],
+            task_count=12345,
+            sample_audio_url="https://example.com/sample.mp3",
+        )
+    ]
+
+    import time
+
+    t0 = time.time()
+    cache.put("旁白", language="zh", self_only=False, total=50, items=sample_voices, now=t0)
+
+    # 2 分钟后命中缓存
+    hit = cache.get("旁白", language="zh", self_only=False, now=t0 + 120.0)
+    assert hit is not None
+    total, items, remain = hit
+    assert total == 50 and len(items) == 1 and items[0].title == "沉稳旁白男声"
+    assert abs(remain - 180.0) < 1.0
+
+    # 重启后重新从磁盘加载仍在有效期内
+    reloaded = VoiceLibraryCache(cache_file, ttl_sec=300.0)
+    assert reloaded.get("旁白", language="zh", self_only=False, now=t0 + 60.0) is not None
+
+    # 超过 5 分钟（300 秒）后自动过期
+    assert cache.get("旁白", language="zh", self_only=False, now=t0 + 301.0) is None
+
+    # 测试官方示例音频下载与本地磁盘复用（仅请求一次网络）
+    calls = 0
+
+    def sample_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=b"ID3" + b"\x00" * 400)
+
+    paths = resolve_paths(force_data_dir=tmp_path / "data")
+    catalog = ResourceCatalog(paths)
+    client = FishAudioClient(
+        "fish-key",
+        FishSettings(),
+        catalog,
+        transport=httpx.MockTransport(sample_handler),
+    )
+    dest = tmp_path / "samples" / "v1.mp3"
+    p1 = await client.download_sample_audio("https://example.com/sample.mp3", dest)
+    p2 = await client.download_sample_audio("https://example.com/sample.mp3", dest)
+    await client.aclose()
+    assert p1 == p2 and dest.is_file() and calls == 1
+

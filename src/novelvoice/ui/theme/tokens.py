@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtGui import QColor, QPalette
 
 
 @dataclass(frozen=True)
@@ -113,8 +116,45 @@ def get_tokens(theme_name: str) -> M3Tokens:
     return DARK_TOKENS if theme_name == "dark" else LIGHT_TOKENS
 
 
-def build_stylesheet(t: M3Tokens) -> str:
+def build_palette(t: M3Tokens) -> QPalette:
+    """构建完整 QPalette 覆盖 Windows 11 系统暗色主题渗漏，确保亮/暗模式下拉菜单、勾选框与系统弹窗一致。"""
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor(t.canvas))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(t.text_primary))
+    pal.setColor(QPalette.ColorRole.Base, QColor(t.surface))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(t.surface_variant))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(t.surface))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(t.text_primary))
+    pal.setColor(QPalette.ColorRole.Text, QColor(t.text_primary))
+    pal.setColor(QPalette.ColorRole.Button, QColor(t.surface_variant))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(t.text_primary))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor(t.on_primary))
+    pal.setColor(QPalette.ColorRole.Link, QColor(t.primary))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(t.nav_active_pill))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(t.nav_active_text))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(t.text_secondary))
+    pal.setColor(QPalette.ColorRole.Mid, QColor(t.outline))
+    pal.setColor(QPalette.ColorRole.Light, QColor(t.surface))
+    pal.setColor(QPalette.ColorRole.Dark, QColor(t.outline_strong))
+    return pal
+
+
+def build_stylesheet(t: M3Tokens, icons_dir: Path | None = None) -> str:
     """生成高还原度 Google Material Design 3 风格全局 QSS。"""
+    is_dark = t.name == "dark"
+    check_svg_url = ""
+    arrow_svg_url = ""
+    if icons_dir is not None:
+        check_file = icons_dir / ("check_dark.svg" if is_dark else "check_light.svg")
+        arrow_file = icons_dir / ("arrow_down_dark.svg" if is_dark else "arrow_down_light.svg")
+        if check_file.is_file():
+            check_svg_url = check_file.resolve().as_posix()
+        if arrow_file.is_file():
+            arrow_svg_url = arrow_file.resolve().as_posix()
+
+    check_image_css = f'image: url("{check_svg_url}");' if check_svg_url else ""
+    arrow_image_css = f'image: url("{arrow_svg_url}");' if arrow_svg_url else ""
+
     return f"""
     QWidget {{
         font-family: "Microsoft YaHei UI", "Segoe UI", "Noto Sans SC", "PingFang SC", sans-serif;
@@ -199,18 +239,76 @@ def build_stylesheet(t: M3Tokens) -> str:
         border: 1px solid {t.outline};
     }}
 
+    QComboBox {{
+        padding-right: 28px;
+    }}
+
     QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
         border: none;
-        width: 24px;
+        width: 26px;
+        background: transparent;
+    }}
+
+    QComboBox::down-arrow {{
+        width: 14px;
+        height: 14px;
+        {arrow_image_css}
     }}
 
     QComboBox QAbstractItemView {{
         background-color: {t.surface};
+        color: {t.text_primary};
         border: 1px solid {t.outline};
         border-radius: 10px;
         padding: 4px;
+        outline: none;
         selection-background-color: {t.nav_active_pill};
         selection-color: {t.nav_active_text};
+    }}
+
+    QComboBox QAbstractItemView::item {{
+        background-color: {t.surface};
+        color: {t.text_primary};
+        padding: 6px 10px;
+        min-height: 24px;
+        border-radius: 6px;
+    }}
+
+    QComboBox QAbstractItemView::item:hover,
+    QComboBox QAbstractItemView::item:selected {{
+        background-color: {t.nav_active_pill};
+        color: {t.nav_active_text};
+    }}
+
+    /* Material 3 勾选框（明确绘制亮/暗模式边框、背景与 SVG 对钩） */
+    QCheckBox {{
+        spacing: 8px;
+        color: {t.text_primary};
+    }}
+
+    QCheckBox::indicator {{
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
+        border: 2px solid {t.outline_strong};
+        background-color: {t.surface};
+    }}
+
+    QCheckBox::indicator:hover {{
+        border-color: {t.primary};
+    }}
+
+    QCheckBox::indicator:checked {{
+        border: 2px solid {t.primary};
+        background-color: {t.primary};
+        {check_image_css}
+    }}
+
+    QCheckBox::indicator:disabled {{
+        border-color: {t.outline};
+        background-color: {t.surface_variant};
     }}
 
     /* 按钮变体 */
@@ -286,6 +384,29 @@ def build_stylesheet(t: M3Tokens) -> str:
     }}
     QPushButton[variant="icon"]:hover {{
         background-color: {t.nav_hover_pill};
+    }}
+
+    /* 表格行内与紧凑工具条按钮（防止被大 padding 裁切文字） */
+    QPushButton[compact="true"] {{
+        padding: 3px 12px;
+        border-radius: 14px;
+        font-size: 12px;
+    }}
+
+    /* 表格内嵌编辑器与输入控件（防止默认 7px 上下 padding 压扁文字导致无法输入） */
+    QTableView QLineEdit, QTableWidget QLineEdit,
+    QTableView QComboBox, QTableWidget QComboBox,
+    QTableView QSpinBox, QTableWidget QSpinBox,
+    QTableView QDoubleSpinBox, QTableWidget QDoubleSpinBox {{
+        padding: 2px 8px;
+        border-radius: 8px;
+        min-height: 24px;
+        font-size: 13px;
+    }}
+    QTableView QLineEdit:focus, QTableWidget QLineEdit:focus {{
+        padding: 1px 7px;
+        border: 2px solid {t.primary};
+        background-color: {t.surface};
     }}
 
     /* 左侧导航胶囊按钮 */
