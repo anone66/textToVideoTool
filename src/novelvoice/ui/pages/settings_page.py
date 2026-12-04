@@ -2,22 +2,33 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
+from novelvoice import __version__
 from novelvoice.core.models import WorkflowMode
+from novelvoice.infra.updater import (
+    UpdateInfo,
+    apply_local_zip_update,
+    check_remote_update,
+    download_update_package,
+)
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.theme.tokens import LIGHT_TOKENS, M3Tokens
 from novelvoice.ui.widgets.m3_widgets import M3Button, M3Card, M3Chip
@@ -27,6 +38,7 @@ class SettingsPage(QWidget):
     theme_changed = Signal(str)
     settings_saved = Signal()
     notify_requested = Signal(str)
+    restart_for_update_requested = Signal()
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -207,6 +219,46 @@ class SettingsPage(QWidget):
         net_card.body_layout.addLayout(net_form)
         col.addWidget(net_card)
 
+        # 5. 软件更新卡（无损保留 data/ 目录）
+        upd_card = M3Card(padding=18)
+        upd_head = QHBoxLayout()
+        upd_t = QLabel("程序更新（无损保留全部本地数据）")
+        upd_t.setObjectName("SectionTitle")
+        self._ver_chip = M3Chip(f"当前版本 v{__version__}", "info")
+        upd_head.addWidget(upd_t)
+        upd_head.addWidget(self._ver_chip)
+        upd_head.addStretch()
+        upd_card.body_layout.addLayout(upd_head)
+
+        upd_note = QLabel(
+            "更新过程严格排除 data/ 目录，您的项目数据库、DPAPI 加密密钥、配置文件、单句音频缓存及本地背景音乐均不会被覆盖或删除。"
+        )
+        upd_note.setObjectName("MutedText")
+        upd_note.setWordWrap(True)
+        upd_card.body_layout.addWidget(upd_note)
+
+        upd_form = QFormLayout()
+        upd_form.setSpacing(10)
+        self._update_url_edit = QLineEdit()
+        self._update_url_edit.setPlaceholderText(
+            "更新清单 URL（支持自定义 JSON 或 https://api.github.com/repos/作者/仓库/releases/latest）"
+        )
+        upd_form.addRow("在线更新地址：", self._update_url_edit)
+        upd_card.body_layout.addLayout(upd_form)
+
+        upd_btns = QHBoxLayout()
+        self._check_upd_btn = M3Button("检查在线更新", variant="outlined", icon_name="system_update")
+        self._check_upd_btn.clicked.connect(self._check_online_update)
+        self._local_upd_btn = M3Button("从本地 ZIP 更新包更新", variant="tonal", icon_name="folder_open")
+        self._local_upd_btn.clicked.connect(self._apply_local_zip)
+        self._upd_status_chip = M3Chip("随时可检查或导入新版便携包", "neutral")
+        upd_btns.addWidget(self._check_upd_btn)
+        upd_btns.addWidget(self._local_upd_btn)
+        upd_btns.addWidget(self._upd_status_chip)
+        upd_btns.addStretch()
+        upd_card.body_layout.addLayout(upd_btns)
+        col.addWidget(upd_card)
+
         scroll.setWidget(scroll_host)
         outer.addWidget(scroll)
 
@@ -216,7 +268,17 @@ class SettingsPage(QWidget):
 
     def apply_theme(self, tokens: M3Tokens) -> None:
         self._tokens = tokens
-        for w in (self._save_btn, self._test_llm_btn, self._test_fish_btn, self._llm_test_chip, self._fish_test_chip):
+        for w in (
+            self._save_btn,
+            self._test_llm_btn,
+            self._test_fish_btn,
+            self._llm_test_chip,
+            self._fish_test_chip,
+            self._ver_chip,
+            self._check_upd_btn,
+            self._local_upd_btn,
+            self._upd_status_chip,
+        ):
             w.apply_theme(tokens)
 
     def load_from_config(self) -> None:
@@ -250,6 +312,7 @@ class SettingsPage(QWidget):
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
         self._llm_proxy_edit.setText(cfg.proxy.llm_proxy)
         self._fish_proxy_edit.setText(cfg.proxy.fish_proxy)
+        self._update_url_edit.setText(cfg.update_manifest_url)
 
     def _populate_preset_models(self, preset_id: str, selected_model: str) -> None:
         self._llm_model_combo.clear()
@@ -323,6 +386,7 @@ class SettingsPage(QWidget):
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
         cfg.proxy.llm_proxy = self._llm_proxy_edit.text().strip()
         cfg.proxy.fish_proxy = self._fish_proxy_edit.text().strip()
+        cfg.update_manifest_url = self._update_url_edit.text().strip()
 
         self.ctx.save_config()
         if theme_changed:
@@ -358,6 +422,75 @@ class SettingsPage(QWidget):
 
         self.ctx.runtime.submit("test_fish", _job, "测试 Fish Audio 连接")
 
+    def _check_online_update(self) -> None:
+        self._save_all()
+        url = self.ctx.config.update_manifest_url.strip()
+        if not url:
+            QMessageBox.information(
+                self,
+                "未配置更新地址",
+                "请先填写在线更新清单 URL（或直接点击「从本地 ZIP 更新包更新」使用离线便携包无损更新）。",
+            )
+            return
+        self._upd_status_chip.set_chip("正在检查新版本...", "info")
+        self._check_upd_btn.setEnabled(False)
+
+        async def _job() -> UpdateInfo:
+            return await check_remote_update(url, __version__, proxy_settings=self.ctx.config.proxy)
+
+        self.ctx.runtime.submit("check_update", _job, "检查在线更新")
+
+    def _download_and_apply_update(self, info: UpdateInfo) -> None:
+        if not info.download_url:
+            QMessageBox.information(self, "发现新版本", f"发现新版本 v{info.latest_version}，但清单未提供直链下载地址。")
+            return
+        self._upd_status_chip.set_chip(f"正在下载 v{info.latest_version}...", "info")
+        self._check_upd_btn.setEnabled(False)
+        dest_zip = self.ctx.paths.data_dir / "updates" / f"NovelVoice-{info.latest_version}.zip"
+
+        async def _job() -> Path:
+            return await download_update_package(
+                info.download_url,
+                dest_zip,
+                expected_sha256=info.sha256,
+                proxy_settings=self.ctx.config.proxy,
+            )
+
+        self.ctx.runtime.submit("download_update", _job, f"下载更新包 v{info.latest_version}")
+
+    def _apply_local_zip(self) -> None:
+        zip_str, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择新版便携更新包（保留 data/ 全部数据）",
+            "",
+            "便携更新包 (*.zip)",
+        )
+        if not zip_str:
+            return
+        self._run_zip_install(Path(zip_str))
+
+    def _run_zip_install(self, zip_path: Path) -> None:
+        reply = QMessageBox.question(
+            self,
+            "确认执行无损更新",
+            f"即将使用以下更新包更新程序文件：\n{zip_path.name}\n\n"
+            "您的 data/ 目录（小说项目、API 密钥、音频缓存、背景音乐）将被完整保留。\n确认继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            needs_exit, msg = apply_local_zip_update(zip_path, self.ctx.paths.app_root)
+        except Exception as exc:
+            self._upd_status_chip.set_chip("更新失败", "error")
+            QMessageBox.warning(self, "更新失败", str(exc))
+            return
+
+        self._upd_status_chip.set_chip("更新已就绪", "success")
+        QMessageBox.information(self, "程序更新", msg)
+        if needs_exit:
+            self.restart_for_update_requested.emit()
+
     def _on_test_finished(self, task_id: str, result: object) -> None:
         if task_id == "test_llm":
             self._test_llm_btn.setEnabled(True)
@@ -367,6 +500,29 @@ class SettingsPage(QWidget):
             self._test_fish_btn.setEnabled(True)
             ok, msg, _ = result  # type: ignore[misc]
             self._fish_test_chip.set_chip(msg, "success" if ok else "error")
+        elif task_id == "check_update":
+            self._check_upd_btn.setEnabled(True)
+            info = result
+            assert isinstance(info, UpdateInfo)
+            if not info.has_update:
+                self._upd_status_chip.set_chip(f"已是最新版 (v{info.current_version})", "success")
+                self.notify_requested.emit("当前已是最新版本")
+            else:
+                self._upd_status_chip.set_chip(f"发现新版本 v{info.latest_version}", "warning")
+                ans = QMessageBox.question(
+                    self,
+                    f"发现新版本 v{info.latest_version}",
+                    f"当前版本：v{info.current_version}\n最新版本：v{info.latest_version}\n\n"
+                    f"更新说明：\n{info.notes or '（无详细说明）'}\n\n是否立即下载并无损更新（保留全部 data/ 数据）？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._download_and_apply_update(info)
+        elif task_id == "download_update":
+            self._check_upd_btn.setEnabled(True)
+            zip_path = result
+            assert isinstance(zip_path, Path)
+            self._run_zip_install(zip_path)
 
     def _on_test_failed(self, task_id: str, err: str) -> None:
         if task_id == "test_llm":
@@ -375,3 +531,7 @@ class SettingsPage(QWidget):
         elif task_id == "test_fish":
             self._test_fish_btn.setEnabled(True)
             self._fish_test_chip.set_chip(f"测试失败：{err}", "error")
+        elif task_id in ("check_update", "download_update"):
+            self._check_upd_btn.setEnabled(True)
+            self._upd_status_chip.set_chip(f"更新失败：{err[:40]}", "error")
+            QMessageBox.warning(self, "检查/下载更新失败", err)

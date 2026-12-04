@@ -85,22 +85,24 @@ class PortablePaths:
             d.mkdir(parents=True, exist_ok=True)
 
     def resolve_ffmpeg(self) -> str | None:
-        """优先查找便携包内置 tools/ffmpeg(.exe)，否则回退到系统 PATH。"""
-        candidates = [
-            self.app_root / "tools" / "ffmpeg.exe",
-            self.app_root / "tools" / "ffmpeg",
-        ]
-        for cand in candidates:
+        """优先查找当前平台匹配的内置 tools/ffmpeg(.exe)，否则回退到系统 PATH。"""
+        if sys.platform == "win32":
+            cand = self.app_root / "tools" / "ffmpeg.exe"
+            if cand.is_file():
+                return str(cand)
+        else:
+            cand = self.app_root / "tools" / "ffmpeg"
             if cand.is_file():
                 return str(cand)
         return shutil.which("ffmpeg")
 
     def resolve_ffprobe(self) -> str | None:
-        candidates = [
-            self.app_root / "tools" / "ffprobe.exe",
-            self.app_root / "tools" / "ffprobe",
-        ]
-        for cand in candidates:
+        if sys.platform == "win32":
+            cand = self.app_root / "tools" / "ffprobe.exe"
+            if cand.is_file():
+                return str(cand)
+        else:
+            cand = self.app_root / "tools" / "ffprobe"
             if cand.is_file():
                 return str(cand)
         return shutil.which("ffprobe")

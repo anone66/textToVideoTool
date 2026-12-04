@@ -46,8 +46,8 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         "--output-filename=NovelVoice.exe",
         "--company-name=NovelVoice",
         "--product-name=NovelVoice Studio",
-        "--file-version=0.1.0.0",
-        "--product-version=0.1.0.0",
+        "--file-version=0.2.0.0",
+        "--product-version=0.2.0.0",
         "--assume-yes-for-downloads",
         str(entry),
     ]
@@ -63,10 +63,15 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
     # 复制 resources 配置文件与提示词模板
     shutil.copytree(ROOT / "resources", PORTABLE_DIR / "resources", dirs_exist_ok=True)
 
-    # 复制便携版内置 ffmpeg.exe
+    # 复制便携版内置 ffmpeg.exe（优先 --ffmpeg，其次项目 tools/ffmpeg.exe，再回退 PATH）
     tools_dir = PORTABLE_DIR / "tools"
     tools_dir.mkdir(parents=True, exist_ok=True)
-    resolved_ffmpeg = ffmpeg_path or (Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg") else None)
+    local_bundled = ROOT / "tools" / "ffmpeg.exe"
+    resolved_ffmpeg = (
+        ffmpeg_path
+        or (local_bundled if local_bundled.is_file() else None)
+        or (Path(shutil.which("ffmpeg")) if shutil.which("ffmpeg") else None)
+    )
     if resolved_ffmpeg and resolved_ffmpeg.is_file():
         shutil.copy2(resolved_ffmpeg, tools_dir / "ffmpeg.exe")
         print(f"已内置 FFmpeg：{resolved_ffmpeg}")

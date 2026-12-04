@@ -12,6 +12,7 @@ from novelvoice.infra.logging_setup import setup_logging
 from novelvoice.infra.paths import resolve_paths
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.main_window import MainWindow
+from novelvoice.ui.widgets.focus_guard import install_focus_guard
 
 
 def main() -> int:
@@ -21,6 +22,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
+    install_focus_guard(app)
 
     paths = resolve_paths()
     ctx = AppContext(paths)

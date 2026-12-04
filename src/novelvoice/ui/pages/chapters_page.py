@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (
 
 from novelvoice.core.models import Chapter, ChapterStatus, WorkflowMode
 from novelvoice.ui.context import AppContext
+from novelvoice.ui.pages.export_dialog import BatchExportDialog
 from novelvoice.ui.theme.tokens import LIGHT_TOKENS, M3Tokens
-from novelvoice.ui.widgets.m3_widgets import ChipKind, M3Button, M3Card, M3Chip, M3Switch
+from novelvoice.ui.widgets.m3_widgets import ChipKind, M3Button, M3Card, M3Chip, M3Switch, PlaylistItem
 
 _STATUS_DISPLAY: dict[ChapterStatus, tuple[str, ChipKind]] = {
     ChapterStatus.RAW: ("未处理", "neutral"),
@@ -44,6 +45,8 @@ class ChaptersPage(QWidget):
     run_chapters_requested = Signal(list)  # list[chapter_id]
     open_review_requested = Signal(str)  # chapter_id
     play_audio_requested = Signal(str, str)  # file_path, title
+    enqueue_playlist_requested = Signal(list, bool)  # list[PlaylistItem], replace
+    notify_requested = Signal(str)
     mode_changed = Signal(str)
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
@@ -79,15 +82,23 @@ class ChaptersPage(QWidget):
         self._open_dir_btn = M3Button("打开导出目录", variant="outlined", icon_name="folder_open")
         self._open_dir_btn.clicked.connect(self._open_export_dir)
 
+        self._batch_export_btn = M3Button("批量导出音频", variant="outlined", icon_name="download")
+        self._batch_export_btn.setToolTip("批量整理导出已合并的 MP3 为「项目-章节-音频」结构")
+        self._batch_export_btn.clicked.connect(self._open_batch_export)
+
+        self._play_all_btn = M3Button("循环播放已完成", variant="tonal", icon_name="playlist_play")
+        self._play_all_btn.setToolTip("将所有已合并完成的章节按顺序加入播放列表并循环播放")
+        self._play_all_btn.clicked.connect(self._enqueue_all_done)
+
         head.addWidget(self._auto_lbl)
         head.addWidget(self._auto_switch)
         head.addSpacing(8)
-        head.addWidget(self._open_dir_btn)
         head.addWidget(self._run_btn)
         root.addLayout(head)
 
-        # 快捷选择栏
+        # 第二行工具栏：快捷选择 + 播放列表/批量导出/打开目录
         sel_bar = QHBoxLayout()
+        sel_bar.setSpacing(8)
         self._sel_all_btn = M3Button("全选", variant="text")
         self._sel_all_btn.clicked.connect(lambda: self._set_all_checked(True))
         self._sel_none_btn = M3Button("取消全选", variant="text")
@@ -99,6 +110,10 @@ class ChaptersPage(QWidget):
         sel_bar.addWidget(self._sel_all_btn)
         sel_bar.addWidget(self._sel_none_btn)
         sel_bar.addWidget(self._sel_unfinished_btn)
+        sel_bar.addSpacing(12)
+        sel_bar.addWidget(self._play_all_btn)
+        sel_bar.addWidget(self._batch_export_btn)
+        sel_bar.addWidget(self._open_dir_btn)
         sel_bar.addStretch()
         sel_bar.addWidget(self._count_lbl)
         root.addLayout(sel_bar)
@@ -121,7 +136,7 @@ class ChaptersPage(QWidget):
         self._table.setColumnWidth(1, 64)
         self._table.setColumnWidth(3, 84)
         self._table.setColumnWidth(4, 118)
-        self._table.setColumnWidth(5, 200)
+        self._table.setColumnWidth(5, 255)
         card.body_layout.addWidget(self._table)
         root.addWidget(card, 1)
 
@@ -131,6 +146,8 @@ class ChaptersPage(QWidget):
             self._auto_switch,
             self._run_btn,
             self._open_dir_btn,
+            self._batch_export_btn,
+            self._play_all_btn,
             self._sel_all_btn,
             self._sel_none_btn,
             self._sel_unfinished_btn,
@@ -176,7 +193,7 @@ class ChaptersPage(QWidget):
 
         self._table.setRowCount(len(visible))
         for row, ch in enumerate(visible):
-            self._table.setRowHeight(row, 46)
+            self._table.setRowHeight(row, 50)
 
             cb_wrap = QWidget()
             cb_lay = QHBoxLayout(cb_wrap)
@@ -219,19 +236,31 @@ class ChaptersPage(QWidget):
             act_lay.setSpacing(6)
 
             rev_btn = M3Button("剧本审校", variant="text")
-            rev_btn.setMinimumHeight(28)
+            rev_btn.setFixedHeight(30)
+            rev_btn.setStyleSheet("padding: 2px 10px; border-radius: 14px;")
             rev_btn.apply_theme(self._tokens)
             rev_btn.clicked.connect(lambda _=False, cid=ch.id: self.open_review_requested.emit(cid))
             act_lay.addWidget(rev_btn)
 
             if ch.export_path and Path(ch.export_path).is_file():
                 play_btn = M3Button("播放", variant="tonal")
-                play_btn.setMinimumHeight(28)
+                play_btn.setFixedHeight(30)
+                play_btn.setStyleSheet("padding: 2px 12px; border-radius: 14px;")
                 play_btn.apply_theme(self._tokens)
                 play_btn.clicked.connect(
                     lambda _=False, p=ch.export_path, t=ch.title: self.play_audio_requested.emit(p, t)
                 )
                 act_lay.addWidget(play_btn)
+
+                add_q_btn = M3Button("+列表", variant="outlined")
+                add_q_btn.setFixedHeight(30)
+                add_q_btn.setStyleSheet("padding: 2px 10px; border-radius: 14px;")
+                add_q_btn.setToolTip("加入播放列表循环播放")
+                add_q_btn.apply_theme(self._tokens)
+                add_q_btn.clicked.connect(
+                    lambda _=False, c=ch: self._enqueue_single_done(c)
+                )
+                act_lay.addWidget(add_q_btn)
 
             act_lay.addStretch()
             self._table.setCellWidget(row, 5, act_wrap)
@@ -288,6 +317,43 @@ class ChaptersPage(QWidget):
             QMessageBox.information(self, "未选择章节", "请先勾选至少一个章节。")
             return
         self.run_chapters_requested.emit(ids)
+
+    def _done_chapters_with_files(self) -> list[Chapter]:
+        return [
+            c
+            for c in self._chapters
+            if c.export_path and Path(c.export_path).is_file()
+        ]
+
+    def _enqueue_single_done(self, ch: Chapter) -> None:
+        if not ch.export_path or not Path(ch.export_path).is_file():
+            return
+        item = PlaylistItem(file_path=ch.export_path, title=f"{ch.chapter_index:03d}. {ch.title}", chapter_id=ch.id)
+        self.enqueue_playlist_requested.emit([item], False)
+
+    def _enqueue_all_done(self) -> None:
+        done = self._done_chapters_with_files()
+        if not done:
+            QMessageBox.information(self, "暂无已完成音频", "当前还没有已合并完成的章节音频可以播放。")
+            return
+        items = [
+            PlaylistItem(file_path=c.export_path, title=f"{c.chapter_index:03d}. {c.title}", chapter_id=c.id)
+            for c in done
+        ]
+        self.enqueue_playlist_requested.emit(items, True)
+
+    def _open_batch_export(self) -> None:
+        if not self.ctx.current_book:
+            return
+        all_done = self._done_chapters_with_files()
+        if not all_done:
+            QMessageBox.information(self, "暂无已完成音频", "当前还没有已合并完成的章节音频可以导出。")
+            return
+        selected_ids = set(self._selected_chapter_ids())
+        selected_done = [c for c in all_done if c.id in selected_ids]
+        dlg = BatchExportDialog(self.ctx.current_book, all_done, selected_done, self)
+        if dlg.exec() == BatchExportDialog.DialogCode.Accepted and dlg.exported_count > 0:
+            self.notify_requested.emit(f"已批量导出 {dlg.exported_count} 个章节音频")
 
     def _open_export_dir(self) -> None:
         if not self.ctx.current_book:

@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import wave
 from dataclasses import dataclass, field
@@ -13,7 +16,7 @@ from pathlib import Path
 from mutagen.id3 import ID3, TALB, TIT2, TPE1, TRCK
 from mutagen.mp3 import MP3
 
-from novelvoice.core.models import AudioExportSettings, BgmMode, Clip, ClipStatus, Segment
+from novelvoice.core.models import AudioExportSettings, BgmMode, Chapter, Clip, ClipStatus, Segment
 
 logger = logging.getLogger(__name__)
 
@@ -83,17 +86,64 @@ class AudioMixPlan:
     mood_cues: list[BgmCue] = field(default_factory=list)
 
 
-async def _run_ffmpeg(ffmpeg_bin: str, args: list[str]) -> None:
+async def _run_ffmpeg(ffmpeg_bin: str, args: list[str], *, cwd: Path | None = None) -> None:
     cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *args]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    kwargs: dict[str, object] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if sys.platform == "win32":
+        # 彻底禁止 Windows 11 下子进程弹出黑色控制台窗口
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)  # type: ignore[arg-type]
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
         err_text = stderr.decode("utf-8", errors="replace").strip()
         raise AudioEngineError(f"FFmpeg 执行失败（退出码 {proc.returncode}）：{err_text}")
+
+
+def batch_export_chapters_structured(
+    *,
+    book_title: str,
+    chapters: list[Chapter],
+    destination_root: Path,
+    nested_chapter_dirs: bool = True,
+    include_text_file: bool = False,
+) -> tuple[Path, list[Path]]:
+    """将已合并完成的章节音频批量导出到目标目录，默认形成「项目 / 章节 / 音频」三级结构。"""
+    project_dir = destination_root / sanitize_filename(book_title, max_len=80)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    exported: list[Path] = []
+
+    for ch in chapters:
+        if not ch.export_path:
+            continue
+        src = Path(ch.export_path)
+        if not src.is_file():
+            continue
+
+        chapter_folder_name = sanitize_filename(f"{ch.chapter_index:03d}_{ch.title}", max_len=80)
+        ext = src.suffix or ".mp3"
+        audio_filename = f"{chapter_folder_name}{ext}"
+
+        if nested_chapter_dirs:
+            target_dir = project_dir / chapter_folder_name
+            target_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            target_dir = project_dir
+
+        dst = target_dir / audio_filename
+        shutil.copy2(src, dst)
+        exported.append(dst)
+
+        if include_text_file and (ch.clean_text or ch.raw_text):
+            txt_dst = target_dir / f"{chapter_folder_name}.txt"
+            txt_dst.write_text(f"{ch.title}\n\n{ch.clean_text or ch.raw_text}", encoding="utf-8")
+
+    return project_dir, exported
 
 
 def _write_mp3_tags(mp3_path: Path, *, book_title: str, author: str, chapter_title: str, track_no: int) -> None:
@@ -155,54 +205,74 @@ class AudioEngine:
                     silence_cache[clamped] = sp
                 return silence_cache[clamped]
 
-            # 1. 章首静音
-            if export_settings.pause_chapter_head_ms > 0:
-                concat_files.append(get_silence(export_settings.pause_chapter_head_ms))
+            # 2. 并发将每个已完成 clip 统一转为 44.1kHz stereo WAV（全在 tmp_dir 内使用短相对文件名）
+            convert_jobs: list[tuple[str, Path]] = []
+            ordered_items: list[tuple[str, Path | int]] = []  # ("wav", path) | ("sil", ms)
 
-            # 2. 将每个已完成 clip 统一转为 44.1kHz stereo WAV 以确保 concat 零爆音、零格式冲突
+            if export_settings.pause_chapter_head_ms > 0:
+                ordered_items.append(("sil", export_settings.pause_chapter_head_ms))
+
             converted_idx = 0
             for seg in segments:
                 clip = clips_by_segment.get(seg.id)
-                if clip and clip.status == ClipStatus.DONE and clip.file_path and Path(clip.file_path).is_file():
-                    converted_idx += 1
-                    norm_wav = tmp_dir / f"seg_{converted_idx:05d}.wav"
+                if clip and clip.status == ClipStatus.DONE and clip.file_path:
+                    src_clip = Path(clip.file_path)
+                    if src_clip.is_file() and src_clip.stat().st_size > 0:
+                        converted_idx += 1
+                        norm_wav = tmp_dir / f"seg_{converted_idx:05d}.wav"
+                        convert_jobs.append((str(src_clip.resolve()), norm_wav))
+                        ordered_items.append(("wav", norm_wav))
+                if seg.pause_after_ms > 0:
+                    ordered_items.append(("sil", seg.pause_after_ms))
+
+            if export_settings.pause_chapter_tail_ms > 0:
+                ordered_items.append(("sil", export_settings.pause_chapter_tail_ms))
+
+            conv_sem = asyncio.Semaphore(4)
+
+            async def _convert_one(src_path: str, dst_wav: Path) -> None:
+                async with conv_sem:
                     await _run_ffmpeg(
                         ffmpeg,
                         [
                             "-i",
-                            clip.file_path,
+                            src_path,
+                            "-vn",
                             "-ar",
                             "44100",
                             "-ac",
                             "2",
                             "-c:a",
                             "pcm_s16le",
-                            str(norm_wav),
+                            dst_wav.name,
                         ],
+                        cwd=tmp_dir,
                     )
-                    concat_files.append(norm_wav)
-                # 插入段后停顿（含场景切换长静音与纯标点静音）
-                if seg.pause_after_ms > 0:
-                    concat_files.append(get_silence(seg.pause_after_ms))
 
-            # 3. 章尾静音
-            if export_settings.pause_chapter_tail_ms > 0:
-                concat_files.append(get_silence(export_settings.pause_chapter_tail_ms))
+            if convert_jobs:
+                await asyncio.gather(*(_convert_one(s, d) for s, d in convert_jobs))
+
+            for kind, val in ordered_items:
+                if kind == "wav":
+                    assert isinstance(val, Path)
+                    concat_files.append(val)
+                else:
+                    assert isinstance(val, int)
+                    concat_files.append(get_silence(val))
 
             if not concat_files:
                 raise AudioEngineError("本章没有任何可拼接的音频片段。")
 
+            # 使用纯相对文件名写入 concat.txt，彻底规避 Windows 反斜杠、中文路径与空格解析失败问题
             list_file = tmp_dir / "concat.txt"
-            list_lines = []
-            for p in concat_files:
-                escaped = str(p.resolve()).replace("'", "'\\''")
-                list_lines.append(f"file '{escaped}'")
-            list_file.write_text("\n".join(list_lines), encoding="utf-8")
+            list_lines = [f"file '{p.name}'" for p in concat_files]
+            list_file.write_text("\n".join(list_lines) + "\n", encoding="utf-8")
 
             voice_wav = tmp_dir / "voice_track.wav"
             await _run_ffmpeg(
                 ffmpeg,
-                ["-f", "concat", "-safe", "0", "-i", str(list_file), "-c:a", "pcm_s16le", str(voice_wav)],
+                ["-f", "concat", "-safe", "0", "-i", "concat.txt", "-c:a", "pcm_s16le", voice_wav.name],
+                cwd=tmp_dir,
             )
 
             # 可选人声响度归一（EBU R128）
@@ -315,7 +385,12 @@ class AudioEngine:
             else:
                 await _run_ffmpeg(ffmpeg, ["-i", str(final_wav), "-c:a", "pcm_s16le", str(tmp_out)])
 
-            output_path.write_bytes(tmp_out.read_bytes())
+            try:
+                shutil.copyfile(tmp_out, output_path)
+            except PermissionError as exc:
+                raise AudioEngineError(
+                    f"目标音频文件被占用无法写入：{output_path.name}（请先暂停播放器后再导出）"
+                ) from exc
 
         if export_settings.format.lower() == "mp3":
             _write_mp3_tags(

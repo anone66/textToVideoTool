@@ -34,12 +34,14 @@ from novelvoice.ui.pages.roles_page import RolesPage
 from novelvoice.ui.pages.settings_page import SettingsPage
 from novelvoice.ui.theme.icons import render_svg_icon
 from novelvoice.ui.theme.tokens import M3Tokens, build_stylesheet, get_tokens
+from novelvoice.ui.widgets.focus_guard import install_focus_guard
 from novelvoice.ui.widgets.m3_widgets import (
     M3Button,
     M3Card,
     M3NavButton,
     M3Snackbar,
     MiniAudioPlayer,
+    PlaylistItem,
 )
 
 
@@ -200,6 +202,12 @@ class MainWindow(QMainWindow):
         self.apply_theme(ctx.config.theme)
         self.navigate_to("home")
 
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            install_focus_guard(app)
+        # 避免启动时顶栏搜索框自动抢占焦点
+        self.setFocus()
+
         if show_disclaimer and not ctx.config.disclaimer_accepted:
             QTimer.singleShot(250, self._show_first_launch_disclaimer)
 
@@ -211,6 +219,8 @@ class MainWindow(QMainWindow):
         self.chapters_page.run_chapters_requested.connect(self._run_chapters)
         self.chapters_page.open_review_requested.connect(self._open_chapter_review)
         self.chapters_page.play_audio_requested.connect(self.audio_player.play_file)
+        self.chapters_page.enqueue_playlist_requested.connect(self._enqueue_playlist)
+        self.chapters_page.notify_requested.connect(self.show_toast)
         self.chapters_page.mode_changed.connect(lambda m: self.show_toast(f"已切换为{'全自动模式' if m == 'auto' else '审校后合成模式'}"))
 
         self.roles_page.extract_roles_requested.connect(self._extract_roles)
@@ -230,6 +240,7 @@ class MainWindow(QMainWindow):
         self.settings_page.theme_changed.connect(self.apply_theme)
         self.settings_page.settings_saved.connect(self._refresh_all_pages)
         self.settings_page.notify_requested.connect(self.show_toast)
+        self.settings_page.restart_for_update_requested.connect(self.close)
 
         # 后台异步运行时信号
         rt = self.ctx.runtime
@@ -344,6 +355,16 @@ class MainWindow(QMainWindow):
                 return False
         return True
 
+    def _enqueue_playlist(self, items: list[PlaylistItem], replace: bool) -> None:
+        added = self.audio_player.enqueue_tracks(items, play_immediately=True, replace=replace)
+        total = len(self.audio_player.playlist)
+        if replace:
+            self.show_toast(f"已载入 {total} 个已完成章节至播放列表（列表循环）")
+        elif added > 0:
+            self.show_toast(f"已加入播放列表（当前共 {total} 首，列表循环）")
+        else:
+            self.show_toast(f"该章节已在播放列表中（共 {total} 首）")
+
     def _run_chapters(self, chapter_ids: list[str]) -> None:
         book = self.ctx.current_book
         if not book:
@@ -351,6 +372,8 @@ class MainWindow(QMainWindow):
         need_fish = book.workflow_mode == WorkflowMode.AUTO
         if not self._ensure_keys_ready(need_llm=True, need_fish=need_fish):
             return
+        # 释放可能正在播放的 MP3 文件句柄，避免 Windows 重新导出时文件占用报错
+        self.audio_player.stop_and_hide()
 
         # 付费模型批量合成前给出费用预估确认
         model_info = self.ctx.catalog.get_fish_model_info(book.fish_model)
@@ -427,6 +450,7 @@ class MainWindow(QMainWindow):
         ch = repo.get_chapter(chapter_id)
         if not ch:
             return
+        self.audio_player.stop_and_hide()
         self.navigate_to("queue")
 
         async def _job() -> ChapterRunOutcome:
@@ -512,7 +536,7 @@ class MainWindow(QMainWindow):
                 self.show_toast(f"处理完成（导出 {done_n} 章 / 待审校 {ann_n} 章）")
 
     def _on_task_failed(self, task_id: str, err: str) -> None:
-        if task_id in ("test_llm", "test_fish", "voice_search"):
+        if task_id in ("test_llm", "test_fish", "voice_search", "check_update", "download_update"):
             return
         self.queue_page.set_running_state("任务异常中止", False, "error")
         self.queue_page.append_log(f"[错误] {err}")
