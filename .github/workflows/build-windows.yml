@@ -15,7 +15,6 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
-      NUITKA_CACHE_DIR: ${{ runner.temp }}\nuitka-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -63,6 +62,8 @@ jobs:
         run: uv run pytest tests/ -v
 
       - name: Build Nuitka standalone portable zip
+        env:
+          NUITKA_CACHE_DIR: ${{ runner.temp }}\nuitka-cache
         run: uv run python build/build_win.py --ffmpeg tools/ffmpeg.exe
 
       - name: Upload portable zip artifact
