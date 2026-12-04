@@ -24,7 +24,18 @@ BUILD_OUT = DIST_DIR / "nuitka_build"
 PORTABLE_DIR = DIST_DIR / "NovelVoice"
 
 
+def _configure_utf8_stdio() -> None:
+    """在英文区域 Windows（如 GitHub Actions cp1252）中避免打印中文触发 UnicodeEncodeError。"""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -> Path:
+    _configure_utf8_stdio()
     if sys.platform != "win32":
         print("[提示] 当前非 Windows 平台，Nuitka 无法交叉编译 Windows exe。请在 Windows 11 或 GitHub Actions windows-latest 上运行本脚本。")
         raise SystemExit(1)
@@ -60,7 +71,11 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
 
     nuitka_dist = BUILD_OUT / "main.dist"
     if not nuitka_dist.is_dir():
-        raise FileNotFoundError(f"未找到 Nuitka 输出目录：{nuitka_dist}")
+        dist_candidates = [p for p in BUILD_OUT.glob("*.dist") if p.is_dir()]
+        if dist_candidates:
+            nuitka_dist = dist_candidates[0]
+        else:
+            raise FileNotFoundError(f"未找到 Nuitka 输出目录：{nuitka_dist}")
 
     shutil.copytree(nuitka_dist, PORTABLE_DIR)
 
@@ -104,6 +119,7 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
 
 
 def main() -> None:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="构建 NovelVoice Studio Windows 11 免安装便携版")
     parser.add_argument("--ffmpeg", type=Path, default=None, help="ffmpeg.exe 本地路径（可选，不填则从 PATH 查找）")
     parser.add_argument("--no-zip", action="store_true", help="只输出便携目录，不压缩 zip")
