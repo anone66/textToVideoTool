@@ -303,9 +303,9 @@ async def test_data_safe_updater_online_and_local_zip(tmp_path: Path) -> None:
             transport=httpx.MockTransport(dl_handler),
         )
 
-    # 4. 执行本地更新并断言：程序文件已更新，data/ 100% 未受任何影响
-    needs_exit, _ = apply_local_zip_update(dl_path, app_root)
-    assert not needs_exit  # Linux 测试态就地完成
+    # 4. 执行就地无损更新并断言：程序文件已更新，data/ 100% 未受任何影响（跨平台一致）
+    needs_exit, _ = apply_local_zip_update(dl_path, app_root, force_in_place=True)
+    assert not needs_exit
     assert (app_root / "NovelVoice.exe").read_bytes() == b"NEW_EXE_V3"
     assert (app_root / "resources" / "config" / "new_flag.json").is_file()
     assert (app_root / "data" / "config.json").read_text(encoding="utf-8") == '{"theme":"dark","user_keep":true}'
@@ -319,9 +319,9 @@ async def test_data_safe_updater_online_and_local_zip(tmp_path: Path) -> None:
     with pytest.raises(UpdateError, match="非法路径"):
         stage_update_zip(bad_zip, tmp_path / "evil_stage")
 
-    # 6. 验证 Windows 延迟替换脚本生成包含 /XD data 保护参数
+    # 6. 验证 Windows 延迟替换脚本生成包含 /XD data 保护参数（execute=False 避免测试期间拉起 cmd.exe）
     stage_ok = stage_update_zip(update_zip, tmp_path / "win_stage")
-    bat = launch_windows_deferred_update(stage_ok, app_root, current_pid=99999)
+    bat = launch_windows_deferred_update(stage_ok, app_root, current_pid=99999, execute=False)
     bat_text = bat.read_text(encoding="utf-8")
     assert "/XD data" in bat_text
     assert "robocopy" in bat_text

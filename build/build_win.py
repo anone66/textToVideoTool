@@ -42,7 +42,8 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         "--standalone",
         "--windows-console-mode=disable",
         "--enable-plugin=pyside6",
-        "--include-qt-plugins=platforms,styles,imageformats,multimedia,svg",
+        # Nuitka 默认自动包含 sensible 插件族（platforms/styles/imageformats/iconengines/tls 等），此处追加 multimedia
+        "--include-qt-plugins=multimedia",
         f"--output-dir={BUILD_OUT}",
         "--output-filename=NovelVoice.exe",
         "--company-name=NovelVoice",

@@ -252,12 +252,17 @@ def launch_windows_deferred_update(
     *,
     current_pid: int | None = None,
     relaunch_exe: bool = True,
+    execute: bool = True,
 ) -> Path:
     """生成并启动 Windows 后台无损更新脚本：等待主进程退出 -> robocopy /XD data -> 重启。"""
     pid = current_pid or os.getpid()
     script_path = Path(tempfile.gettempdir()) / f"novelvoice_update_{pid}.bat"
     exe_path = app_root / "NovelVoice.exe"
-    stage_parent = staged_root.parent if staged_root.parent != Path(tempfile.gettempdir()) else staged_root
+    stage_parent = (
+        staged_root.parent
+        if staged_root.parent.resolve() != Path(tempfile.gettempdir()).resolve()
+        else staged_root
+    )
 
     lines = [
         "@echo off",
@@ -278,7 +283,7 @@ def launch_windows_deferred_update(
 
     script_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
 
-    if sys.platform == "win32":
+    if sys.platform == "win32" and execute:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
             subprocess, "DETACHED_PROCESS", 0x00000008
         )
@@ -295,16 +300,17 @@ def apply_local_zip_update(
     app_root: Path,
     *,
     relaunch_exe: bool = True,
+    force_in_place: bool = False,
 ) -> tuple[bool, str]:
     """应用本地便携 ZIP 更新包，返回 (是否需要退出重启程序, 提示文案)。"""
     stage_dir = Path(tempfile.mkdtemp(prefix="nv_update_stage_"))
     staged_root = stage_update_zip(zip_path, stage_dir)
 
-    if sys.platform == "win32":
+    if sys.platform == "win32" and not force_in_place:
         launch_windows_deferred_update(staged_root, app_root, relaunch_exe=relaunch_exe)
         return True, "更新包已校验并准备就绪！程序将立即关闭，在保留全部 data/ 数据的前提下自动替换程序文件并重新启动。"
 
-    # 非 Windows 环境（或开发态）直接就地应用，严格跳过 data/
+    # 非 Windows 环境（或开发/测试态）直接就地应用，严格跳过 data/
     items = apply_staged_update_in_place(staged_root, app_root)
     shutil.rmtree(stage_dir, ignore_errors=True)
     return False, f"已完成无损更新（已更新 {len(items)} 项程序文件，data/ 数据未受影响），重新启动软件后生效。"
