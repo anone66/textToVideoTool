@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 import subprocess
 import sys
@@ -19,9 +20,22 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from novelvoice import __version__ as APP_VERSION  # noqa: E402
+
 DIST_DIR = ROOT / "dist"
 BUILD_OUT = DIST_DIR / "nuitka_build"
 PORTABLE_DIR = DIST_DIR / "NovelVoice"
+
+
+def _win_four_part_version(version: str) -> str:
+    parts = [p for p in version.lstrip("vV").split(".") if p.isdigit()]
+    while len(parts) < 4:
+        parts.append("0")
+    return ".".join(parts[:4])
 
 
 def _configure_utf8_stdio() -> None:
@@ -46,6 +60,7 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
 
     entry = ROOT / "src" / "novelvoice" / "main.py"
     icon_file = ROOT / "resources" / "icons" / "app_logo.ico"
+    win_ver = _win_four_part_version(APP_VERSION)
     cmd = [
         sys.executable,
         "-m",
@@ -55,12 +70,15 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         "--enable-plugin=pyside6",
         # Nuitka 默认自动包含 sensible 插件族（platforms/styles/imageformats/iconengines/tls 等），此处追加 multimedia
         "--include-qt-plugins=multimedia",
+        # 关闭 MSVC LTO 以大幅提速并提升 clcache 命中率，同时排除未使用的测试/重型模块
+        "--lto=no",
+        "--nofollow-import-to=pytest,_pytest,tkinter,PySide6.QtWebEngine,PySide6.Qt3DCore",
         f"--output-dir={BUILD_OUT}",
         "--output-filename=NovelVoice.exe",
         "--company-name=NovelVoice",
         "--product-name=NovelVoice Studio",
-        "--file-version=0.2.0.0",
-        "--product-version=0.2.0.0",
+        f"--file-version={win_ver}",
+        f"--product-version={win_ver}",
         "--assume-yes-for-downloads",
     ]
     if icon_file.is_file():
@@ -113,8 +131,12 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
                 arcname = Path("NovelVoice") / file.relative_to(PORTABLE_DIR)
                 zf.write(file, arcname)
 
+    sha256_hex = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    sha_file = DIST_DIR / "NovelVoice-win64-portable.zip.sha256"
+    sha_file.write_text(f"{sha256_hex}  {zip_path.name}\n", encoding="utf-8")
+
     size_mb = zip_path.stat().st_size / (1024 * 1024)
-    print(f"打包完成：{zip_path}（{size_mb:.1f} MB）")
+    print(f"打包完成：{zip_path}（{size_mb:.1f} MB，v{APP_VERSION}，SHA-256: {sha256_hex}）")
     return zip_path
 
 

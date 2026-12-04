@@ -327,7 +327,7 @@ class AppConfig(BaseModel):
     voice_pool: VoicePoolConfig = Field(default_factory=VoicePoolConfig)
     annotation: AnnotationSettings = Field(default_factory=AnnotationSettings)
     recent_project_ids: list[str] = Field(default_factory=list)
-    update_manifest_url: str = ""
+    update_manifest_url: str = "https://api.github.com/repos/anone66/textToVideoTool/releases/latest"
     extra: dict[str, Any] = Field(default_factory=dict)
 
     def get_active_llm_profile(self) -> LlmProfile:
