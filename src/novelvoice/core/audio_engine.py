@@ -1,9 +1,19 @@
-"""FFmpeg 音频拼接、静音插入、整章 BGM 混音（含 M2 自动闪避接口预留）与 MP3 导出。"""
+"""FFmpeg 音频拼接、静音插入、整章 BGM 混音（含 M2 自动闪避接口预留）与 MP3 导出。
+
+性能优化架构（纯 CPU 极致提速）：
+1. 零重编码流拷贝快路径（Tier 1）：全章片段为同规格 MP3/WAV、无 BGM 且无响度归一、输出格式与码率一致时，
+   用 1 次 FFmpeg 生成少量静音片段 + 1 次 `concat` `-c:a copy` 直出，零代际音质损失，较逐句转 WAV 快数十倍。
+2. 单轮合并管线（Tier 2）：同规格片段需要 BGM 混音、EBU R128 响度归一或跨格式导出时，
+   通过硬链接零拷贝挂载到临时目录，1 次 FFmpeg 同步完成拼接、滤波、混音与编码，零整章 WAV 中间文件落盘。
+3. 分批并发归一化回退（Tier 3）：混杂格式/不同采样率或 Opus 片段时，按每批最多 24 个片段合并调用 FFmpeg，
+   并利用多核并发转换，再接入单轮管线直出，彻底消除逐句拉起数百个进程的系统开销。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -12,7 +22,9 @@ import tempfile
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
+from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, TALB, TIT2, TPE1, TRCK
 from mutagen.mp3 import MP3
 
@@ -21,10 +33,21 @@ from novelvoice.core.models import AudioExportSettings, BgmMode, Chapter, Clip, 
 logger = logging.getLogger(__name__)
 
 _INVALID_WIN_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_BATCH_CONVERT_SIZE = 24
+_SILENCE_GEN_BATCH_SIZE = 32
 
 
 class AudioEngineError(Exception):
     """音频处理或 FFmpeg 执行失败异常。"""
+
+
+@dataclass(frozen=True)
+class _AudioSpec:
+    codec: Literal["mp3", "wav_s16le"]
+    sample_rate: int
+    channels: int
+    duration_sec: float
+    bitrate_kbps: int = 0
 
 
 def sanitize_filename(name: str, max_len: int = 100) -> str:
@@ -49,16 +72,57 @@ def write_silence_wav(path: Path, duration_ms: int, sample_rate: int = 44100, ch
             remaining -= take
 
 
-def probe_duration_fast(file_path: Path) -> float:
-    """使用 mutagen / wave 快速读取 MP3/WAV 时长，避免频繁启动 ffprobe 进程。"""
+def _probe_audio_spec(file_path: Path) -> _AudioSpec | None:
+    """纯 Python 快速探测 WAV / MP3 规格与时长，避免逐文件启动 ffprobe。"""
     suffix = file_path.suffix.lower()
     try:
         if suffix == ".wav":
             with wave.open(str(file_path), "rb") as wf:
-                return wf.getnframes() / float(wf.getframerate() or 44100)
+                if wf.getcomptype() != "NONE" or wf.getsampwidth() != 2:
+                    return None
+                sr = int(wf.getframerate())
+                ch = int(wf.getnchannels())
+                nframes = int(wf.getnframes())
+                if sr <= 0 or ch not in (1, 2) or nframes <= 0:
+                    return None
+                return _AudioSpec(
+                    codec="wav_s16le",
+                    sample_rate=sr,
+                    channels=ch,
+                    duration_sec=nframes / float(sr),
+                )
         if suffix == ".mp3":
             audio = MP3(str(file_path))
-            return float(audio.info.length)
+            info = audio.info
+            sr = int(getattr(info, "sample_rate", 0) or 0)
+            ch = int(getattr(info, "channels", 0) or 0)
+            dur = float(getattr(info, "length", 0.0) or 0.0)
+            bitrate = int(getattr(info, "bitrate", 0) or 0)
+            if sr <= 0 or ch not in (1, 2) or dur <= 0.0:
+                return None
+            return _AudioSpec(
+                codec="mp3",
+                sample_rate=sr,
+                channels=ch,
+                duration_sec=dur,
+                bitrate_kbps=bitrate // 1000,
+            )
+    except Exception:
+        return None
+    return None
+
+
+def probe_duration_fast(file_path: Path) -> float:
+    """使用 mutagen / wave 快速读取 MP3/WAV/Opus 时长，避免频繁启动 ffprobe 进程。"""
+    spec = _probe_audio_spec(file_path)
+    if spec is not None:
+        return spec.duration_sec
+    try:
+        audio = MutagenFile(str(file_path))
+        if audio is not None and getattr(audio, "info", None) is not None:
+            length = getattr(audio.info, "length", 0.0)
+            if length:
+                return float(length)
     except Exception:
         pass
     return 0.0
@@ -103,6 +167,138 @@ async def _run_ffmpeg(ffmpeg_bin: str, args: list[str], *, cwd: Path | None = No
     if proc.returncode != 0:
         err_text = stderr.decode("utf-8", errors="replace").strip()
         raise AudioEngineError(f"FFmpeg 执行失败（退出码 {proc.returncode}）：{err_text}")
+
+
+def _stage_file_for_concat(src: Path, tmp_dir: Path, staged_name: str) -> str:
+    """优先使用零拷贝硬链接在 tmp_dir 内生成纯 ASCII 相对文件名；跨盘回退到转义路径或短拷贝。"""
+    dst = tmp_dir / staged_name
+    try:
+        os.link(src, dst)
+        return staged_name
+    except OSError:
+        pass
+    posix = src.resolve().as_posix()
+    if posix.isascii() and "'" not in posix:
+        return posix
+    shutil.copyfile(src, dst)
+    return staged_name
+
+
+def _format_concat_line(entry_path: str) -> str:
+    escaped = entry_path.replace("\\", "/").replace("'", "'\\''")
+    return f"file '{escaped}'"
+
+
+async def _generate_silence_mp3s(
+    ffmpeg: str,
+    tmp_dir: Path,
+    durations_ms: list[int],
+    *,
+    sample_rate: int,
+    channels: int,
+    bitrate_kbps: int,
+) -> dict[int, str]:
+    """用极少次 FFmpeg 调用（通常仅 1 次）批量生成所有去重后的静音 MP3。"""
+    result: dict[int, str] = {}
+    if not durations_ms:
+        return result
+
+    cl = "mono" if channels == 1 else "stereo"
+    target_br = max(32, int(bitrate_kbps or 192))
+    # 补偿 LAME MP3 约 1 帧（1152 samples）的编码器填充延迟，确保拼接后总时长精准
+    frame_ms = (1152.0 / float(sample_rate)) * 1000.0
+
+    for offset in range(0, len(durations_ms), _SILENCE_GEN_BATCH_SIZE):
+        batch = durations_ms[offset : offset + _SILENCE_GEN_BATCH_SIZE]
+        args = ["-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={cl}"]
+        for ms in batch:
+            gen_sec = max(frame_ms / 1000.0, (ms - frame_ms) / 1000.0)
+            name = f"sil_{ms}.mp3"
+            args.extend(
+                [
+                    "-t",
+                    f"{gen_sec:.3f}",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    f"{target_br}k",
+                    "-write_xing",
+                    "0",
+                    name,
+                ]
+            )
+            result[ms] = name
+        await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
+    return result
+
+
+def _codec_output_args(export_settings: AudioExportSettings) -> list[str]:
+    fmt = export_settings.format.lower()
+    if fmt == "mp3":
+        return [
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{export_settings.mp3_bitrate_kbps}k",
+            "-compression_level",
+            "5",
+        ]
+    if fmt == "opus":
+        # libopus 原生支持 48kHz，不强制 -ar 44100 避免编码器拒绝
+        return ["-ac", "2", "-c:a", "libopus", "-b:a", "96k"]
+    return ["-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
+
+
+def _build_bgm_filter_complex(
+    *,
+    voice_duration: float,
+    plan: AudioMixPlan,
+    normalize_loudness: bool,
+) -> str:
+    tail_hold = max(0.0, float(plan.tail_hold_sec))
+    total_dur = voice_duration + tail_hold
+    fade_in = min(max(0.0, float(plan.fade_in_sec)), total_dur * 0.25)
+    fade_out = min(max(0.0, float(plan.fade_out_sec)), total_dur * 0.3)
+    fade_out_start = max(0.0, total_dur - fade_out)
+    # 留出 1s 余量，由 duration=first 在人声+尾音精确结束处截断，杜绝截断尾字或静音突兀
+    bgm_trim_dur = total_dur + 1.0
+
+    voice_base = "aresample=44100,aformat=channel_layouts=stereo"
+    if normalize_loudness:
+        # loudnorm 内部会升采样到 192kHz，立即重采回 44.1kHz 避免后续混音做 4 倍无效计算
+        voice_base += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
+    voice_pad = f"[0:a]{voice_base},apad=pad_dur={tail_hold:.3f}[vpad]"
+
+    bgm_parts = [
+        "[1:a]aresample=44100",
+        "aformat=channel_layouts=stereo",
+        f"atrim=0:{bgm_trim_dur:.3f}",
+        "asetpts=N/SR/TB",
+        f"volume={plan.bgm_volume_db:.1f}dB",
+    ]
+    if fade_in > 0.01:
+        bgm_parts.append(f"afade=t=in:st=0:d={fade_in:.2f}")
+    if fade_out > 0.01:
+        bgm_parts.append(f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.2f}")
+    bgm_chain = ",".join(bgm_parts) + "[bgm]"
+
+    if plan.enable_auto_ducking:
+        return (
+            f"{voice_pad};{bgm_chain};"
+            f"[vpad]asplit=2[vmain][vsc];"
+            f"[bgm][vsc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=350[bgmd];"
+            f"[vmain][bgmd]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit=0.95[out]"
+        )
+    return (
+        f"{voice_pad};{bgm_chain};"
+        f"[vpad][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        f"alimiter=limit=0.95[out]"
+    )
 
 
 def batch_export_chapters_structured(
@@ -174,6 +370,43 @@ class AudioEngine:
             raise AudioEngineError("未找到 ffmpeg，请确认 tools/ffmpeg.exe 存在或系统 PATH 已安装 FFmpeg。")
         return self.ffmpeg_path
 
+    async def _batch_convert_to_wav(
+        self,
+        ffmpeg: str,
+        tmp_dir: Path,
+        jobs: list[tuple[Path, str]],
+    ) -> None:
+        """将异构片段按批合并为少量 FFmpeg 进程并发转码为 44.1kHz 立体声 PCM WAV。"""
+        if not jobs:
+            return
+        max_workers = min(8, max(2, os.cpu_count() or 4))
+        sem = asyncio.Semaphore(max_workers)
+
+        async def _run_batch(batch: list[tuple[Path, str]]) -> None:
+            args: list[str] = []
+            for src, _ in batch:
+                args.extend(["-i", str(src)])
+            for idx, (_, dst_name) in enumerate(batch):
+                args.extend(
+                    [
+                        "-map",
+                        f"{idx}:a",
+                        "-vn",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-c:a",
+                        "pcm_s16le",
+                        dst_name,
+                    ]
+                )
+            async with sem:
+                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
+
+        batches = [jobs[i : i + _BATCH_CONVERT_SIZE] for i in range(0, len(jobs), _BATCH_CONVERT_SIZE)]
+        await asyncio.gather(*(_run_batch(b) for b in batches))
+
     async def assemble_chapter(
         self,
         *,
@@ -191,208 +424,221 @@ class AudioEngine:
         ffmpeg = self.ensure_ffmpeg()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         plan = mix_plan or AudioMixPlan()
+        fmt = export_settings.format.lower()
 
-        with tempfile.TemporaryDirectory(prefix="nv_mix_") as tmp_str:
+        # 1. 收集章节序列（片段 + 静音），纯 Python 完成零进程开销
+        ordered_items: list[tuple[Literal["clip", "sil"], Path | int]] = []
+        unique_clips: list[Path] = []
+        seen_clips: set[Path] = set()
+
+        if export_settings.pause_chapter_head_ms > 0:
+            ordered_items.append(("sil", max(50, int(export_settings.pause_chapter_head_ms))))
+
+        for seg in segments:
+            clip = clips_by_segment.get(seg.id)
+            if clip and clip.status == ClipStatus.DONE and clip.file_path:
+                src_clip = Path(clip.file_path)
+                if src_clip.is_file() and src_clip.stat().st_size > 0:
+                    resolved = src_clip.resolve()
+                    ordered_items.append(("clip", resolved))
+                    if resolved not in seen_clips:
+                        seen_clips.add(resolved)
+                        unique_clips.append(resolved)
+            if seg.pause_after_ms > 0:
+                ordered_items.append(("sil", max(50, int(seg.pause_after_ms))))
+
+        if export_settings.pause_chapter_tail_ms > 0:
+            ordered_items.append(("sil", max(50, int(export_settings.pause_chapter_tail_ms))))
+
+        if not ordered_items:
+            raise AudioEngineError("本章没有任何可拼接的音频片段。")
+
+        # 2. 纯 Python 快速探测全部去重片段规格，判断是否满足同构快路径
+        specs_by_path: dict[Path, _AudioSpec | None] = {p: _probe_audio_spec(p) for p in unique_clips}
+        all_specs = [specs_by_path[p] for p in unique_clips]
+        is_homogeneous = bool(unique_clips) and all(s is not None for s in all_specs)
+        homo_sig: tuple[Literal["mp3", "wav_s16le"], int, int] | None = None
+        if is_homogeneous:
+            sigs = {(s.codec, s.sample_rate, s.channels) for s in all_specs if s is not None}
+            if len(sigs) == 1:
+                homo_sig = next(iter(sigs))
+            else:
+                is_homogeneous = False
+
+        unique_silences = sorted({val for kind, val in ordered_items if kind == "sil" and isinstance(val, int)})
+
+        # 将临时目录置于目标输出同级目录：同盘硬链接零拷贝 + 最终原子替换
+        with tempfile.TemporaryDirectory(prefix=".nv_mix_", dir=output_path.parent) as tmp_str:
             tmp_dir = Path(tmp_str)
-            concat_files: list[Path] = []
-            silence_cache: dict[int, Path] = {}
+            clip_entries: dict[Path, str] = {}
+            clip_durations: dict[Path, float] = {}
+            silence_entries: dict[int, str] = {}
 
-            def get_silence(ms: int) -> Path:
-                clamped = max(50, int(ms))
-                if clamped not in silence_cache:
-                    sp = tmp_dir / f"sil_{clamped}.wav"
-                    write_silence_wav(sp, clamped)
-                    silence_cache[clamped] = sp
-                return silence_cache[clamped]
+            if is_homogeneous and homo_sig is not None:
+                codec, sr, ch = homo_sig
+                ext = ".mp3" if codec == "mp3" else ".wav"
+                for idx, src in enumerate(unique_clips, start=1):
+                    clip_entries[src] = _stage_file_for_concat(src, tmp_dir, f"c_{idx:05d}{ext}")
+                    spec = specs_by_path[src]
+                    assert spec is not None
+                    clip_durations[src] = spec.duration_sec
 
-            # 2. 并发将每个已完成 clip 统一转为 44.1kHz stereo WAV（全在 tmp_dir 内使用短相对文件名）
-            convert_jobs: list[tuple[str, Path]] = []
-            ordered_items: list[tuple[str, Path | int]] = []  # ("wav", path) | ("sil", ms)
-
-            if export_settings.pause_chapter_head_ms > 0:
-                ordered_items.append(("sil", export_settings.pause_chapter_head_ms))
-
-            converted_idx = 0
-            for seg in segments:
-                clip = clips_by_segment.get(seg.id)
-                if clip and clip.status == ClipStatus.DONE and clip.file_path:
-                    src_clip = Path(clip.file_path)
-                    if src_clip.is_file() and src_clip.stat().st_size > 0:
-                        converted_idx += 1
-                        norm_wav = tmp_dir / f"seg_{converted_idx:05d}.wav"
-                        convert_jobs.append((str(src_clip.resolve()), norm_wav))
-                        ordered_items.append(("wav", norm_wav))
-                if seg.pause_after_ms > 0:
-                    ordered_items.append(("sil", seg.pause_after_ms))
-
-            if export_settings.pause_chapter_tail_ms > 0:
-                ordered_items.append(("sil", export_settings.pause_chapter_tail_ms))
-
-            conv_sem = asyncio.Semaphore(4)
-
-            async def _convert_one(src_path: str, dst_wav: Path) -> None:
-                async with conv_sem:
-                    await _run_ffmpeg(
+                if codec == "wav_s16le":
+                    for ms in unique_silences:
+                        sil_name = f"sil_{ms}.wav"
+                        write_silence_wav(tmp_dir / sil_name, ms, sample_rate=sr, channels=ch)
+                        silence_entries[ms] = sil_name
+                else:
+                    # 匹配片段码率（通常全部为 Fish Audio 192kbps）
+                    bitrates = [s.bitrate_kbps for s in all_specs if s is not None and s.bitrate_kbps > 0]
+                    sil_br = bitrates[0] if bitrates else export_settings.mp3_bitrate_kbps
+                    silence_entries = await _generate_silence_mp3s(
                         ffmpeg,
-                        [
-                            "-i",
-                            src_path,
-                            "-vn",
-                            "-ar",
-                            "44100",
-                            "-ac",
-                            "2",
-                            "-c:a",
-                            "pcm_s16le",
-                            dst_wav.name,
-                        ],
-                        cwd=tmp_dir,
+                        tmp_dir,
+                        unique_silences,
+                        sample_rate=sr,
+                        channels=ch,
+                        bitrate_kbps=sil_br,
                     )
+            else:
+                # 异构/Opus/纯静音回退路径：已匹配 44.1kHz stereo WAV 的直接硬链接，其余按批转 WAV
+                convert_jobs: list[tuple[Path, str]] = []
+                converted_wavs: list[tuple[Path, Path]] = []
+                for idx, src in enumerate(unique_clips, start=1):
+                    spec = specs_by_path[src]
+                    if spec is not None and spec.codec == "wav_s16le" and spec.sample_rate == 44100 and spec.channels == 2:
+                        clip_entries[src] = _stage_file_for_concat(src, tmp_dir, f"c_{idx:05d}.wav")
+                        clip_durations[src] = spec.duration_sec
+                    else:
+                        dst_name = f"seg_{idx:05d}.wav"
+                        convert_jobs.append((src, dst_name))
+                        clip_entries[src] = dst_name
+                        converted_wavs.append((src, tmp_dir / dst_name))
 
-            if convert_jobs:
-                await asyncio.gather(*(_convert_one(s, d) for s, d in convert_jobs))
+                await self._batch_convert_to_wav(ffmpeg, tmp_dir, convert_jobs)
+                for src, wav_path in converted_wavs:
+                    clip_durations[src] = probe_duration_fast(wav_path)
 
+                for ms in unique_silences:
+                    sil_name = f"sil_{ms}.wav"
+                    write_silence_wav(tmp_dir / sil_name, ms, sample_rate=44100, channels=2)
+                    silence_entries[ms] = sil_name
+
+            # 3. 写入 concat.txt 并纯 Python 汇总人声总时长
+            concat_lines: list[str] = []
+            voice_duration = 0.0
             for kind, val in ordered_items:
-                if kind == "wav":
+                if kind == "clip":
                     assert isinstance(val, Path)
-                    concat_files.append(val)
+                    concat_lines.append(_format_concat_line(clip_entries[val]))
+                    voice_duration += clip_durations.get(val, 0.0)
                 else:
                     assert isinstance(val, int)
-                    concat_files.append(get_silence(val))
+                    concat_lines.append(_format_concat_line(silence_entries[val]))
+                    voice_duration += val / 1000.0
 
-            if not concat_files:
-                raise AudioEngineError("本章没有任何可拼接的音频片段。")
+            (tmp_dir / "concat.txt").write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
-            # 使用纯相对文件名写入 concat.txt，彻底规避 Windows 反斜杠、中文路径与空格解析失败问题
-            list_file = tmp_dir / "concat.txt"
-            list_lines = [f"file '{p.name}'" for p in concat_files]
-            list_file.write_text("\n".join(list_lines) + "\n", encoding="utf-8")
-
-            voice_wav = tmp_dir / "voice_track.wav"
-            await _run_ffmpeg(
-                ffmpeg,
-                ["-f", "concat", "-safe", "0", "-i", "concat.txt", "-c:a", "pcm_s16le", voice_wav.name],
-                cwd=tmp_dir,
-            )
-
-            # 可选人声响度归一（EBU R128）
-            if export_settings.normalize_loudness:
-                norm_voice_wav = tmp_dir / "voice_norm.wav"
-                await _run_ffmpeg(
-                    ffmpeg,
-                    [
-                        "-i",
-                        str(voice_wav),
-                        "-af",
-                        "loudnorm=I=-16:TP=-1.5:LRA=11",
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(norm_voice_wav),
-                    ],
-                )
-                voice_wav = norm_voice_wav
-
-            voice_duration = probe_duration_fast(voice_wav)
-            final_wav = voice_wav
-
-            # 4. 整章固定 BGM 混音（M1 核心；同时支持 M2 侧链自动闪避开关）
-            if (
+            use_bgm = (
                 plan.bgm_mode == BgmMode.FIXED
                 and plan.fixed_bgm_path is not None
                 and plan.fixed_bgm_path.is_file()
                 and voice_duration > 0.5
-            ):
-                mixed_wav = tmp_dir / "mixed_track.wav"
-                total_dur = voice_duration + max(0.0, plan.tail_hold_sec)
-                fade_in = min(plan.fade_in_sec, total_dur * 0.25)
-                fade_out = min(plan.fade_out_sec, total_dur * 0.3)
-                fade_out_start = max(0.0, total_dur - fade_out)
+            )
 
-                bgm_chain = (
-                    f"[1:a]aresample=44100,aformat=channel_layouts=stereo,"
-                    f"atrim=0:{total_dur:.3f},asetpts=N/SR/TB,"
-                    f"volume={plan.bgm_volume_db:.1f}dB,"
-                    f"afade=t=in:st=0:d={fade_in:.2f},"
-                    f"afade=t=out:st={fade_out_start:.3f}:d={fade_out:.2f}[bgm]"
-                )
-                voice_pad = f"[0:a]apad=whole_dur={total_dur:.3f}[vpad]"
+            # 4. 判断是否命中 Tier 1 零重编码流拷贝快路径
+            can_stream_copy = False
+            if is_homogeneous and homo_sig is not None and not export_settings.normalize_loudness and not use_bgm:
+                codec, sr, ch = homo_sig
+                if codec == "mp3" and fmt == "mp3":
+                    target_br = export_settings.mp3_bitrate_kbps
+                    bitrates = [s.bitrate_kbps for s in all_specs if s is not None]
+                    # 所有 MP3 片段码率均接近目标导出码率时直接无损流拷贝
+                    if bitrates and all(abs(br - target_br) <= 16 for br in bitrates):
+                        can_stream_copy = True
+                elif codec == "wav_s16le" and fmt == "wav" and sr == 44100 and ch == 2:
+                    can_stream_copy = True
 
-                if plan.enable_auto_ducking:
-                    # M2 预留：使用人声作侧链动态压低 BGM
-                    filter_complex = (
-                        f"{voice_pad};{bgm_chain};"
-                        f"[vpad]asplit=2[vmain][vsc];"
-                        f"[bgm][vsc]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=350[bgmd];"
-                        f"[vmain][bgmd]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                        f"alimiter=limit=0.95[out]"
-                    )
-                else:
-                    filter_complex = (
-                        f"{voice_pad};{bgm_chain};"
-                        f"[vpad][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                        f"alimiter=limit=0.95[out]"
-                    )
+            tmp_out_name = f"final.{fmt}"
+            tmp_out = tmp_dir / tmp_out_name
 
+            # 5. 单轮 FFmpeg 直接产出最终目标音频（无整章 WAV 中间文件）
+            if can_stream_copy:
+                logger.debug("AudioEngine 命中零重编码流拷贝快路径（%d 个片段）", len(unique_clips))
                 await _run_ffmpeg(
                     ffmpeg,
                     [
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
                         "-i",
-                        str(voice_wav),
+                        "concat.txt",
+                        "-map_metadata",
+                        "-1",
+                        "-c:a",
+                        "copy",
+                        tmp_out_name,
+                    ],
+                    cwd=tmp_dir,
+                )
+            elif use_bgm:
+                assert plan.fixed_bgm_path is not None
+                filter_complex = _build_bgm_filter_complex(
+                    voice_duration=voice_duration,
+                    plan=plan,
+                    normalize_loudness=export_settings.normalize_loudness,
+                )
+                await _run_ffmpeg(
+                    ffmpeg,
+                    [
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        "concat.txt",
                         "-stream_loop",
                         "-1",
                         "-i",
-                        str(plan.fixed_bgm_path),
+                        str(plan.fixed_bgm_path.resolve()),
                         "-filter_complex",
                         filter_complex,
                         "-map",
                         "[out]",
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(mixed_wav),
+                        *_codec_output_args(export_settings),
+                        tmp_out_name,
                     ],
-                )
-                final_wav = mixed_wav
-
-            # 5. 编码导出最终格式
-            fmt = export_settings.format.lower()
-            tmp_out = tmp_dir / f"final.{fmt}"
-            if fmt == "mp3":
-                await _run_ffmpeg(
-                    ffmpeg,
-                    [
-                        "-i",
-                        str(final_wav),
-                        "-c:a",
-                        "libmp3lame",
-                        "-b:a",
-                        f"{export_settings.mp3_bitrate_kbps}k",
-                        str(tmp_out),
-                    ],
-                )
-            elif fmt == "opus":
-                await _run_ffmpeg(
-                    ffmpeg,
-                    ["-i", str(final_wav), "-c:a", "libopus", "-b:a", "96k", str(tmp_out)],
+                    cwd=tmp_dir,
                 )
             else:
-                await _run_ffmpeg(ffmpeg, ["-i", str(final_wav), "-c:a", "pcm_s16le", str(tmp_out)])
+                args = ["-f", "concat", "-safe", "0", "-i", "concat.txt"]
+                if export_settings.normalize_loudness:
+                    args.extend(
+                        [
+                            "-af",
+                            "aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
+                        ]
+                    )
+                args.extend([*_codec_output_args(export_settings), tmp_out_name])
+                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
 
+            # 6. 原子移动到最终路径（同目录 O(1) 重命名）
             try:
-                shutil.copyfile(tmp_out, output_path)
+                os.replace(tmp_out, output_path)
             except PermissionError as exc:
                 raise AudioEngineError(
                     f"目标音频文件被占用无法写入：{output_path.name}（请先暂停播放器后再导出）"
                 ) from exc
+            except OSError:
+                try:
+                    shutil.copyfile(tmp_out, output_path)
+                except PermissionError as exc:
+                    raise AudioEngineError(
+                        f"目标音频文件被占用无法写入：{output_path.name}（请先暂停播放器后再导出）"
+                    ) from exc
 
-        if export_settings.format.lower() == "mp3":
+        if fmt == "mp3":
             _write_mp3_tags(
                 output_path,
                 book_title=book_title,
