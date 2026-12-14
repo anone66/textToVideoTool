@@ -287,6 +287,8 @@ class AudioExportSettings(BaseModel):
     bgm_fade_in_sec: float = 2.0
     bgm_fade_out_sec: float = 3.0
     bgm_tail_hold_sec: float = 1.5
+    ffmpeg_max_threads: int = 0  # 0 表示自动使用 CPU 逻辑线程数的 3/4
+    ffmpeg_low_priority: bool = True  # 后台低优先级防卡顿
 
 
 class ProxySettings(BaseModel):

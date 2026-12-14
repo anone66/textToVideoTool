@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from novelvoice import __version__
+from novelvoice.core.audio_engine import default_ffmpeg_threads
 from novelvoice.core.models import WorkflowMode
 from novelvoice.infra.updater import (
     UpdateInfo,
@@ -212,6 +214,16 @@ class SettingsPage(QWidget):
 
         self._export_fmt_combo = QComboBox()
         self._export_fmt_combo.addItems(["mp3", "wav", "opus"])
+        total_threads = max(1, os.cpu_count() or 4)
+        default_threads = default_ffmpeg_threads(total_threads)
+        self._ffmpeg_threads_spin = QSpinBox()
+        self._ffmpeg_threads_spin.setRange(0, total_threads)
+        self._ffmpeg_threads_spin.setSpecialValueText(f"自动（默认 3/4，当前 {default_threads}/{total_threads} 线程）")
+        self._ffmpeg_threads_spin.setSuffix(f" / {total_threads} 线程")
+        self._ffmpeg_threads_spin.setToolTip(
+            "控制 FFmpeg 线程预算与多章并发导出进程上限；设为 0 时自动使用 CPU 总逻辑线程数的 3/4。"
+        )
+        self._ffmpeg_low_prio_cb = QCheckBox("FFmpeg 后台低优先级运行（满载导出时防前台应用卡顿）")
         self._loudnorm_cb = QCheckBox("导出前对人声执行 EBU R128 响度归一（-16 LUFS，略增导出耗时）")
 
         self._proxy_mode_combo = QComboBox()
@@ -224,6 +236,8 @@ class SettingsPage(QWidget):
         self._fish_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890")
 
         net_form.addRow("导出音频格式：", self._export_fmt_combo)
+        net_form.addRow("FFmpeg CPU 线程上限：", self._ffmpeg_threads_spin)
+        net_form.addRow("", self._ffmpeg_low_prio_cb)
         net_form.addRow("", self._loudnorm_cb)
         net_form.addRow("代理模式：", self._proxy_mode_combo)
         net_form.addRow("LLM 自定义代理：", self._llm_proxy_edit)
@@ -326,6 +340,8 @@ class SettingsPage(QWidget):
         self._qg_cb.setChecked(cfg.fish.quality_guard)
 
         self._export_fmt_combo.setCurrentText(cfg.audio.format)
+        self._ffmpeg_threads_spin.setValue(max(0, min(self._ffmpeg_threads_spin.maximum(), cfg.audio.ffmpeg_max_threads)))
+        self._ffmpeg_low_prio_cb.setChecked(cfg.audio.ffmpeg_low_priority)
         self._loudnorm_cb.setChecked(cfg.audio.normalize_loudness)
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
         self._llm_proxy_edit.setText(cfg.proxy.llm_proxy)
@@ -402,6 +418,8 @@ class SettingsPage(QWidget):
             self.ctx.current_repo.save_book(self.ctx.current_book)
 
         cfg.audio.format = self._export_fmt_combo.currentText()  # type: ignore[assignment]
+        cfg.audio.ffmpeg_max_threads = int(self._ffmpeg_threads_spin.value())
+        cfg.audio.ffmpeg_low_priority = self._ffmpeg_low_prio_cb.isChecked()
         cfg.audio.normalize_loudness = self._loudnorm_cb.isChecked()
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
         cfg.proxy.llm_proxy = self._llm_proxy_edit.text().strip()

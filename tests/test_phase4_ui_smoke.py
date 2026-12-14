@@ -108,4 +108,16 @@ def test_main_window_navigation_theme_and_pages(tmp_path: Path) -> None:
     win.settings_page._save_all()
     assert ctx.config.get_active_llm_profile().reasoning_effort is None
 
+    # 验证 FFmpeg 线程上限（默认 0=自动 3/4）与低优先级开关可正确保存和回显
+    assert win.settings_page._ffmpeg_threads_spin.value() == 0
+    assert win.settings_page._ffmpeg_low_prio_cb.isChecked() is True
+    win.settings_page._ffmpeg_threads_spin.setValue(min(2, win.settings_page._ffmpeg_threads_spin.maximum()))
+    win.settings_page._ffmpeg_low_prio_cb.setChecked(False)
+    win.settings_page._save_all()
+    assert ctx.config.audio.ffmpeg_max_threads == min(2, win.settings_page._ffmpeg_threads_spin.maximum())
+    assert ctx.config.audio.ffmpeg_low_priority is False
+    win.settings_page.load_from_config()
+    assert win.settings_page._ffmpeg_threads_spin.value() == ctx.config.audio.ffmpeg_max_threads
+    assert win.settings_page._ffmpeg_low_prio_cb.isChecked() is False
+
     win.close()

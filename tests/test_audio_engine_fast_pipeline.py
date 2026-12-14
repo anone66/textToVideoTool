@@ -13,9 +13,31 @@ from mutagen.id3 import ID3
 from mutagen.mp3 import MP3
 
 import novelvoice.core.audio_engine as audio_engine_mod
-from novelvoice.core.audio_engine import AudioEngine, AudioMixPlan, probe_duration_fast
-from novelvoice.core.models import AudioExportSettings, BgmMode, Clip, ClipStatus, Segment
+from novelvoice.app.orchestrator import PipelineOrchestrator
+from novelvoice.core.audio_engine import (
+    AudioEngine,
+    AudioMixPlan,
+    default_ffmpeg_threads,
+    probe_duration_fast,
+    resolve_ffmpeg_threads,
+)
+from novelvoice.core.fish_client import FishAudioClient
+from novelvoice.core.models import (
+    AppConfig,
+    AudioExportSettings,
+    BgmMode,
+    Chapter,
+    ChapterStatus,
+    Clip,
+    ClipStatus,
+    FishSettings,
+    Segment,
+    WorkflowMode,
+)
+from novelvoice.infra.config import ResourceCatalog
 from novelvoice.infra.paths import resolve_paths
+from novelvoice.storage.cache import ClipCache
+from novelvoice.storage.repository import ProjectManager
 
 
 def _make_tone_wav(
@@ -127,9 +149,9 @@ async def test_tier1_homogeneous_mp3_stream_copy_uses_minimal_ffmpeg_calls(
     calls: list[list[str]] = []
     orig_run = audio_engine_mod._run_ffmpeg
 
-    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None) -> None:
+    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None, low_priority: bool = False) -> None:
         calls.append(list(args))
-        await orig_run(bin_path, args, cwd=cwd)
+        await orig_run(bin_path, args, cwd=cwd, low_priority=low_priority)
 
     monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", spy_run)
 
@@ -184,9 +206,9 @@ async def test_tier2_single_pass_bgm_loudnorm_and_ducking(
     calls: list[list[str]] = []
     orig_run = audio_engine_mod._run_ffmpeg
 
-    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None) -> None:
+    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None, low_priority: bool = False) -> None:
         calls.append(list(args))
-        await orig_run(bin_path, args, cwd=cwd)
+        await orig_run(bin_path, args, cwd=cwd, low_priority=low_priority)
 
     monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", spy_run)
 
@@ -242,9 +264,9 @@ async def test_tier3_heterogeneous_mixed_formats_and_opus_export(
     calls: list[list[str]] = []
     orig_run = audio_engine_mod._run_ffmpeg
 
-    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None) -> None:
+    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None, low_priority: bool = False) -> None:
         calls.append(list(args))
-        await orig_run(bin_path, args, cwd=cwd)
+        await orig_run(bin_path, args, cwd=cwd, low_priority=low_priority)
 
     monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", spy_run)
 
@@ -269,3 +291,122 @@ async def test_tier3_heterogeneous_mixed_formats_and_opus_export(
     assert 1.9 <= dur <= 2.7
     assert probe_duration_fast(out_opus) > 1.8
     _verify_audio_decodes_cleanly(ffmpeg_bin, out_opus)
+
+
+def test_ffmpeg_thread_budget_default_three_quarters_and_clamping() -> None:
+    # 默认值为逻辑线程数的 3/4（向下取整，至少 1）
+    assert default_ffmpeg_threads(24) == 18
+    assert default_ffmpeg_threads(16) == 12
+    assert default_ffmpeg_threads(12) == 9
+    assert default_ffmpeg_threads(8) == 6
+    assert default_ffmpeg_threads(4) == 3
+    assert default_ffmpeg_threads(1) == 1
+
+    # 0 或负数走 3/4 默认值，正数按设定值但不超过主机总线程数
+    assert resolve_ffmpeg_threads(0, cpu_count=24) == 18
+    assert resolve_ffmpeg_threads(-1, cpu_count=24) == 18
+    assert resolve_ffmpeg_threads(8, cpu_count=24) == 8
+    assert resolve_ffmpeg_threads(99, cpu_count=24) == 24
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_thread_flags_low_priority_and_parallel_chapter_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import httpx
+
+    paths = resolve_paths(force_data_dir=tmp_path / "data")
+    catalog = ResourceCatalog(paths)
+    ffmpeg_bin = paths.resolve_ffmpeg()
+    assert ffmpeg_bin is not None
+
+    # 1. 验证线程参数与低优先级标志准确传给 _run_ffmpeg
+    wav = _make_tone_wav(tmp_path / "line.wav", duration_sec=0.4, channels=1)
+    segs, clips = _build_segments_and_clips([wav], pause_ms=100)
+    captured: list[tuple[list[str], bool]] = []
+    orig_run = audio_engine_mod._run_ffmpeg
+
+    async def spy_run(bin_path: str, args: list[str], *, cwd: Path | None = None, low_priority: bool = False) -> None:
+        captured.append((list(args), low_priority))
+        await orig_run(bin_path, args, cwd=cwd, low_priority=low_priority)
+
+    monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", spy_run)
+    engine = AudioEngine(ffmpeg_bin)
+    await engine.assemble_chapter(
+        segments=segs,
+        clips_by_segment=clips,
+        output_path=tmp_path / "t_check.mp3",
+        export_settings=AudioExportSettings(format="mp3", ffmpeg_max_threads=4, ffmpeg_low_priority=True),
+        thread_budget=3,
+    )
+    assert len(captured) == 1
+    args_sent, low_prio_sent = captured[0]
+    assert low_prio_sent is True
+    assert "-filter_threads" in args_sent and args_sent[args_sent.index("-filter_threads") + 1] == "3"
+    assert "-filter_complex_threads" in args_sent and args_sent[args_sent.index("-filter_complex_threads") + 1] == "3"
+    assert "-threads" in args_sent and args_sent[args_sent.index("-threads") + 1] == "3"
+
+    # 2. 验证多章批量运行时 FFmpeg 导出并发池并行执行并保持章节顺序
+    monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", orig_run)
+    pm = ProjectManager(paths)
+    book, repo = pm.create_project("并行导出测试", workflow_mode=WorkflowMode.AUTO)
+    chapter_ids = ["c0001", "c0002", "c0003"]
+    chapters = [
+        Chapter(id=cid, chapter_index=i, title=f"第{i}章", raw_text=f"正文{i}", clean_text=f"正文{i}", status=ChapterStatus.REVIEWED)
+        for i, cid in enumerate(chapter_ids, start=1)
+    ]
+    repo.upsert_chapters(chapters)
+    for i, cid in enumerate(chapter_ids, start=1):
+        repo.replace_chapter_segments(
+            cid,
+            [Segment(id=f"{cid}-s1", chapter_id=cid, seq_order=1, raw_text=f"句子{i}", annotated_text=f"句子{i}")],
+        )
+
+    wav_bytes = wav.read_bytes()
+    fish = FishAudioClient(
+        "fish-key",
+        FishSettings(model="s3-pro-free", format="wav", min_interval_ms=0),
+        catalog,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=wav_bytes)),
+    )
+    cache = ClipCache(paths.project_dir(book.id) / "cache" / "clips")
+    cfg = AppConfig(
+        fish=FishSettings(model="s3-pro-free", format="wav", min_interval_ms=0),
+        audio=AudioExportSettings(format="mp3", ffmpeg_max_threads=4, ffmpeg_low_priority=True),
+    )
+
+    in_flight = 0
+    max_in_flight = 0
+    observed_budgets: list[int | None] = []
+    real_assemble = engine.assemble_chapter
+
+    async def tracked_assemble(*args: object, **kwargs: object) -> tuple[Path, float]:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        observed_budgets.append(kwargs.get("thread_budget"))  # type: ignore[arg-type]
+        await asyncio.sleep(0.08)
+        try:
+            return await real_assemble(*args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(engine, "assemble_chapter", tracked_assemble)
+
+    orch = PipelineOrchestrator(
+        repo=repo,
+        clip_cache=cache,
+        catalog=catalog,
+        config=cfg,
+        llm_client=None,
+        fish_client=fish,
+        audio_engine=engine,
+    )
+    outcomes = await orch.run_chapters(book, chapter_ids)
+    await fish.aclose()
+
+    assert [o.chapter_id for o in outcomes] == chapter_ids
+    assert all(o.status == ChapterStatus.DONE for o in outcomes)
+    assert max_in_flight >= 2, f"预期多章并行导出，实际最大并发={max_in_flight}"
+    assert all(b is not None and b >= 1 for b in observed_budgets)

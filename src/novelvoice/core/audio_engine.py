@@ -50,6 +50,20 @@ class _AudioSpec:
     bitrate_kbps: int = 0
 
 
+def default_ffmpeg_threads(cpu_count: int | None = None) -> int:
+    """默认分配主机逻辑线程数的 3/4（至少 1，例如 24 线程 -> 18，16 线程 -> 12，8 线程 -> 6）。"""
+    total = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    return max(1, (total * 3) // 4)
+
+
+def resolve_ffmpeg_threads(configured_max_threads: int = 0, *, cpu_count: int | None = None) -> int:
+    """解析生效的 FFmpeg 线程预算：0/负数使用默认 3/4，正数按用户配置并限制不超过主机逻辑线程数。"""
+    total = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    if configured_max_threads is None or int(configured_max_threads) <= 0:
+        return default_ffmpeg_threads(total)
+    return max(1, min(int(configured_max_threads), total))
+
+
 def sanitize_filename(name: str, max_len: int = 100) -> str:
     cleaned = _INVALID_WIN_FILENAME_RE.sub("_", name).strip(" .")
     return (cleaned or "chapter")[:max_len]
@@ -150,7 +164,13 @@ class AudioMixPlan:
     mood_cues: list[BgmCue] = field(default_factory=list)
 
 
-async def _run_ffmpeg(ffmpeg_bin: str, args: list[str], *, cwd: Path | None = None) -> None:
+async def _run_ffmpeg(
+    ffmpeg_bin: str,
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    low_priority: bool = False,
+) -> None:
     cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", *args]
     kwargs: dict[str, object] = {
         "stdout": asyncio.subprocess.PIPE,
@@ -159,10 +179,18 @@ async def _run_ffmpeg(ffmpeg_bin: str, args: list[str], *, cwd: Path | None = No
     if cwd is not None:
         kwargs["cwd"] = str(cwd)
     if sys.platform == "win32":
-        # 彻底禁止 Windows 11 下子进程弹出黑色控制台窗口
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        # 彻底禁止 Windows 11 下子进程弹出黑色控制台窗口，并按需设为低优先级防前台卡顿
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        if low_priority:
+            flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        kwargs["creationflags"] = flags
 
     proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)  # type: ignore[arg-type]
+    if low_priority and sys.platform != "win32" and proc.pid and hasattr(os, "setpriority"):
+        try:
+            os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+        except OSError:
+            pass
     _, stderr = await proc.communicate()
     if proc.returncode != 0:
         err_text = stderr.decode("utf-8", errors="replace").strip()
@@ -189,6 +217,11 @@ def _format_concat_line(entry_path: str) -> str:
     return f"file '{escaped}'"
 
 
+def _global_thread_args(threads: int) -> list[str]:
+    t = str(max(1, int(threads)))
+    return ["-filter_threads", t, "-filter_complex_threads", t]
+
+
 async def _generate_silence_mp3s(
     ffmpeg: str,
     tmp_dir: Path,
@@ -197,6 +230,8 @@ async def _generate_silence_mp3s(
     sample_rate: int,
     channels: int,
     bitrate_kbps: int,
+    threads: int = 1,
+    low_priority: bool = False,
 ) -> dict[int, str]:
     """用极少次 FFmpeg 调用（通常仅 1 次）批量生成所有去重后的静音 MP3。"""
     result: dict[int, str] = {}
@@ -205,12 +240,13 @@ async def _generate_silence_mp3s(
 
     cl = "mono" if channels == 1 else "stereo"
     target_br = max(32, int(bitrate_kbps or 192))
+    t_str = str(max(1, int(threads)))
     # 补偿 LAME MP3 约 1 帧（1152 samples）的编码器填充延迟，确保拼接后总时长精准
     frame_ms = (1152.0 / float(sample_rate)) * 1000.0
 
     for offset in range(0, len(durations_ms), _SILENCE_GEN_BATCH_SIZE):
         batch = durations_ms[offset : offset + _SILENCE_GEN_BATCH_SIZE]
-        args = ["-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={cl}"]
+        args = [*_global_thread_args(threads), "-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={cl}"]
         for ms in batch:
             gen_sec = max(frame_ms / 1000.0, (ms - frame_ms) / 1000.0)
             name = f"sil_{ms}.mp3"
@@ -218,6 +254,8 @@ async def _generate_silence_mp3s(
                 [
                     "-t",
                     f"{gen_sec:.3f}",
+                    "-threads",
+                    t_str,
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
@@ -228,14 +266,17 @@ async def _generate_silence_mp3s(
                 ]
             )
             result[ms] = name
-        await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
+        await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir, low_priority=low_priority)
     return result
 
 
-def _codec_output_args(export_settings: AudioExportSettings) -> list[str]:
+def _codec_output_args(export_settings: AudioExportSettings, *, threads: int = 1) -> list[str]:
     fmt = export_settings.format.lower()
+    t_str = str(max(1, int(threads)))
     if fmt == "mp3":
         return [
+            "-threads",
+            t_str,
             "-ar",
             "44100",
             "-ac",
@@ -249,8 +290,8 @@ def _codec_output_args(export_settings: AudioExportSettings) -> list[str]:
         ]
     if fmt == "opus":
         # libopus 原生支持 48kHz，不强制 -ar 44100 避免编码器拒绝
-        return ["-ac", "2", "-c:a", "libopus", "-b:a", "96k"]
-    return ["-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
+        return ["-threads", t_str, "-ac", "2", "-c:a", "libopus", "-b:a", "96k"]
+    return ["-threads", t_str, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
 
 
 def _build_bgm_filter_complex(
@@ -375,15 +416,21 @@ class AudioEngine:
         ffmpeg: str,
         tmp_dir: Path,
         jobs: list[tuple[Path, str]],
+        *,
+        thread_budget: int,
+        low_priority: bool = False,
     ) -> None:
-        """将异构片段按批合并为少量 FFmpeg 进程并发转码为 44.1kHz 立体声 PCM WAV。"""
+        """将异构片段按批合并为少量 FFmpeg 进程，按 thread_budget 并发转码为 44.1kHz 立体声 PCM WAV。"""
         if not jobs:
             return
-        max_workers = min(8, max(2, os.cpu_count() or 4))
+        batches = [jobs[i : i + _BATCH_CONVERT_SIZE] for i in range(0, len(jobs), _BATCH_CONVERT_SIZE)]
+        max_workers = max(1, min(len(batches), int(thread_budget)))
+        per_proc_threads = max(1, int(thread_budget) // max_workers)
         sem = asyncio.Semaphore(max_workers)
+        t_str = str(per_proc_threads)
 
         async def _run_batch(batch: list[tuple[Path, str]]) -> None:
-            args: list[str] = []
+            args: list[str] = [*_global_thread_args(per_proc_threads)]
             for src, _ in batch:
                 args.extend(["-i", str(src)])
             for idx, (_, dst_name) in enumerate(batch):
@@ -392,6 +439,8 @@ class AudioEngine:
                         "-map",
                         f"{idx}:a",
                         "-vn",
+                        "-threads",
+                        t_str,
                         "-ar",
                         "44100",
                         "-ac",
@@ -402,9 +451,8 @@ class AudioEngine:
                     ]
                 )
             async with sem:
-                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
+                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir, low_priority=low_priority)
 
-        batches = [jobs[i : i + _BATCH_CONVERT_SIZE] for i in range(0, len(jobs), _BATCH_CONVERT_SIZE)]
         await asyncio.gather(*(_run_batch(b) for b in batches))
 
     async def assemble_chapter(
@@ -419,12 +467,19 @@ class AudioEngine:
         author: str = "",
         chapter_title: str = "",
         chapter_index: int = 1,
+        thread_budget: int | None = None,
     ) -> tuple[Path, float]:
         """按片段顺序拼接人声、插入静音、可选混入 BGM 并导出最终音频，返回 (输出路径, 时长秒)。"""
         ffmpeg = self.ensure_ffmpeg()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         plan = mix_plan or AudioMixPlan()
         fmt = export_settings.format.lower()
+        effective_threads = (
+            max(1, int(thread_budget))
+            if thread_budget is not None
+            else resolve_ffmpeg_threads(export_settings.ffmpeg_max_threads)
+        )
+        low_priority = bool(export_settings.ffmpeg_low_priority)
 
         # 1. 收集章节序列（片段 + 静音），纯 Python 完成零进程开销
         ordered_items: list[tuple[Literal["clip", "sil"], Path | int]] = []
@@ -499,6 +554,8 @@ class AudioEngine:
                         sample_rate=sr,
                         channels=ch,
                         bitrate_kbps=sil_br,
+                        threads=effective_threads,
+                        low_priority=low_priority,
                     )
             else:
                 # 异构/Opus/纯静音回退路径：已匹配 44.1kHz stereo WAV 的直接硬链接，其余按批转 WAV
@@ -515,7 +572,13 @@ class AudioEngine:
                         clip_entries[src] = dst_name
                         converted_wavs.append((src, tmp_dir / dst_name))
 
-                await self._batch_convert_to_wav(ffmpeg, tmp_dir, convert_jobs)
+                await self._batch_convert_to_wav(
+                    ffmpeg,
+                    tmp_dir,
+                    convert_jobs,
+                    thread_budget=effective_threads,
+                    low_priority=low_priority,
+                )
                 for src, wav_path in converted_wavs:
                     clip_durations[src] = probe_duration_fast(wav_path)
 
@@ -568,6 +631,7 @@ class AudioEngine:
                 await _run_ffmpeg(
                     ffmpeg,
                     [
+                        *_global_thread_args(effective_threads),
                         "-f",
                         "concat",
                         "-safe",
@@ -576,11 +640,14 @@ class AudioEngine:
                         "concat.txt",
                         "-map_metadata",
                         "-1",
+                        "-threads",
+                        str(effective_threads),
                         "-c:a",
                         "copy",
                         tmp_out_name,
                     ],
                     cwd=tmp_dir,
+                    low_priority=low_priority,
                 )
             elif use_bgm:
                 assert plan.fixed_bgm_path is not None
@@ -592,6 +659,7 @@ class AudioEngine:
                 await _run_ffmpeg(
                     ffmpeg,
                     [
+                        *_global_thread_args(effective_threads),
                         "-f",
                         "concat",
                         "-safe",
@@ -606,13 +674,14 @@ class AudioEngine:
                         filter_complex,
                         "-map",
                         "[out]",
-                        *_codec_output_args(export_settings),
+                        *_codec_output_args(export_settings, threads=effective_threads),
                         tmp_out_name,
                     ],
                     cwd=tmp_dir,
+                    low_priority=low_priority,
                 )
             else:
-                args = ["-f", "concat", "-safe", "0", "-i", "concat.txt"]
+                args = [*_global_thread_args(effective_threads), "-f", "concat", "-safe", "0", "-i", "concat.txt"]
                 if export_settings.normalize_loudness:
                     args.extend(
                         [
@@ -620,8 +689,8 @@ class AudioEngine:
                             "aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
                         ]
                     )
-                args.extend([*_codec_output_args(export_settings), tmp_out_name])
-                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir)
+                args.extend([*_codec_output_args(export_settings, threads=effective_threads), tmp_out_name])
+                await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir, low_priority=low_priority)
 
             # 6. 原子移动到最终路径（同目录 O(1) 重命名）
             try:
