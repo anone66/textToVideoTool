@@ -133,6 +133,17 @@ class SettingsPage(QWidget):
         self._llm_temp_spin = QDoubleSpinBox()
         self._llm_temp_spin.setRange(0.0, 1.5)
         self._llm_temp_spin.setSingleStep(0.1)
+        self._llm_reasoning_combo = QComboBox()
+        self._llm_reasoning_combo.addItem("不指定（留空，跟随模型默认）", "")
+        self._llm_reasoning_combo.addItem("none（关闭思考）", "none")
+        self._llm_reasoning_combo.addItem("minimal（极低）", "minimal")
+        self._llm_reasoning_combo.addItem("low（低）", "low")
+        self._llm_reasoning_combo.addItem("medium（中）", "medium")
+        self._llm_reasoning_combo.addItem("high（高）", "high")
+        self._llm_reasoning_combo.addItem("xhigh（极高）", "xhigh")
+        self._llm_reasoning_combo.setToolTip(
+            "可选参数，对应 OpenAI 兼容协议的 reasoning_effort；选择「不指定」时请求体不携带该字段。"
+        )
         self._llm_json_cb = QCheckBox("启用 JSON Mode（推荐，DeepSeek 支持）")
 
         llm_form.addRow("服务商预设：", self._preset_combo)
@@ -140,6 +151,7 @@ class SettingsPage(QWidget):
         llm_form.addRow("模型名称：", self._llm_model_combo)
         llm_form.addRow("API Key：", self._llm_key_edit)
         llm_form.addRow("Temperature：", self._llm_temp_spin)
+        llm_form.addRow("思考强度（可选）：", self._llm_reasoning_combo)
         llm_form.addRow("", self._llm_json_cb)
         llm_card.body_layout.addLayout(llm_form)
         self._llm_test_chip = M3Chip("未测试", "neutral")
@@ -295,6 +307,12 @@ class SettingsPage(QWidget):
         self._populate_preset_models(profile.preset_id, profile.model)
         self._llm_key_edit.setText(self.ctx.secrets.get(profile.secret_key_name))
         self._llm_temp_spin.setValue(profile.temperature)
+        effort_val = (profile.reasoning_effort or "").strip()
+        effort_idx = self._llm_reasoning_combo.findData(effort_val)
+        if effort_idx < 0 and effort_val:
+            self._llm_reasoning_combo.addItem(f"{effort_val}（自定义）", effort_val)
+            effort_idx = self._llm_reasoning_combo.findData(effort_val)
+        self._llm_reasoning_combo.setCurrentIndex(max(0, effort_idx))
         self._llm_json_cb.setChecked(profile.use_json_mode)
 
         self._fish_key_edit.setText(self.ctx.secrets.get(cfg.fish.secret_key_name))
@@ -365,6 +383,8 @@ class SettingsPage(QWidget):
         profile.base_url = self._llm_base_edit.text().strip() or "https://api.deepseek.com"
         profile.model = self._llm_model_combo.currentText().strip() or "deepseek-chat"
         profile.temperature = float(self._llm_temp_spin.value())
+        effort_data = str(self._llm_reasoning_combo.currentData() or "").strip()
+        profile.reasoning_effort = effort_data or None
         profile.use_json_mode = self._llm_json_cb.isChecked()
         self.ctx.secrets.set(profile.secret_key_name, self._llm_key_edit.text())
 

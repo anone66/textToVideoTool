@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 def utc_now_iso() -> str:
@@ -242,7 +242,16 @@ class LlmProfile(BaseModel):
     max_retries: int = 3
     concurrency: int = 3
     use_json_mode: bool = True
+    reasoning_effort: str | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_reasoning_effort(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
 
 
 class FishSettings(BaseModel):

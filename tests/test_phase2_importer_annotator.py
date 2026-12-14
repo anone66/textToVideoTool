@@ -210,3 +210,60 @@ async def test_annotator_with_mock_deepseek_and_retry(tmp_path: Path) -> None:
     assert result.segments[1].speaker_id == result.new_characters[0].id
     assert result.segments[0].bgm_mood == "sad"
     assert result.usage_logs[0].cached_units == 200
+
+
+@pytest.mark.asyncio
+async def test_llm_optional_reasoning_effort_payload(tmp_path: Path) -> None:
+    paths = resolve_paths(force_data_dir=tmp_path / "data")
+    catalog = ResourceCatalog(paths)
+
+    # 1. 模型字段：默认 None，空白字符串归一化为 None，非空字符串去除首尾空格
+    assert LlmProfile().reasoning_effort is None
+    assert LlmProfile(reasoning_effort="   ").reasoning_effort is None
+    assert LlmProfile(reasoning_effort=" high ").reasoning_effort == "high"
+
+    captured_payloads: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    # 2. 未设置 reasoning_effort 时，请求体绝对不应携带该字段
+    c_none = LlmClient(
+        profile=LlmProfile(reasoning_effort=None),
+        api_key="sk-test",
+        catalog=catalog,
+        transport=httpx.MockTransport(handler),
+    )
+    await c_none.chat([{"role": "user", "content": "hi"}])
+    assert "reasoning_effort" not in captured_payloads[-1]
+
+    # 单次调用可按需覆盖传入 reasoning_effort
+    await c_none.chat([{"role": "user", "content": "hi"}], reasoning_effort="low")
+    assert captured_payloads[-1]["reasoning_effort"] == "low"
+    await c_none.aclose()
+
+    # 3. Profile 配置了 reasoning_effort 时，自动随请求发送，且 test_connection 放宽 max_tokens
+    c_high = LlmClient(
+        profile=LlmProfile(reasoning_effort="high"),
+        api_key="sk-test",
+        catalog=catalog,
+        transport=httpx.MockTransport(handler),
+    )
+    ok, _, _ = await c_high.test_connection()
+    assert ok
+    assert captured_payloads[-1]["reasoning_effort"] == "high"
+    assert int(captured_payloads[-1]["max_tokens"]) >= 1024  # type: ignore[arg-type]
+
+    # 单次传入空字符串可显式关闭该字段
+    await c_high.chat([{"role": "user", "content": "hi"}], reasoning_effort="")
+    assert "reasoning_effort" not in captured_payloads[-1]
+    await c_high.aclose()

@@ -91,4 +91,21 @@ def test_main_window_navigation_theme_and_pages(tmp_path: Path) -> None:
     ]
     assert "low" not in lat_values
 
+    # 验证可选思考强度默认留空，选择后可正确保存与回显，重置为空后回到 None
+    assert win.settings_page._llm_reasoning_combo.currentData() == ""
+    assert ctx.config.get_active_llm_profile().reasoning_effort is None
+    win.settings_page._llm_reasoning_combo.setCurrentIndex(
+        win.settings_page._llm_reasoning_combo.findData("medium")
+    )
+    win.settings_page._save_all()
+    assert ctx.config.get_active_llm_profile().reasoning_effort == "medium"
+    win.settings_page.load_from_config()
+    assert win.settings_page._llm_reasoning_combo.currentData() == "medium"
+
+    win.settings_page._llm_reasoning_combo.setCurrentIndex(
+        win.settings_page._llm_reasoning_combo.findData("")
+    )
+    win.settings_page._save_all()
+    assert ctx.config.get_active_llm_profile().reasoning_effort is None
+
     win.close()

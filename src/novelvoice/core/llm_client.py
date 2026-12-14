@@ -139,10 +139,23 @@ class LlmClient:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
 
+    def _effective_reasoning_effort(self, override: str | None = None) -> str | None:
+        raw = override if override is not None else self.profile.reasoning_effort
+        if raw is None:
+            return None
+        cleaned = str(raw).strip()
+        return cleaned or None
+
+    def _is_thinking_enabled(self, effort: str | None = None) -> bool:
+        resolved = self._effective_reasoning_effort(effort)
+        if resolved and resolved.lower() != "none":
+            return True
+        return self.catalog.is_reasoning_model(self.profile.model)
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             proxy_url, trust_env = _resolve_httpx_proxy(self.proxy_settings, "llm")
-            timeout_sec = max(self.profile.timeout_sec, 180) if self.catalog.is_reasoning_model(self.profile.model) else self.profile.timeout_sec
+            timeout_sec = max(self.profile.timeout_sec, 180) if self._is_thinking_enabled() else self.profile.timeout_sec
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(connect=20.0, read=float(timeout_sec), write=30.0, pool=20.0),
                 "trust_env": trust_env,
@@ -164,8 +177,14 @@ class LlmClient:
         messages: list[dict[str, str]],
         *,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[dict[str, Any], LlmResponse]:
-        resp = await self.chat(messages, json_mode=self.profile.use_json_mode, max_tokens=max_tokens)
+        resp = await self.chat(
+            messages,
+            json_mode=self.profile.use_json_mode,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
         data = extract_and_repair_json(resp.content)
         return data, resp
 
@@ -175,11 +194,13 @@ class LlmClient:
         *,
         json_mode: bool = False,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> LlmResponse:
         if not self.api_key and "127.0.0.1" not in self.profile.base_url and "localhost" not in self.profile.base_url:
             raise LlmError("尚未配置 LLM API Key，请先在设置页填写。", status_code=401, retryable=False)
 
         is_reasoning = self.catalog.is_reasoning_model(self.profile.model)
+        effort = self._effective_reasoning_effort(reasoning_effort)
         payload: dict[str, Any] = {
             "model": self.profile.model,
             "messages": messages,
@@ -190,6 +211,8 @@ class LlmClient:
             payload["temperature"] = self.profile.temperature
         if json_mode and not is_reasoning:
             payload["response_format"] = {"type": "json_object"}
+        if effort is not None:
+            payload["reasoning_effort"] = effort
 
         headers = {
             "Content-Type": "application/json",
@@ -279,7 +302,8 @@ class LlmClient:
             {"role": "user", "content": "ping"},
         ]
         try:
-            data, resp = await self.chat_json(messages, max_tokens=64)
+            test_max_tokens = 1024 if self._is_thinking_enabled() else 64
+            data, resp = await self.chat_json(messages, max_tokens=test_max_tokens)
             ok = bool(data.get("ok", True))
             return ok, f"连接成功（模型：{resp.model}，延迟 {resp.latency_ms} ms）", resp.latency_ms
         except Exception as exc:
