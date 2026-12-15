@@ -139,10 +139,10 @@ class SettingsPage(QWidget):
         self._llm_temp_spin.setRange(0.0, 1.5)
         self._llm_temp_spin.setSingleStep(0.1)
         self._llm_conc_spin = QSpinBox()
-        self._llm_conc_spin.setRange(1, 20)
+        self._llm_conc_spin.setRange(1, 100)
         self._llm_conc_spin.setSuffix(" 路并发")
         self._llm_conc_spin.setToolTip(
-            "控制多章节/多块文本批注时的最大并发大模型请求数；建议 3~6，过高可能触发服务商限流。"
+            "严格控制多章节/多块文本批注的最大并发大模型请求数；建议 3~10，过高可能触发服务商限流。"
         )
         self._llm_reasoning_combo = QComboBox()
         self._llm_reasoning_combo.addItem("不指定（留空，跟随模型默认）", "")
@@ -195,7 +195,11 @@ class SettingsPage(QWidget):
 
         self._fish_latency_combo = QComboBox()
         self._fish_conc_spin = QSpinBox()
-        self._fish_conc_spin.setRange(1, 50)
+        self._fish_conc_spin.setRange(1, 100)
+        self._fish_conc_spin.setSuffix(" 路并发")
+        self._fish_conc_spin.setToolTip(
+            "严格按此值控制 Fish Audio 语音生成的最大并发请求数；若触发 429 限流会自动临时降并发退避并恢复。"
+        )
         self._fish_interval_spin = QSpinBox()
         self._fish_interval_spin.setRange(0, 5000)
         self._fish_interval_spin.setSuffix(" ms")
@@ -337,7 +341,7 @@ class SettingsPage(QWidget):
         self._populate_preset_models(profile.preset_id, profile.model)
         self._llm_key_edit.setText(self.ctx.secrets.get(profile.secret_key_name))
         self._llm_temp_spin.setValue(profile.temperature)
-        self._llm_conc_spin.setValue(max(1, min(20, int(profile.concurrency))))
+        self._llm_conc_spin.setValue(max(1, min(self._llm_conc_spin.maximum(), int(profile.concurrency))))
         effort_val = (profile.reasoning_effort or "").strip()
         effort_idx = self._llm_reasoning_combo.findData(effort_val)
         if effort_idx < 0 and effort_val:
@@ -351,7 +355,7 @@ class SettingsPage(QWidget):
         self._fish_model_combo.setCurrentIndex(max(0, self._fish_model_combo.findData(cfg.fish.model)))
         self._fish_model_combo.blockSignals(False)
         self._refresh_latency_options(cfg.fish.model, cfg.fish.latency)
-        self._fish_conc_spin.setValue(cfg.fish.concurrency)
+        self._fish_conc_spin.setValue(max(1, min(self._fish_conc_spin.maximum(), int(cfg.fish.concurrency))))
         self._fish_interval_spin.setValue(cfg.fish.min_interval_ms)
         self._read_title_cb.setChecked(cfg.fish.read_chapter_title)
         self._qg_cb.setChecked(cfg.fish.quality_guard)

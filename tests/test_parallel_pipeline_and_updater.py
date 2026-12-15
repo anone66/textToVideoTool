@@ -426,9 +426,78 @@ async def test_three_stage_streaming_parallel_pipeline_and_live_progress_ui(tmp_
     win.queue_page.apply_pipeline_snapshot(snapshots[-1])
     assert win.queue_page._chapter_table.rowCount() == 3
     assert win.queue_page._bar.value() == 100
-    # 验证设置页新增 LLM 并发请求数且无需手动填写更新地址
+    # 验证设置页新增 LLM 并发请求数且无需手动填写更新地址，并发上下限与设置严格一致
     assert not hasattr(win.settings_page, "_update_url_edit")
-    win.settings_page._llm_conc_spin.setValue(5)
+    assert win.settings_page._llm_conc_spin.maximum() == 100
+    assert win.settings_page._fish_conc_spin.maximum() == 100
+    win.settings_page._llm_conc_spin.setValue(25)
+    win.settings_page._fish_conc_spin.setValue(8)
     win.settings_page._save_all()
-    assert ctx.config.get_active_llm_profile().concurrency == 5
+    assert ctx.config.get_active_llm_profile().concurrency == 25
+    assert ctx.config.fish.concurrency == 8
     win.close()
+
+
+@pytest.mark.asyncio
+async def test_free_fish_model_respects_user_configured_concurrency(tmp_path: Path) -> None:
+    """即使使用 s3-pro-free，也必须严格以用户在设置中配置的并发与间隔为准，不再静默强制压回 2。"""
+    paths = resolve_paths(force_data_dir=tmp_path / "data")
+    catalog = ResourceCatalog(paths)
+    ffmpeg_bin = paths.resolve_ffmpeg()
+    assert ffmpeg_bin is not None
+
+    pm = ProjectManager(paths)
+    book, repo = pm.create_project("免费模型并发验证", workflow_mode=WorkflowMode.AUTO, fish_model="s3-pro-free")
+    ch = Chapter(
+        id="c0001",
+        chapter_index=1,
+        title="第一章",
+        raw_text="测试。",
+        clean_text="测试。",
+        status=ChapterStatus.REVIEWED,
+    )
+    repo.upsert_chapters([ch])
+    from novelvoice.core.models import Segment
+
+    segs = [
+        Segment(id=f"c0001-s{i}", chapter_id="c0001", seq_order=i, raw_text=f"第{i}句台词。", annotated_text=f"第{i}句台词。")
+        for i in range(1, 9)
+    ]
+    repo.replace_chapter_segments("c0001", segs)
+
+    wav_bytes = _make_sine_wav(tmp_path / "f.wav", duration_sec=0.12)
+    in_flight = 0
+    max_in_flight = 0
+
+    async def fish_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.04)
+            return httpx.Response(200, content=wav_bytes)
+        finally:
+            in_flight -= 1
+
+    fish_cfg = FishSettings(model="s3-pro-free", format="wav", concurrency=6, min_interval_ms=0)
+    cfg = AppConfig(fish=fish_cfg, audio=AudioExportSettings(format="mp3", mp3_bitrate_kbps=128))
+    fish = FishAudioClient("fish-key", fish_cfg, catalog, transport=httpx.MockTransport(fish_handler))
+    cache = ClipCache(paths.project_dir(book.id) / "cache" / "clips")
+    orch = PipelineOrchestrator(
+        repo=repo,
+        clip_cache=cache,
+        catalog=catalog,
+        config=cfg,
+        llm_client=None,
+        fish_client=fish,
+        audio_engine=AudioEngine(ffmpeg_bin),
+    )
+
+    snaps: list[PipelineProgressSnapshot] = []
+    outcomes = await orch.run_chapters(book, ["c0001"], on_pipeline_progress=snaps.append)
+    await fish.aclose()
+
+    assert outcomes[0].status == ChapterStatus.DONE
+    assert snaps[-1].synth_max_concurrency == 6
+    assert max_in_flight >= 4, f"s3-pro-free 应尊重用户设置的并发 6，实际最大并发={max_in_flight}"
+    assert max_in_flight <= 6

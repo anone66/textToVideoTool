@@ -156,8 +156,13 @@ class LlmClient:
         if self._client is None:
             proxy_url, trust_env = _resolve_httpx_proxy(self.proxy_settings, "llm")
             timeout_sec = max(self.profile.timeout_sec, 180) if self._is_thinking_enabled() else self.profile.timeout_sec
+            conc = max(1, int(self.profile.concurrency))
             kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(connect=20.0, read=float(timeout_sec), write=30.0, pool=20.0),
+                "limits": httpx.Limits(
+                    max_connections=max(100, conc + 20),
+                    max_keepalive_connections=max(20, conc + 10),
+                ),
                 "trust_env": trust_env,
             }
             if proxy_url:

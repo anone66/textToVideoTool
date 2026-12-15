@@ -83,13 +83,14 @@ class SynthesisScheduler:
         self._pause_event.set()
 
     def resolve_effective_limits(self, model_id: str) -> tuple[int, int]:
-        """解析生效的 Fish Audio 最大并发与最小请求间隔（免费层保守限流，付费层尊重配置）。"""
-        model_info = self.catalog.get_fish_model_info(model_id)
+        """解析生效的 Fish Audio 最大并发与最小请求间隔，严格遵循用户在设置中配置的值。
+
+        注：各模型的默认推荐并发/间隔在设置页切换模型时自动预填；若免费层触发 429 限流，
+        AdaptiveRateLimiter 会自动临时降并发退避并在恢复后逐步回升至用户设定上限。
+        """
+        _ = model_id
         concurrency = max(1, int(self.config.fish.concurrency))
         min_interval = max(0, int(self.config.fish.min_interval_ms))
-        if model_info.get("is_free", False):
-            concurrency = min(concurrency, max(1, int(model_info.get("default_concurrency", 2))))
-            min_interval = max(min_interval, int(model_info.get("default_min_interval_ms", 300)))
         return concurrency, min_interval
 
     def create_rate_limiter(self, model_id: str) -> AdaptiveRateLimiter:

@@ -11,7 +11,7 @@ class AdaptiveRateLimiter:
     """专为 Fish Audio（特别是 s3-pro-free 免费层）设计的自适应并发限流器。"""
 
     def __init__(self, max_concurrency: int = 2, min_interval_ms: int = 300) -> None:
-        self.base_concurrency = max(1, min(50, max_concurrency))
+        self.base_concurrency = max(1, int(max_concurrency))
         self.current_concurrency = self.base_concurrency
         self.min_interval_sec = max(0.0, min_interval_ms / 1000.0)
 
