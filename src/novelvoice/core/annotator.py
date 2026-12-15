@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from novelvoice.core.llm_client import LlmClient, LlmError
 from novelvoice.core.models import (
@@ -323,25 +324,57 @@ class NovelAnnotator:
         )
 
     def _batch_segments(self, segments: list[Segment]) -> list[list[Segment]]:
-        batches: list[list[Segment]] = []
-        current: list[Segment] = []
+        return [batch for batch, _, _ in self._batch_segments_with_spans(segments)]
+
+    def _batch_segments_with_spans(
+        self, segments: list[Segment]
+    ) -> list[tuple[list[Segment], list[Segment], list[Segment]]]:
+        """将可标注片段分块，并为每块预构造充分的上文/下文滑动窗口（支持块级高并发且不丢语境）。"""
+        speakable = [s for s in segments if s.seg_type not in (SegmentType.SCENE_BREAK, SegmentType.TITLE)]
+        if not speakable:
+            return []
+
+        raw_spans: list[tuple[int, int]] = []
+        start_idx = 0
         cur_chars = 0
         limit = max(600, self.settings.batch_char_limit)
 
-        for seg in segments:
-            if seg.seg_type in (SegmentType.SCENE_BREAK, SegmentType.TITLE):
-                continue
+        for idx, seg in enumerate(speakable):
             seg_len = len(seg.raw_text)
-            if current and cur_chars + seg_len > limit:
-                batches.append(current)
-                current = []
+            if idx > start_idx and cur_chars + seg_len > limit:
+                raw_spans.append((start_idx, idx))
+                start_idx = idx
                 cur_chars = 0
-            current.append(seg)
             cur_chars += seg_len
+        raw_spans.append((start_idx, len(speakable)))
 
-        if current:
-            batches.append(current)
-        return batches
+        def _take_before(pos: int, max_items: int = 8, max_chars: int = 650) -> list[Segment]:
+            picked: list[Segment] = []
+            total = 0
+            for i in range(pos - 1, max(-1, pos - 1 - max_items), -1):
+                s = speakable[i]
+                if picked and total + len(s.raw_text) > max_chars:
+                    break
+                picked.append(s)
+                total += len(s.raw_text)
+            picked.reverse()
+            return picked
+
+        def _take_after(pos: int, max_items: int = 5, max_chars: int = 400) -> list[Segment]:
+            picked: list[Segment] = []
+            total = 0
+            for i in range(pos, min(len(speakable), pos + max_items)):
+                s = speakable[i]
+                if picked and total + len(s.raw_text) > max_chars:
+                    break
+                picked.append(s)
+                total += len(s.raw_text)
+            return picked
+
+        return [
+            (speakable[s_idx:e_idx], _take_before(s_idx), _take_after(e_idx))
+            for s_idx, e_idx in raw_spans
+        ]
 
     async def annotate_chapter(
         self,
@@ -351,27 +384,57 @@ class NovelAnnotator:
         llm_client: LlmClient,
         *,
         prev_summary: str = "",
+        prev_chapter_tail: str = "",
         auto_confirm_new_roles: bool = True,
+        llm_semaphore: asyncio.Semaphore | None = None,
         on_progress: Callable[[int, int], None] | None = None,
+        on_chunk_state: Callable[[int, int, str], None] | None = None,
     ) -> AnnotationResult:
-        """对整章已切分片段执行 LLM 批标注 + 100% 原文保真校验与自动重试。"""
+        """对整章已切分片段执行并行多块 LLM 批标注 + 充分上下文窗口 + 100% 原文保真校验。"""
         working_chars = list(characters)
         new_characters: list[Character] = []
         usage_logs: list[UsageLog] = []
         summary_parts: list[str] = []
 
         seg_map = {s.id: s.model_copy(deep=True) for s in segments}
-        batches = self._batch_segments(segments)
-        total_batches = len(batches)
+        batch_specs = self._batch_segments_with_spans(segments)
+        total_batches = len(batch_specs)
+        if total_batches == 0:
+            return AnnotationResult(
+                segments=[seg_map[s.id] for s in segments],
+                new_characters=[],
+                summary="",
+                usage_logs=[],
+            )
+
         system_prompt = self._build_annotate_system_prompt()
         role_bible_prefix = _format_role_bible(working_chars)
+        sem = llm_semaphore or asyncio.Semaphore(max(1, int(llm_client.profile.concurrency)))
 
-        prev_context_tail: list[dict[str, str]] = []
+        prev_block_lines: list[str] = []
+        if prev_summary.strip():
+            prev_block_lines.append(f"前章剧情摘要：{prev_summary.strip()}")
+        if prev_chapter_tail.strip():
+            prev_block_lines.append(f"上一章结尾节选：\n{prev_chapter_tail.strip()[-480:]}")
+        prev_context_text = "\n".join(prev_block_lines) if prev_block_lines else "（本章为开篇或无前章信息）"
 
-        for b_idx, batch in enumerate(batches, start=1):
-            batch_result_map: dict[str, dict] = {}
+        completed_batches = 0
+
+        async def _annotate_single_batch(
+            b_idx: int,
+            batch: list[Segment],
+            before_ctx: list[Segment],
+            after_ctx: list[Segment],
+        ) -> tuple[int, dict[str, dict[str, Any]], list[UsageLog], str]:
+            nonlocal completed_batches
+            batch_result_map: dict[str, dict[str, Any]] = {}
+            batch_usage: list[UsageLog] = []
+            batch_summary = ""
             pending_segs = list(batch)
             error_feedback = ""
+
+            before_payload = [{"type": str(s.seg_type), "text": s.raw_text} for s in before_ctx]
+            after_payload = [{"type": str(s.seg_type), "text": s.raw_text} for s in after_ctx]
 
             for attempt in range(3):
                 if not pending_segs:
@@ -382,12 +445,22 @@ class NovelAnnotator:
                 ]
                 user_parts = [
                     f"【角色表】\n{role_bible_prefix}",
-                    f"【前情摘要】\n{prev_summary or '（本章为开篇）'}",
+                    f"【章节位置】\n章节：《{chapter.title}》 · 第 {b_idx}/{total_batches} 块",
+                    f"【前情摘要】\n{prev_context_text}",
                 ]
-                if prev_context_tail:
-                    user_parts.append(f"【上文参考】\n{json.dumps(prev_context_tail, ensure_ascii=False)}")
+                if before_payload:
+                    user_parts.append(
+                        "【上文语境（仅供理解说话人与剧情，请勿输出到 segments）】\n"
+                        + json.dumps(before_payload, ensure_ascii=False)
+                    )
+                if after_payload:
+                    user_parts.append(
+                        "【下文语境（仅供判断对白归属与情绪转折，请勿输出到 segments）】\n"
+                        + json.dumps(after_payload, ensure_ascii=False)
+                    )
                 if error_feedback:
                     user_parts.append(f"【上次输出校验失败，请严格修正】\n{error_feedback}")
+                # 保持【待标注片段】为最后一段，便于模型聚焦与下游兼容
                 user_parts.append(f"【待标注片段】\n{json.dumps(input_payload, ensure_ascii=False)}")
 
                 messages = [
@@ -396,8 +469,15 @@ class NovelAnnotator:
                 ]
 
                 try:
-                    data, resp = await llm_client.chat_json(messages)
-                    usage_logs.append(
+                    async with sem:
+                        if on_chunk_state:
+                            on_chunk_state(b_idx, total_batches, "running")
+                        try:
+                            data, resp = await llm_client.chat_json(messages)
+                        finally:
+                            if on_chunk_state:
+                                on_chunk_state(b_idx, total_batches, "idle")
+                    batch_usage.append(
                         UsageLog(
                             provider="llm",
                             model=resp.model,
@@ -415,15 +495,15 @@ class NovelAnnotator:
                     continue
 
                 # 吸收新角色资料
-                new_char_meta: dict[str, dict] = {}
+                new_char_meta: dict[str, dict[str, Any]] = {}
                 for nc in data.get("new_characters") or []:
                     if isinstance(nc, dict) and str(nc.get("name") or "").strip():
                         new_char_meta[str(nc["name"]).strip()] = nc
 
                 if attempt == 0 and str(data.get("summary") or "").strip():
-                    summary_parts.append(str(data["summary"]).strip())
+                    batch_summary = str(data["summary"]).strip()
 
-                returned_by_id: dict[str, dict] = {}
+                returned_by_id: dict[str, dict[str, Any]] = {}
                 for item in data.get("segments") or []:
                     if isinstance(item, dict) and str(item.get("id") or "").strip():
                         returned_by_id[str(item["id"]).strip()] = item
@@ -459,7 +539,35 @@ class NovelAnnotator:
                 pending_segs = retry_segs
                 error_feedback = "\n".join(retry_reasons[:10])
 
-            # 将本批成功结果与兜底降级结果写回 seg_map
+            completed_batches += 1
+            if on_chunk_state:
+                on_chunk_state(b_idx, total_batches, "done")
+            if on_progress:
+                on_progress(completed_batches, total_batches)
+            return b_idx, batch_result_map, batch_usage, batch_summary
+
+        tasks = [
+            asyncio.create_task(_annotate_single_batch(b_idx, batch, before_ctx, after_ctx))
+            for b_idx, (batch, before_ctx, after_ctx) in enumerate(batch_specs, start=1)
+        ]
+        try:
+            batch_outputs = await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        # 按块序确定性合并结果与新角色，避免同章多块并发产生重复角色
+        batch_outputs_sorted = sorted(batch_outputs, key=lambda x: x[0])
+        for (b_idx, batch_result_map, batch_usage, batch_summary), (batch, _, _) in zip(
+            batch_outputs_sorted, batch_specs
+        ):
+            usage_logs.extend(batch_usage)
+            if batch_summary:
+                summary_parts.append(batch_summary)
+
             for seg in batch:
                 target = seg_map[seg.id]
                 item = batch_result_map.get(seg.id)
@@ -521,17 +629,6 @@ class NovelAnnotator:
                         target.pause_after_ms = pause_val
                 except (TypeError, ValueError):
                     pass
-
-            # 更新下一批上文窗口（最后 5 句）
-            tail_segs = [seg_map[s.id] for s in batch[-5:]]
-            char_name_map = {c.id: c.name for c in working_chars}
-            prev_context_tail = [
-                {"speaker": char_name_map.get(s.speaker_id, s.speaker_id), "text": s.raw_text}
-                for s in tail_segs
-            ]
-
-            if on_progress:
-                on_progress(b_idx, total_batches)
 
         ordered_segments = [seg_map[s.id] for s in segments]
         chapter_summary = " ".join(summary_parts)[:160]

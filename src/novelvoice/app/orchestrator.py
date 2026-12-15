@@ -1,18 +1,29 @@
-"""全自动 / 审校双模式章节流水线编排器。"""
+"""全自动 / 审校双模式章节流水线编排器（三阶段流式并发 + 实时进度快照）。
+
+流水线并发架构：
+1. 角色圣经准备（按需）：首轮批量抽取出场角色，为并发批注提供统一角色表。
+2. 阶段 1 · 多章节多块并发批注：单章/多章共享 LLM 并发池，每块附带充分上文/下文/前章语境，
+   任一章节所有块批注完成并去重落库后立即进入下一阶段，无需等待其他章节批注完成。
+3. 阶段 2 · 已批注章节并发语音生成：所有已完整批注完成的章节并行提交 Fish Audio 语音生成，
+   所有单句请求共享同一全局 AdaptiveRateLimiter，严格遵守允许最大并发与 429 退避策略。
+4. 阶段 3 · 多核多线程音频合并导出：任一章节语音全部就绪后立即进入 FFmpeg 多核并发池合并混音，
+   与后续章节的批注和语音生成同步并行，默认占用 CPU 逻辑线程数的 3/4。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from novelvoice.app.rate_limiter import AdaptiveRateLimiter
 from novelvoice.app.scheduler import SynthesisScheduler, SynthesisSummary
 from novelvoice.core.annotator import NovelAnnotator
 from novelvoice.core.audio_engine import AudioEngine, AudioMixPlan, resolve_ffmpeg_threads, sanitize_filename
 from novelvoice.core.fish_client import FishAudioClient
-from novelvoice.core.llm_client import LlmClient
+from novelvoice.core.llm_client import LlmClient, LlmError
 from novelvoice.core.models import (
     AppConfig,
     BgmMode,
@@ -20,6 +31,7 @@ from novelvoice.core.models import (
     Book,
     Chapter,
     ChapterStatus,
+    Segment,
     WorkflowMode,
 )
 from novelvoice.core.segmenter import segment_chapter
@@ -39,8 +51,353 @@ class ChapterRunOutcome:
     synthesis: SynthesisSummary | None = None
 
 
+@dataclass(frozen=True)
+class ChapterStageProgress:
+    """单个章节在流水线中的实时阶段与进度。"""
+
+    chapter_id: str
+    chapter_index: int
+    title: str
+    stage: str  # queued | annotating | annotated | waiting_synth | synthesizing | waiting_export | exporting | done | paused | failed
+    stage_label: str
+    progress_done: int = 0
+    progress_total: int = 0
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class PipelineProgressSnapshot:
+    """整条多章节流水线的实时总览快照，供队列页与侧边栏直接渲染。"""
+
+    total_chapters: int
+    workflow_mode: str
+    role_extract_status: str  # skipped | running | done | failed
+    role_extract_detail: str
+    annotate_total_chapters: int
+    annotate_done_chapters: int
+    annotate_active_chapters: int
+    annotate_total_chunks: int
+    annotate_done_chunks: int
+    annotate_active_chunks: int
+    annotate_max_concurrency: int
+    synth_total_chapters: int
+    synth_done_chapters: int
+    synth_active_chapters: int
+    synth_total_clips: int
+    synth_done_clips: int
+    synth_active_clips: int
+    synth_max_concurrency: int
+    export_total_chapters: int
+    export_done_chapters: int
+    export_active_chapters: int
+    export_max_workers: int
+    export_total_threads: int
+    done_chapters: int
+    failed_chapters: int
+    paused_chapters: int
+    review_waiting_chapters: int
+    overall_percent: int
+    summary_text: str
+    chapters: list[ChapterStageProgress] = field(default_factory=list)
+
+
+_STAGE_LABELS: dict[str, str] = {
+    "queued": "排队中",
+    "annotating": "并发批注中",
+    "annotated": "待人工审校",
+    "waiting_synth": "等待语音生成",
+    "synthesizing": "语音生成中",
+    "waiting_export": "等待合并音频",
+    "exporting": "多核合并中",
+    "done": "已完成",
+    "paused": "已暂停",
+    "failed": "执行失败",
+}
+
+
+class _PipelineTracker:
+    """汇总各阶段实时进度并计算平滑整体百分比。"""
+
+    def __init__(
+        self,
+        *,
+        chapters: list[Chapter],
+        workflow_mode: WorkflowMode,
+        needs_annot_ids: set[str],
+        will_synth_ids: set[str],
+        chunk_counts: dict[str, int],
+        llm_concurrency: int,
+        fish_concurrency: int,
+        export_workers: int,
+        export_threads: int,
+        on_snapshot: Callable[[PipelineProgressSnapshot], None] | None,
+    ) -> None:
+        self._chapters = list(chapters)
+        self._workflow_mode = workflow_mode.value
+        self._needs_annot = set(needs_annot_ids)
+        self._will_synth = set(will_synth_ids)
+        self._on_snapshot = on_snapshot
+
+        self.role_extract_status = "skipped"
+        self.role_extract_detail = "已有角色表，直接开始"
+
+        self.llm_concurrency = max(1, llm_concurrency)
+        self.fish_concurrency = max(1, fish_concurrency)
+        self.export_workers = max(1, export_workers)
+        self.export_threads = max(1, export_threads)
+
+        self._chunk_total: dict[str, int] = dict(chunk_counts)
+        self._chunk_done: dict[str, int] = {cid: 0 for cid in needs_annot_ids}
+        self._active_chunks = 0
+
+        self._clip_total: dict[str, int] = {}
+        self._clip_done: dict[str, int] = {}
+        self._active_clips = 0
+
+        self._annot_done_ids: set[str] = set()
+        self._synth_done_ids: set[str] = set()
+        self._export_done_ids: set[str] = set()
+
+        self._chapter_stage: dict[str, str] = {}
+        self._chapter_prog: dict[str, tuple[int, int]] = {}
+        self._chapter_detail: dict[str, str] = {}
+        for ch in chapters:
+            self._chapter_stage[ch.id] = "queued"
+            if ch.id in needs_annot_ids:
+                c_tot = chunk_counts.get(ch.id, 1)
+                self._chapter_prog[ch.id] = (0, c_tot)
+                self._chapter_detail[ch.id] = f"待批注（共 {c_tot} 块）"
+            elif ch.id in will_synth_ids:
+                self._chapter_prog[ch.id] = (0, 1)
+                self._chapter_detail[ch.id] = "已标注，等待语音生成"
+            else:
+                self._chapter_prog[ch.id] = (1, 1)
+                self._chapter_detail[ch.id] = "等待人工审校"
+
+    def set_role_extract(self, status: str, detail: str) -> None:
+        self.role_extract_status = status
+        self.role_extract_detail = detail
+        self.emit()
+
+    def set_chapter_stage(
+        self,
+        chapter_id: str,
+        stage: str,
+        *,
+        done: int | None = None,
+        total: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        self._chapter_stage[chapter_id] = stage
+        if done is not None and total is not None:
+            self._chapter_prog[chapter_id] = (done, total)
+        if detail is not None:
+            self._chapter_detail[chapter_id] = detail
+        if stage == "annotated":
+            self._annot_done_ids.add(chapter_id)
+        elif stage == "done":
+            self._export_done_ids.add(chapter_id)
+        self.emit()
+
+    def set_chapter_chunks(self, chapter_id: str, total_chunks: int) -> None:
+        self._chunk_total[chapter_id] = max(0, total_chunks)
+        self._chunk_done.setdefault(chapter_id, 0)
+
+    def on_chunk_state(self, chapter_id: str, done_count: int | None, total_count: int, active_delta: int = 0) -> None:
+        self._active_chunks = max(0, self._active_chunks + active_delta)
+        self._chunk_total[chapter_id] = max(self._chunk_total.get(chapter_id, 0), total_count)
+        if done_count is not None:
+            self._chunk_done[chapter_id] = max(self._chunk_done.get(chapter_id, 0), done_count)
+            self._chapter_prog[chapter_id] = (self._chunk_done[chapter_id], max(1, total_count))
+            self._chapter_detail[chapter_id] = f"批注 {self._chunk_done[chapter_id]}/{total_count} 块"
+        self.emit()
+
+    def mark_annotated(self, chapter_id: str, seg_count: int, new_roles: int, stop_for_review: bool) -> None:
+        self._annot_done_ids.add(chapter_id)
+        tot = self._chunk_total.get(chapter_id, 1)
+        self._chunk_done[chapter_id] = tot
+        if stop_for_review:
+            self._chapter_stage[chapter_id] = "annotated"
+            self._chapter_prog[chapter_id] = (tot, max(1, tot))
+            self._chapter_detail[chapter_id] = f"批注完成（{seg_count} 句，新角色 {new_roles}），待审校"
+        else:
+            self._chapter_stage[chapter_id] = "waiting_synth"
+            self._chapter_prog[chapter_id] = (0, max(1, seg_count))
+            self._chapter_detail[chapter_id] = f"批注完成（{seg_count} 句），进入语音生成"
+        self.emit()
+
+    def on_clip_progress(self, chapter_id: str, done: int, total: int, desc: str) -> tuple[int, int]:
+        self._clip_total[chapter_id] = max(1, total)
+        self._clip_done[chapter_id] = max(0, min(done, max(1, total)))
+        self._chapter_stage[chapter_id] = "synthesizing"
+        self._chapter_prog[chapter_id] = (self._clip_done[chapter_id], self._clip_total[chapter_id])
+        self._chapter_detail[chapter_id] = f"语音 {self._clip_done[chapter_id]}/{self._clip_total[chapter_id]} 句 · {desc}"
+        self.emit()
+        return sum(self._clip_done.values()), sum(self._clip_total.values())
+
+    def on_clip_active_delta(self, delta: int) -> None:
+        self._active_clips = max(0, self._active_clips + delta)
+        self.emit()
+
+    def mark_synthesized(self, chapter_id: str, summary: SynthesisSummary) -> None:
+        self._synth_done_ids.add(chapter_id)
+        tot = max(1, summary.total_clips)
+        self._clip_total[chapter_id] = tot
+        self._clip_done[chapter_id] = tot
+        self._chapter_stage[chapter_id] = "waiting_export"
+        self._chapter_prog[chapter_id] = (tot, tot)
+        cache_hint = f"（缓存命中 {summary.cached_hits}）" if summary.cached_hits else ""
+        self._chapter_detail[chapter_id] = f"语音已就绪{cache_hint}，等待多核合并"
+        self.emit()
+
+    def _chapter_fraction(self, cid: str) -> float:
+        stage = self._chapter_stage.get(cid, "queued")
+        if stage in ("done", "failed"):
+            return 1.0
+        if stage == "annotated":
+            return 1.0 if cid not in self._will_synth else 0.30
+        if stage == "paused":
+            # 停在合成阶段时保留已合成比例
+            c_tot = self._clip_total.get(cid, 0)
+            c_done = self._clip_done.get(cid, 0)
+            base = 0.30 if cid in self._needs_annot else 0.0
+            span = 0.55 if cid in self._needs_annot else 0.75
+            return base + (span * (c_done / c_tot) if c_tot > 0 else 0.0)
+
+        needs_a = cid in self._needs_annot
+        will_s = cid in self._will_synth
+
+        if needs_a and not will_s:
+            # 审校模式只做批注
+            tot = max(1, self._chunk_total.get(cid, 1))
+            done = self._chunk_done.get(cid, 0)
+            return min(0.95, done / tot) if stage == "annotating" else 0.0
+
+        w_annot = 0.30 if needs_a else 0.0
+        w_synth = 0.55 if needs_a else 0.78
+        w_export = 1.0 - w_annot - w_synth
+
+        if stage == "queued":
+            return 0.0
+        if stage == "annotating":
+            tot = max(1, self._chunk_total.get(cid, 1))
+            done = self._chunk_done.get(cid, 0)
+            return w_annot * min(1.0, done / tot)
+        if stage == "waiting_synth":
+            return w_annot
+        if stage == "synthesizing":
+            tot = max(1, self._clip_total.get(cid, 1))
+            done = self._clip_done.get(cid, 0)
+            return w_annot + w_synth * min(1.0, done / tot)
+        if stage == "waiting_export":
+            return w_annot + w_synth
+        if stage == "exporting":
+            return w_annot + w_synth + w_export * 0.5
+        return 0.0
+
+    def snapshot(self) -> PipelineProgressSnapshot:
+        rows: list[ChapterStageProgress] = []
+        annot_active = 0
+        synth_active = 0
+        export_active = 0
+        done_n = 0
+        failed_n = 0
+        paused_n = 0
+        review_n = 0
+
+        for ch in self._chapters:
+            st = self._chapter_stage.get(ch.id, "queued")
+            p_done, p_tot = self._chapter_prog.get(ch.id, (0, 1))
+            if st == "annotating":
+                annot_active += 1
+            elif st == "synthesizing":
+                synth_active += 1
+            elif st == "exporting":
+                export_active += 1
+            elif st == "done":
+                done_n += 1
+            elif st == "failed":
+                failed_n += 1
+            elif st == "paused":
+                paused_n += 1
+            elif st == "annotated":
+                review_n += 1
+
+            rows.append(
+                ChapterStageProgress(
+                    chapter_id=ch.id,
+                    chapter_index=ch.chapter_index,
+                    title=ch.title,
+                    stage=st,
+                    stage_label=_STAGE_LABELS.get(st, st),
+                    progress_done=p_done,
+                    progress_total=max(1, p_tot),
+                    detail=self._chapter_detail.get(ch.id, ""),
+                )
+            )
+
+        total_ch = len(self._chapters)
+        if total_ch > 0:
+            avg_frac = sum(self._chapter_fraction(ch.id) for ch in self._chapters) / total_ch
+            overall_pct = max(0, min(100, int(round(avg_frac * 100))))
+        else:
+            overall_pct = 100
+
+        parts: list[str] = []
+        if self.role_extract_status == "running":
+            parts.append("正在抽取角色圣经")
+        if annot_active > 0:
+            parts.append(f"批注中 {annot_active} 章（并发请求 {self._active_chunks}/{self.llm_concurrency}）")
+        if synth_active > 0:
+            parts.append(f"语音生成中 {synth_active} 章（并发请求 {self._active_clips}/{self.fish_concurrency}）")
+        if export_active > 0:
+            parts.append(f"多核合并中 {export_active} 章（并发槽 {export_active}/{self.export_workers}）")
+        if not parts:
+            if done_n + review_n + failed_n + paused_n >= total_ch and total_ch > 0:
+                parts.append(f"全部处理结束（完成 {done_n} / 待审校 {review_n} / 失败 {failed_n}）")
+            else:
+                parts.append(f"准备处理 {total_ch} 个章节...")
+
+        return PipelineProgressSnapshot(
+            total_chapters=total_ch,
+            workflow_mode=self._workflow_mode,
+            role_extract_status=self.role_extract_status,
+            role_extract_detail=self.role_extract_detail,
+            annotate_total_chapters=len(self._needs_annot),
+            annotate_done_chapters=len(self._annot_done_ids & self._needs_annot),
+            annotate_active_chapters=annot_active,
+            annotate_total_chunks=sum(self._chunk_total.get(cid, 0) for cid in self._needs_annot),
+            annotate_done_chunks=sum(self._chunk_done.get(cid, 0) for cid in self._needs_annot),
+            annotate_active_chunks=self._active_chunks,
+            annotate_max_concurrency=self.llm_concurrency,
+            synth_total_chapters=len(self._will_synth),
+            synth_done_chapters=len(self._synth_done_ids & self._will_synth),
+            synth_active_chapters=synth_active,
+            synth_total_clips=sum(self._clip_total.values()),
+            synth_done_clips=sum(self._clip_done.values()),
+            synth_active_clips=self._active_clips,
+            synth_max_concurrency=self.fish_concurrency,
+            export_total_chapters=len(self._will_synth),
+            export_done_chapters=len(self._export_done_ids & self._will_synth),
+            export_active_chapters=export_active,
+            export_max_workers=self.export_workers,
+            export_total_threads=self.export_threads,
+            done_chapters=done_n,
+            failed_chapters=failed_n,
+            paused_chapters=paused_n,
+            review_waiting_chapters=review_n,
+            overall_percent=overall_pct,
+            summary_text=" · ".join(parts),
+            chapters=rows,
+        )
+
+    def emit(self) -> None:
+        if self._on_snapshot is not None:
+            self._on_snapshot(self.snapshot())
+
+
 class PipelineOrchestrator:
-    """统一编排：导入后角色抽取 -> 切分 -> DeepSeek 标注 -> 审校门禁 -> Fish 单句合成 -> BGM 混音导出。"""
+    """统一编排：角色抽取 -> 多章多块并发批注 -> 审校门禁 -> 并发受限 Fish 语音生成 -> 多核 BGM 混音导出。"""
 
     def __init__(
         self,
@@ -66,6 +423,7 @@ class PipelineOrchestrator:
         self.scheduler = (
             SynthesisScheduler(repo, clip_cache, catalog, config, fish_client) if fish_client is not None else None
         )
+        self._char_sync_lock = asyncio.Lock()
 
     def _resolve_mix_plan(self, book: Book, chapter: Chapter) -> AudioMixPlan:
         raw_mode = chapter.bgm_mode_override or str(book.bgm_mode)
@@ -109,8 +467,27 @@ class PipelineOrchestrator:
             filename = f"{Path(filename).stem}.{ext}"
         return export_root / sanitize_filename(filename, max_len=110)
 
+    def _build_chapter_segments(self, chapter: Chapter) -> list[Segment]:
+        return segment_chapter(
+            chapter.id,
+            chapter.clean_text or chapter.raw_text,
+            chapter_title=chapter.title,
+            include_title=self.config.fish.read_chapter_title,
+            max_segment_chars=self.config.annotation.max_segment_chars,
+            pause_sentence_ms=self.config.audio.pause_sentence_ms,
+            pause_speaker_switch_ms=self.config.audio.pause_speaker_switch_ms,
+            pause_paragraph_ms=self.config.audio.pause_paragraph_ms,
+            pause_scene_break_ms=self.config.audio.pause_scene_break_ms,
+        )
+
+    def _ensure_chapter_segments(self, chapter: Chapter, *, force_resegment: bool = False) -> list[Segment]:
+        existing_segs = self.repo.list_segments(chapter.id)
+        if not existing_segs or force_resegment:
+            return self._build_chapter_segments(chapter)
+        return existing_segs
+
     async def extract_initial_roles(self, chapter_ids: list[str] | None = None) -> int:
-        """从指定章节（默认前 3 章）抽取初始角色圣经。"""
+        """从指定章节（默认前 5 章）抽取初始角色圣经。"""
         if self.llm_client is None:
             raise ValueError("尚未初始化 LLM 客户端。")
         chapters = self.repo.list_chapters()
@@ -118,14 +495,18 @@ class PipelineOrchestrator:
             id_set = set(chapter_ids)
             selected = [c for c in chapters if c.id in id_set]
         else:
-            selected = chapters[:3]
+            selected = chapters[:5]
         if not selected:
             return 0
 
         existing = self.repo.list_characters()
-        new_chars, logs = await self.annotator.extract_characters(selected, existing, self.llm_client)
-        for ch in new_chars:
-            self.repo.upsert_character(ch, preserve_existing=True)
+        new_chars, logs = await self.annotator.extract_characters(
+            selected, existing, self.llm_client, max_chars_input=18000
+        )
+        async with self._char_sync_lock:
+            for ch in new_chars:
+                if self.repo.find_character_by_name_or_alias(ch.name) is None:
+                    self.repo.upsert_character(ch, preserve_existing=True)
         for log in logs:
             self.repo.add_usage_log(log)
         return len(new_chars)
@@ -136,40 +517,33 @@ class PipelineOrchestrator:
         chapter: Chapter,
         *,
         prev_summary: str = "",
+        prev_chapter_tail: str = "",
         force_resegment: bool = False,
+        presegmented: list[Segment] | None = None,
+        llm_semaphore: asyncio.Semaphore | None = None,
         on_progress: Callable[[str], None] | None = None,
+        on_chunk_state: Callable[[int, int, str], None] | None = None,
+        on_batch_progress: Callable[[int, int], None] | None = None,
     ) -> ChapterRunOutcome:
-        """步骤 1：预切分 + DeepSeek 批标注 + 保真校验，完成后置为 ANNOTATED。"""
+        """步骤 1：预切分 + 并行多块 LLM 批标注（含充分上下文）+ 角色去重落库，完成后置为 ANNOTATED。"""
         if self.llm_client is None:
             raise ValueError("尚未配置 LLM 客户端，无法执行标注。")
 
         self.repo.update_chapter_status(chapter.id, ChapterStatus.ANNOTATING, error_message="")
         if on_progress:
-            on_progress(f"正在切分并标注：{chapter.title}")
+            on_progress(f"正在并发切分并标注：{chapter.title}")
 
-        existing_segs = self.repo.list_segments(chapter.id)
-        if not existing_segs or force_resegment:
-            segs = segment_chapter(
-                chapter.id,
-                chapter.clean_text or chapter.raw_text,
-                chapter_title=chapter.title,
-                include_title=self.config.fish.read_chapter_title,
-                max_segment_chars=self.config.annotation.max_segment_chars,
-                pause_sentence_ms=self.config.audio.pause_sentence_ms,
-                pause_speaker_switch_ms=self.config.audio.pause_speaker_switch_ms,
-                pause_paragraph_ms=self.config.audio.pause_paragraph_ms,
-                pause_scene_break_ms=self.config.audio.pause_scene_break_ms,
-            )
-            self.repo.replace_chapter_segments(chapter.id, segs)
-        else:
-            segs = existing_segs
-
+        segs = presegmented if presegmented is not None else self._ensure_chapter_segments(
+            chapter, force_resegment=force_resegment
+        )
         characters = self.repo.list_characters()
         auto_confirm = book.workflow_mode == WorkflowMode.AUTO
 
         def _batch_cb(done_b: int, total_b: int) -> None:
+            if on_batch_progress:
+                on_batch_progress(done_b, total_b)
             if on_progress:
-                on_progress(f"DeepSeek 标注 {chapter.title}（批次 {done_b}/{total_b}）")
+                on_progress(f"LLM 批注 {chapter.title}（已完成 {done_b}/{total_b} 块）")
 
         try:
             result = await self.annotator.annotate_chapter(
@@ -178,16 +552,33 @@ class PipelineOrchestrator:
                 characters,
                 self.llm_client,
                 prev_summary=prev_summary,
+                prev_chapter_tail=prev_chapter_tail,
                 auto_confirm_new_roles=auto_confirm,
+                llm_semaphore=llm_semaphore,
                 on_progress=_batch_cb,
+                on_chunk_state=on_chunk_state,
             )
         except Exception as exc:
             self.repo.update_chapter_status(chapter.id, ChapterStatus.FAILED, error_message=str(exc))
             return ChapterRunOutcome(chapter_id=chapter.id, status=ChapterStatus.FAILED, message=str(exc))
 
-        for new_char in result.new_characters:
-            self.repo.upsert_character(new_char, preserve_existing=True)
-        self.repo.replace_chapter_segments(chapter.id, result.segments)
+        # 多章节并发发现同名新角色时，加锁统一映射至已存在的 character.id，防止外键冲突
+        async with self._char_sync_lock:
+            id_remap: dict[str, str] = {}
+            actually_new = 0
+            for new_char in result.new_characters:
+                existing = self.repo.find_character_by_name_or_alias(new_char.name)
+                if existing is not None:
+                    id_remap[new_char.id] = existing.id
+                else:
+                    self.repo.upsert_character(new_char, preserve_existing=True)
+                    actually_new += 1
+            if id_remap:
+                for seg in result.segments:
+                    if seg.speaker_id in id_remap:
+                        seg.speaker_id = id_remap[seg.speaker_id]
+            self.repo.replace_chapter_segments(chapter.id, result.segments)
+
         for log in result.usage_logs:
             self.repo.add_usage_log(log)
 
@@ -200,14 +591,14 @@ class PipelineOrchestrator:
         return ChapterRunOutcome(
             chapter_id=chapter.id,
             status=ChapterStatus.ANNOTATED,
-            message=f"标注完成（共 {len(result.segments)} 句，新发现 {len(result.new_characters)} 个角色）",
+            message=f"标注完成（共 {len(result.segments)} 句，新发现 {actually_new} 个角色）",
         )
 
     async def _export_synthesized_chapter(
         self,
         book: Book,
         chapter: Chapter,
-        segments: list,
+        segments: list[Segment],
         *,
         synth: SynthesisSummary | None = None,
         on_progress: Callable[[str], None] | None = None,
@@ -216,7 +607,7 @@ class PipelineOrchestrator:
         """执行 FFmpeg 拼接、BGM 混音导出并更新章节最终状态。"""
         self.repo.update_chapter_status(chapter.id, ChapterStatus.EXPORTING, error_message="")
         if on_progress:
-            on_progress(f"正在拼接并混音导出：{chapter.title}")
+            on_progress(f"正在多核合并并混音导出：{chapter.title}")
 
         clips_by_seg = {c.segment_id: c for c in self.repo.list_clips(chapter.id)}
         out_path = self._build_export_path(book, chapter)
@@ -266,9 +657,10 @@ class PipelineOrchestrator:
         on_progress: Callable[[str], None] | None = None,
         on_clip_progress: Callable[[int, int, str], None] | None = None,
         on_rate_limit: Callable[[str], None] | None = None,
+        on_pipeline_progress: Callable[[PipelineProgressSnapshot], None] | None = None,
         thread_budget: int | None = None,
     ) -> ChapterRunOutcome:
-        """步骤 2：Fish 单句合成 + FFmpeg 拼接与 BGM 混音导出。"""
+        """步骤 2+3：单章 Fish 并发语音合成 + FFmpeg 多核合并导出。"""
         if self.scheduler is None:
             raise ValueError("尚未配置 Fish Audio 客户端，无法执行合成。")
 
@@ -280,17 +672,43 @@ class PipelineOrchestrator:
                 message="该章节尚未切分或标注，无法合成。",
             )
 
+        self.scheduler.reset_controls()
+        model_id = book.fish_model or self.config.fish.model
+        fish_conc, _ = self.scheduler.resolve_effective_limits(model_id)
+        eff_threads = thread_budget or resolve_ffmpeg_threads(self.config.audio.ffmpeg_max_threads)
+
+        tracker = _PipelineTracker(
+            chapters=[chapter],
+            workflow_mode=book.workflow_mode,
+            needs_annot_ids=set(),
+            will_synth_ids={chapter.id},
+            chunk_counts={},
+            llm_concurrency=max(1, int(self.config.get_active_llm_profile().concurrency)),
+            fish_concurrency=fish_conc,
+            export_workers=1,
+            export_threads=eff_threads,
+            on_snapshot=on_pipeline_progress,
+        )
+        tracker.set_chapter_stage(chapter.id, "synthesizing", done=0, total=len(segments), detail="正在准备语音合成")
+
         if on_progress:
             on_progress(f"正在合成语音：{chapter.title}")
+
+        def _clip_cb(d: int, t: int, desc: str) -> None:
+            tracker.on_clip_progress(chapter.id, d, t, desc)
+            if on_clip_progress:
+                on_clip_progress(d, t, desc)
 
         synth = await self.scheduler.synthesize_chapter(
             book,
             chapter,
             segments,
-            on_clip_progress=on_clip_progress,
+            on_clip_progress=_clip_cb,
             on_rate_limit=on_rate_limit,
+            on_clip_active_delta=tracker.on_clip_active_delta,
         )
         if synth.halted_kind:
+            tracker.set_chapter_stage(chapter.id, "paused", detail=synth.halted_reason)
             return ChapterRunOutcome(
                 chapter_id=chapter.id,
                 status=ChapterStatus.PAUSED,
@@ -298,21 +716,30 @@ class PipelineOrchestrator:
                 synthesis=synth,
             )
         if synth.failed_clips > 0:
+            msg = f"有 {synth.failed_clips} 个片段合成失败"
+            tracker.set_chapter_stage(chapter.id, "failed", detail=msg)
             return ChapterRunOutcome(
                 chapter_id=chapter.id,
                 status=ChapterStatus.FAILED,
-                message=f"有 {synth.failed_clips} 个片段合成失败",
+                message=msg,
                 synthesis=synth,
             )
 
-        return await self._export_synthesized_chapter(
+        tracker.mark_synthesized(chapter.id, synth)
+        tracker.set_chapter_stage(chapter.id, "exporting", done=0, total=1, detail=f"FFmpeg {eff_threads} 线程合并中")
+        out = await self._export_synthesized_chapter(
             book,
             chapter,
             segments,
             synth=synth,
             on_progress=on_progress,
-            thread_budget=thread_budget,
+            thread_budget=eff_threads,
         )
+        if out.status == ChapterStatus.DONE:
+            tracker.set_chapter_stage(chapter.id, "done", done=1, total=1, detail=out.message)
+        else:
+            tracker.set_chapter_stage(chapter.id, "failed", detail=out.message)
+        return out
 
     async def run_chapters(
         self,
@@ -323,168 +750,312 @@ class PipelineOrchestrator:
         on_clip_progress: Callable[[int, int, str], None] | None = None,
         on_rate_limit: Callable[[str], None] | None = None,
         on_chapter_done: Callable[[ChapterRunOutcome], None] | None = None,
+        on_pipeline_progress: Callable[[PipelineProgressSnapshot], None] | None = None,
     ) -> list[ChapterRunOutcome]:
-        """按当前工作流模式批量运行选定章节（多章 FFmpeg 导出按设定线程预算并发执行）。"""
+        """三阶段流式并发流水线：多章多块并发批注 -> 已完结章节受限并发语音合成 -> 多核多线程音频合并导出。"""
         all_chapters = self.repo.list_chapters()
         by_id = {c.id: c for c in all_chapters}
+        by_index = {c.chapter_index: c for c in all_chapters}
         ordered_targets = [by_id[cid] for cid in chapter_ids if cid in by_id]
+        if not ordered_targets:
+            return []
+
         outcome_by_idx: dict[int, ChapterRunOutcome] = {}
 
         if self.scheduler:
             self.scheduler.reset_controls()
 
-        # 若尚未抽取过任何非特殊角色，先用选定前 3 章快速建角色圣经
+        # 预先识别每个章节需要经历的阶段，并对待批注章节完成纯本地高速预切分，第一时间给出精确分块总数
+        needs_annot_ids: set[str] = set()
+        will_synth_ids: set[str] = set()
+        presegmented_map: dict[str, list[Segment]] = {}
+        chunk_counts: dict[str, int] = {}
+
+        for ch in ordered_targets:
+            existing_segs = self.repo.list_segments(ch.id)
+            needs_annot = ch.status in (ChapterStatus.RAW, ChapterStatus.ANNOTATING, ChapterStatus.FAILED) and not existing_segs
+            if needs_annot:
+                needs_annot_ids.add(ch.id)
+                segs = self._build_chapter_segments(ch)
+                presegmented_map[ch.id] = segs
+                chunk_counts[ch.id] = len(self.annotator._batch_segments(segs))
+                if book.workflow_mode == WorkflowMode.AUTO:
+                    will_synth_ids.add(ch.id)
+            else:
+                if not (book.workflow_mode == WorkflowMode.REVIEW and ch.status == ChapterStatus.ANNOTATED):
+                    will_synth_ids.add(ch.id)
+
+        # 计算三个并发池的精确上限
+        llm_concurrency = (
+            max(1, int(self.llm_client.profile.concurrency))
+            if self.llm_client is not None
+            else max(1, int(self.config.get_active_llm_profile().concurrency))
+        )
+        model_id = book.fish_model or self.config.fish.model
+        if self.scheduler is not None:
+            fish_concurrency, _ = self.scheduler.resolve_effective_limits(model_id)
+            shared_fish_limiter: AdaptiveRateLimiter | None = self.scheduler.create_rate_limiter(model_id)
+        else:
+            fish_concurrency = max(1, int(self.config.fish.concurrency))
+            shared_fish_limiter = None
+
+        total_threads = resolve_ffmpeg_threads(self.config.audio.ffmpeg_max_threads)
+        max_parallel_exports = 1 if total_threads <= 1 else max(1, (total_threads + 1) // 2)
+        export_target_count = max(1, len(will_synth_ids))
+        active_export_slots = max(1, min(export_target_count, max_parallel_exports))
+        per_chapter_threads = max(1, total_threads // active_export_slots)
+
+        tracker = _PipelineTracker(
+            chapters=ordered_targets,
+            workflow_mode=book.workflow_mode,
+            needs_annot_ids=needs_annot_ids,
+            will_synth_ids=will_synth_ids,
+            chunk_counts=chunk_counts,
+            llm_concurrency=llm_concurrency,
+            fish_concurrency=fish_concurrency,
+            export_workers=active_export_slots,
+            export_threads=total_threads,
+            on_snapshot=on_pipeline_progress,
+        )
+        tracker.emit()
+
+        # 阶段 0：若尚未抽取过非特殊角色且存在待批注章节，先快速构建初始角色圣经
         non_special = [c for c in self.repo.list_characters() if not c.is_special]
-        if not non_special and self.llm_client is not None and ordered_targets:
+        if not non_special and self.llm_client is not None and needs_annot_ids:
+            tracker.set_role_extract("running", "正在从前几章抽取初始角色圣经...")
             if on_progress:
                 on_progress("正在抽取初始角色圣经...")
             try:
-                await self.extract_initial_roles([c.id for c in ordered_targets[:3]])
+                sample_ids = [c.id for c in ordered_targets[:5]]
+                added = await self.extract_initial_roles(sample_ids)
+                tracker.set_role_extract("done", f"已抽取 {added} 个初始角色")
+                if on_progress:
+                    on_progress(f"角色圣经准备完成（新增 {added} 个角色）")
             except Exception as exc:
-                logger.warning("初始角色抽取失败，将在逐章标注时动态发现角色：%s", exc)
+                logger.warning("初始角色抽取失败，将在并发批注时动态发现角色：%s", exc)
+                tracker.set_role_extract("failed", "跳过预抽取，将在批注中自动发现角色")
+        else:
+            role_cnt = len(non_special)
+            tracker.set_role_extract(
+                "skipped",
+                f"复用已有角色表（{role_cnt} 个角色）" if role_cnt else "无需角色抽取",
+            )
 
-        # 按用户设定的 FFmpeg 线程预算（默认主机逻辑线程数的 3/4）规划多章并发导出池
-        total_threads = resolve_ffmpeg_threads(self.config.audio.ffmpeg_max_threads)
-        max_parallel_exports = 1 if total_threads <= 1 else max(1, (total_threads + 1) // 2)
-        active_slots = max(1, min(len(ordered_targets), max_parallel_exports))
-        per_chapter_threads = max(1, total_threads // active_slots)
-        export_sem = asyncio.Semaphore(active_slots)
-        pending_exports: list[asyncio.Task[None]] = []
+        # 三级共享并发控制原语
+        llm_sem = asyncio.Semaphore(llm_concurrency)
+        # 限制同时活跃批注章节数，使排在前面的章节优先完成批注并立刻流入语音生成与音频合并
+        annot_chapter_sem = asyncio.Semaphore(max(1, llm_concurrency))
+        export_sem = asyncio.Semaphore(active_export_slots)
+        llm_fatal_error: str | None = None
 
-        async def _export_in_pool(
-            idx: int,
-            chapter_obj: Chapter,
-            segs_list: list,
-            synth_summary: SynthesisSummary,
-        ) -> None:
-            async with export_sem:
-                out = await self._export_synthesized_chapter(
-                    book,
-                    chapter_obj,
-                    segs_list,
-                    synth=synth_summary,
-                    on_progress=on_progress,
-                    thread_budget=per_chapter_threads,
-                )
-            outcome_by_idx[idx] = out
-            if on_chapter_done:
-                on_chapter_done(out)
+        async def _process_chapter_pipeline(idx: int, ch: Chapter) -> None:
+            nonlocal llm_fatal_error
 
-        prev_summary = ""
-        try:
-            for idx, ch in enumerate(ordered_targets):
-                # 查找前一章摘要作为上下文
-                if not prev_summary and ch.chapter_index > 1:
-                    for prev_c in all_chapters:
-                        if prev_c.chapter_index == ch.chapter_index - 1 and prev_c.summary:
-                            prev_summary = prev_c.summary
-                            break
+            # 为当前章节准备充分的前章上下文（前章摘要 + 前章结尾节选，无需阻塞等待前章批注结束）
+            prev_ch = by_index.get(ch.chapter_index - 1)
+            prev_summary = (prev_ch.summary or "") if prev_ch else ""
+            prev_tail = ""
+            if prev_ch:
+                refreshed_prev = self.repo.get_chapter(prev_ch.id)
+                if refreshed_prev and refreshed_prev.summary:
+                    prev_summary = refreshed_prev.summary
+                prev_body = (prev_ch.clean_text or prev_ch.raw_text or "").strip()
+                if prev_body:
+                    prev_tail = prev_body[-480:]
 
-                # 阶段 A：尚未标注的章节执行标注
-                if ch.status in (ChapterStatus.RAW, ChapterStatus.FAILED) and not self.repo.list_segments(ch.id):
-                    ann_out = await self.annotate_chapter(book, ch, prev_summary=prev_summary, on_progress=on_progress)
-                    if ann_out.status != ChapterStatus.ANNOTATED:
-                        outcome_by_idx[idx] = ann_out
-                        if on_chapter_done:
-                            on_chapter_done(ann_out)
-                        continue
-                    refreshed = self.repo.get_chapter(ch.id)
-                    if refreshed:
-                        ch = refreshed
-                        prev_summary = refreshed.summary or prev_summary
-
-                    # 审校模式：标注后停在 ANNOTATED 等待人工审校
-                    if book.workflow_mode == WorkflowMode.REVIEW:
-                        outcome_by_idx[idx] = ann_out
-                        if on_chapter_done:
-                            on_chapter_done(ann_out)
-                        continue
-
-                # 审校模式下，如果章节停在 ANNOTATED 且未人工确认 REVIEWED，跳过合成
-                if book.workflow_mode == WorkflowMode.REVIEW and ch.status == ChapterStatus.ANNOTATED:
-                    skip_out = ChapterRunOutcome(
-                        chapter_id=ch.id,
-                        status=ChapterStatus.ANNOTATED,
-                        message="等待人工审校确认后再合成",
-                    )
-                    outcome_by_idx[idx] = skip_out
-                    if on_chapter_done:
-                        on_chapter_done(skip_out)
-                    continue
-
-                # 阶段 B1：Fish 单句合成
-                if self.scheduler is None:
-                    raise ValueError("尚未配置 Fish Audio 客户端，无法执行合成。")
-                segments = self.repo.list_segments(ch.id)
-                if not segments:
+            # ---------- 阶段 1：并发多块批注 ----------
+            if ch.id in needs_annot_ids:
+                if llm_fatal_error:
                     fail_out = ChapterRunOutcome(
                         chapter_id=ch.id,
                         status=ChapterStatus.FAILED,
-                        message="该章节尚未切分或标注，无法合成。",
+                        message=llm_fatal_error,
                     )
                     outcome_by_idx[idx] = fail_out
+                    tracker.set_chapter_stage(ch.id, "failed", detail=llm_fatal_error)
                     if on_chapter_done:
                         on_chapter_done(fail_out)
-                    continue
+                    return
 
-                if on_progress:
-                    on_progress(f"正在合成语音：{ch.title}")
-                synth = await self.scheduler.synthesize_chapter(
+                async with annot_chapter_sem:
+                    if llm_fatal_error:
+                        fail_out = ChapterRunOutcome(
+                            chapter_id=ch.id,
+                            status=ChapterStatus.FAILED,
+                            message=llm_fatal_error,
+                        )
+                        outcome_by_idx[idx] = fail_out
+                        tracker.set_chapter_stage(ch.id, "failed", detail=llm_fatal_error)
+                        if on_chapter_done:
+                            on_chapter_done(fail_out)
+                        return
+
+                    # 若前章此刻刚完成批注，刷新拿取最新前章摘要
+                    if prev_ch:
+                        latest_prev = self.repo.get_chapter(prev_ch.id)
+                        if latest_prev and latest_prev.summary:
+                            prev_summary = latest_prev.summary
+
+                    c_tot = max(1, chunk_counts.get(ch.id, 1))
+                    tracker.set_chapter_stage(ch.id, "annotating", done=0, total=c_tot, detail=f"批注 0/{c_tot} 块")
+
+                    def _chunk_state_cb(_b_idx: int, total_b: int, state: str) -> None:
+                        if state == "running":
+                            tracker.on_chunk_state(ch.id, None, total_b, active_delta=1)
+                        elif state == "idle":
+                            tracker.on_chunk_state(ch.id, None, total_b, active_delta=-1)
+
+                    def _batch_prog_cb(done_b: int, total_b: int) -> None:
+                        tracker.on_chunk_state(ch.id, done_b, total_b, active_delta=0)
+
+                    ann_out = await self.annotate_chapter(
+                        book,
+                        ch,
+                        prev_summary=prev_summary,
+                        prev_chapter_tail=prev_tail,
+                        presegmented=presegmented_map.get(ch.id),
+                        llm_semaphore=llm_sem,
+                        on_progress=on_progress,
+                        on_chunk_state=_chunk_state_cb,
+                        on_batch_progress=_batch_prog_cb,
+                    )
+
+                if ann_out.status != ChapterStatus.ANNOTATED:
+                    if "401" in ann_out.message or "402" in ann_out.message:
+                        llm_fatal_error = ann_out.message
+                    outcome_by_idx[idx] = ann_out
+                    tracker.set_chapter_stage(ch.id, "failed", detail=ann_out.message)
+                    if on_chapter_done:
+                        on_chapter_done(ann_out)
+                    return
+
+                refreshed = self.repo.get_chapter(ch.id)
+                if refreshed:
+                    ch = refreshed
+
+                segs_after = self.repo.list_segments(ch.id)
+                stop_review = book.workflow_mode == WorkflowMode.REVIEW
+                tracker.mark_annotated(ch.id, len(segs_after), 0, stop_for_review=stop_review)
+
+                if stop_review:
+                    outcome_by_idx[idx] = ann_out
+                    if on_chapter_done:
+                        on_chapter_done(ann_out)
+                    return
+
+            # 审校模式下，停在 ANNOTATED 且未人工确认 REVIEWED 的章节不进入合成
+            if book.workflow_mode == WorkflowMode.REVIEW and ch.status == ChapterStatus.ANNOTATED:
+                skip_out = ChapterRunOutcome(
+                    chapter_id=ch.id,
+                    status=ChapterStatus.ANNOTATED,
+                    message="等待人工审校确认后再合成",
+                )
+                outcome_by_idx[idx] = skip_out
+                tracker.set_chapter_stage(ch.id, "annotated", done=1, total=1, detail=skip_out.message)
+                if on_chapter_done:
+                    on_chapter_done(skip_out)
+                return
+
+            # ---------- 阶段 2：并发受限 Fish Audio 语音生成 ----------
+            if self.scheduler is None:
+                raise ValueError("尚未配置 Fish Audio 客户端，无法执行合成。")
+
+            segments = self.repo.list_segments(ch.id)
+            if not segments:
+                fail_out = ChapterRunOutcome(
+                    chapter_id=ch.id,
+                    status=ChapterStatus.FAILED,
+                    message="该章节尚未切分或标注，无法合成。",
+                )
+                outcome_by_idx[idx] = fail_out
+                tracker.set_chapter_stage(ch.id, "failed", detail=fail_out.message)
+                if on_chapter_done:
+                    on_chapter_done(fail_out)
+                return
+
+            tracker.set_chapter_stage(ch.id, "synthesizing", done=0, total=len(segments), detail="准备并发生成语音")
+            if on_progress:
+                on_progress(f"开始语音生成：{ch.title}（共 {len(segments)} 句）")
+
+            def _clip_cb(done_c: int, total_c: int, desc: str) -> None:
+                g_done, g_total = tracker.on_clip_progress(ch.id, done_c, total_c, desc)
+                if on_clip_progress:
+                    on_clip_progress(g_done, max(1, g_total), f"{ch.title} · {desc}")
+
+            synth = await self.scheduler.synthesize_chapter(
+                book,
+                ch,
+                segments,
+                on_clip_progress=_clip_cb,
+                on_rate_limit=on_rate_limit,
+                rate_limiter=shared_fish_limiter,
+                on_clip_active_delta=tracker.on_clip_active_delta,
+            )
+            if synth.halted_kind:
+                halt_out = ChapterRunOutcome(
+                    chapter_id=ch.id,
+                    status=ChapterStatus.PAUSED,
+                    message=synth.halted_reason,
+                    synthesis=synth,
+                )
+                outcome_by_idx[idx] = halt_out
+                tracker.set_chapter_stage(ch.id, "paused", detail=synth.halted_reason)
+                if on_chapter_done:
+                    on_chapter_done(halt_out)
+                return
+            if synth.failed_clips > 0:
+                fail_out = ChapterRunOutcome(
+                    chapter_id=ch.id,
+                    status=ChapterStatus.FAILED,
+                    message=f"有 {synth.failed_clips} 个片段合成失败",
+                    synthesis=synth,
+                )
+                outcome_by_idx[idx] = fail_out
+                tracker.set_chapter_stage(ch.id, "failed", detail=fail_out.message)
+                if on_chapter_done:
+                    on_chapter_done(fail_out)
+                return
+
+            tracker.mark_synthesized(ch.id, synth)
+
+            # ---------- 阶段 3：多核多线程 FFmpeg 合并与混音导出 ----------
+            async with export_sem:
+                tracker.set_chapter_stage(
+                    ch.id,
+                    "exporting",
+                    done=0,
+                    total=1,
+                    detail=f"多核合并中（分配 {per_chapter_threads} 线程）",
+                )
+                out = await self._export_synthesized_chapter(
                     book,
                     ch,
                     segments,
-                    on_clip_progress=on_clip_progress,
-                    on_rate_limit=on_rate_limit,
+                    synth=synth,
+                    on_progress=on_progress,
+                    thread_budget=per_chapter_threads if active_export_slots > 1 else total_threads,
                 )
-                if synth.halted_kind:
-                    halt_out = ChapterRunOutcome(
-                        chapter_id=ch.id,
-                        status=ChapterStatus.PAUSED,
-                        message=synth.halted_reason,
-                        synthesis=synth,
-                    )
-                    outcome_by_idx[idx] = halt_out
-                    if on_chapter_done:
-                        on_chapter_done(halt_out)
-                    if synth.halted_kind in ("auth", "insufficient_balance", "cancelled"):
-                        break
-                    continue
-                if synth.failed_clips > 0:
-                    fail_out = ChapterRunOutcome(
-                        chapter_id=ch.id,
-                        status=ChapterStatus.FAILED,
-                        message=f"有 {synth.failed_clips} 个片段合成失败",
-                        synthesis=synth,
-                    )
-                    outcome_by_idx[idx] = fail_out
-                    if on_chapter_done:
-                        on_chapter_done(fail_out)
-                    continue
 
-                # 阶段 B2：FFmpeg 拼接与 BGM 混音导出（多章模式下投递至后台并发池，与下一章合成并行）
-                if active_slots <= 1:
-                    out = await self._export_synthesized_chapter(
-                        book,
-                        ch,
-                        segments,
-                        synth=synth,
-                        on_progress=on_progress,
-                        thread_budget=total_threads,
-                    )
-                    outcome_by_idx[idx] = out
-                    if on_chapter_done:
-                        on_chapter_done(out)
-                else:
-                    pending_exports.append(asyncio.create_task(_export_in_pool(idx, ch, segments, synth)))
+            outcome_by_idx[idx] = out
+            if out.status == ChapterStatus.DONE:
+                tracker.set_chapter_stage(ch.id, "done", done=1, total=1, detail=out.message)
+            else:
+                tracker.set_chapter_stage(ch.id, "failed", detail=out.message)
+            if on_chapter_done:
+                on_chapter_done(out)
 
-            if pending_exports:
-                await asyncio.gather(*pending_exports)
-        except asyncio.CancelledError:
-            for t in pending_exports:
+        chapter_tasks = [
+            asyncio.create_task(_process_chapter_pipeline(idx, ch))
+            for idx, ch in enumerate(ordered_targets)
+        ]
+        try:
+            await asyncio.gather(*chapter_tasks)
+        except BaseException:
+            for t in chapter_tasks:
                 if not t.done():
                     t.cancel()
-            if pending_exports:
-                await asyncio.gather(*pending_exports, return_exceptions=True)
+            await asyncio.gather(*chapter_tasks, return_exceptions=True)
             raise
 
+        tracker.emit()
         return [outcome_by_idx[i] for i in sorted(outcome_by_idx)]

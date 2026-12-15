@@ -19,6 +19,7 @@ class AsyncRuntime(QObject):
     task_failed = Signal(str, str)  # task_id, error_message
     status_message = Signal(str)
     clip_progress = Signal(int, int, str)  # done, total, desc
+    pipeline_progress = Signal(object)  # PipelineProgressSnapshot
     rate_limit_notice = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:

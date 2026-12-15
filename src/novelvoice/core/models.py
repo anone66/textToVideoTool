@@ -341,6 +341,14 @@ class AppConfig(BaseModel):
     update_manifest_url: str = "https://api.github.com/repos/anone66/textToVideoTool/releases/latest"
     extra: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("update_manifest_url", mode="before")
+    @classmethod
+    def _normalize_update_manifest_url(cls, value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return "https://api.github.com/repos/anone66/textToVideoTool/releases/latest"
+        return text
+
     def get_active_llm_profile(self) -> LlmProfile:
         for profile in self.llm_profiles:
             if profile.id == self.active_llm_profile_id:

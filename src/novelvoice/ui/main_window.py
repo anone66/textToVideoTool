@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from novelvoice.app.orchestrator import ChapterRunOutcome
+from novelvoice.app.orchestrator import ChapterRunOutcome, PipelineProgressSnapshot
 from novelvoice.core.models import Segment, WorkflowMode
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.pages.bgm_page import BgmPage
@@ -256,6 +256,7 @@ class MainWindow(QMainWindow):
         rt.task_failed.connect(self._on_task_failed)
         rt.status_message.connect(self._on_status_message)
         rt.clip_progress.connect(self._on_clip_progress)
+        rt.pipeline_progress.connect(self._on_pipeline_progress)
         rt.rate_limit_notice.connect(self._on_rate_limit_notice)
 
     def apply_theme(self, theme_name: str) -> None:
@@ -416,6 +417,7 @@ class MainWindow(QMainWindow):
                     on_progress=lambda m: self.ctx.runtime.status_message.emit(m),
                     on_clip_progress=lambda d, t, desc: self.ctx.runtime.clip_progress.emit(d, t, desc),
                     on_rate_limit=lambda m: self.ctx.runtime.rate_limit_notice.emit(m),
+                    on_pipeline_progress=lambda snap: self.ctx.runtime.pipeline_progress.emit(snap),
                 )
             finally:
                 if orch.llm_client:
@@ -509,6 +511,7 @@ class MainWindow(QMainWindow):
                     on_progress=lambda m: self.ctx.runtime.status_message.emit(m),
                     on_clip_progress=lambda d, t, desc: self.ctx.runtime.clip_progress.emit(d, t, desc),
                     on_rate_limit=lambda m: self.ctx.runtime.rate_limit_notice.emit(m),
+                    on_pipeline_progress=lambda snap: self.ctx.runtime.pipeline_progress.emit(snap),
                 )
             finally:
                 if orch.fish_client:
@@ -550,8 +553,14 @@ class MainWindow(QMainWindow):
 
     def _on_clip_progress(self, done: int, total: int, desc: str) -> None:
         self.queue_page.set_clip_progress(done, total, desc)
-        self._mini_q_bar.setRange(0, max(1, total))
-        self._mini_q_bar.setValue(done)
+
+    def _on_pipeline_progress(self, snap: object) -> None:
+        if not isinstance(snap, PipelineProgressSnapshot):
+            return
+        self.queue_page.apply_pipeline_snapshot(snap)
+        self._mini_q_bar.setRange(0, 100)
+        self._mini_q_bar.setValue(snap.overall_percent)
+        self._mini_q_lbl.setText(f"总进度 {snap.overall_percent}% · 完成 {snap.done_chapters}/{snap.total_chapters}章")
 
     def _on_rate_limit_notice(self, msg: str) -> None:
         self.queue_page.append_log(f"[限流保护] {msg}")

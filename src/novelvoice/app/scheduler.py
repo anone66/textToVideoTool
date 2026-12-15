@@ -62,6 +62,9 @@ class SynthesisScheduler:
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._cancel_requested = False
+        self._global_halted_kind = ""
+        self._global_halted_reason = ""
+        self._global_halt_lock = asyncio.Lock()
 
     def pause(self) -> None:
         self._pause_event.clear()
@@ -75,7 +78,24 @@ class SynthesisScheduler:
 
     def reset_controls(self) -> None:
         self._cancel_requested = False
+        self._global_halted_kind = ""
+        self._global_halted_reason = ""
         self._pause_event.set()
+
+    def resolve_effective_limits(self, model_id: str) -> tuple[int, int]:
+        """解析生效的 Fish Audio 最大并发与最小请求间隔（免费层保守限流，付费层尊重配置）。"""
+        model_info = self.catalog.get_fish_model_info(model_id)
+        concurrency = max(1, int(self.config.fish.concurrency))
+        min_interval = max(0, int(self.config.fish.min_interval_ms))
+        if model_info.get("is_free", False):
+            concurrency = min(concurrency, max(1, int(model_info.get("default_concurrency", 2))))
+            min_interval = max(min_interval, int(model_info.get("default_min_interval_ms", 300)))
+        return concurrency, min_interval
+
+    def create_rate_limiter(self, model_id: str) -> AdaptiveRateLimiter:
+        """创建可供多章节并发共享的全局 Fish Audio 自适应并发限流器。"""
+        concurrency, min_interval = self.resolve_effective_limits(model_id)
+        return AdaptiveRateLimiter(max_concurrency=concurrency, min_interval_ms=min_interval)
 
     def prepare_chapter_clips(
         self,
@@ -199,21 +219,16 @@ class SynthesisScheduler:
         *,
         on_clip_progress: Callable[[int, int, str], None] | None = None,
         on_rate_limit: Callable[[str], None] | None = None,
+        rate_limiter: AdaptiveRateLimiter | None = None,
+        on_clip_active_delta: Callable[[int], None] | None = None,
     ) -> SynthesisSummary:
-        """并发合成整章未缓存的片段，并落盘进度以支持断点续传。"""
+        """并发合成整章未缓存的片段（支持跨章节共享全局限流器），并落盘进度以支持断点续传。"""
         clips, dict_items_by_clip, prosody_by_clip = self.prepare_chapter_clips(book, chapter, segments)
         model_id = book.fish_model or self.config.fish.model
         model_info = self.catalog.get_fish_model_info(model_id)
         price_per_m = float(model_info.get("price_per_m_bytes_usd", 0.0))
 
-        # 免费层使用保守并发与最小发包间隔，付费层尊重用户配置
-        concurrency = self.config.fish.concurrency
-        min_interval = self.config.fish.min_interval_ms
-        if model_info.get("is_free", False):
-            concurrency = min(concurrency, max(1, int(model_info.get("default_concurrency", 2))))
-            min_interval = max(min_interval, int(model_info.get("default_min_interval_ms", 300)))
-
-        limiter = AdaptiveRateLimiter(max_concurrency=concurrency, min_interval_ms=min_interval)
+        limiter = rate_limiter or self.create_rate_limiter(model_id)
 
         summary = SynthesisSummary(total_clips=len(clips))
         pending_clips: list[Clip] = []
@@ -233,26 +248,32 @@ class SynthesisScheduler:
             self.repo.update_chapter_status(chapter.id, ChapterStatus.SYNTHESIZED, error_message="")
             return summary
 
+        if self._global_halted_kind:
+            summary.halted_kind = self._global_halted_kind
+            summary.halted_reason = self._global_halted_reason
+            self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message=self._global_halted_reason)
+            return summary
+
         self.repo.update_chapter_status(chapter.id, ChapterStatus.SYNTHESIZING, error_message="")
 
-        halt_lock = asyncio.Lock()
-        halted_kind = ""
-        halted_reason = ""
+        halt_lock = self._global_halt_lock
         completed_counter = summary.done_clips + summary.skipped_clips
 
         async def _worker(clip: Clip) -> None:
-            nonlocal halted_kind, halted_reason, completed_counter
+            nonlocal completed_counter
             speed, volume_db = prosody_by_clip.get(clip.id, (1.0, 0.0))
             max_attempts = 5
 
             for attempt in range(max_attempts):
                 await self._pause_event.wait()
-                if self._cancel_requested or halted_kind:
+                if self._cancel_requested or self._global_halted_kind:
                     return
 
                 await limiter.acquire()
+                if on_clip_active_delta:
+                    on_clip_active_delta(1)
                 try:
-                    if self._cancel_requested or halted_kind:
+                    if self._cancel_requested or self._global_halted_kind:
                         return
                     self.repo.update_clip_result(clip.id, ClipStatus.RUNNING)
                     audio_bytes = await self.fish_client.synthesize(
@@ -296,9 +317,9 @@ class SynthesisScheduler:
                 except FishError as exc:
                     if exc.kind in ("auth", "insufficient_balance"):
                         async with halt_lock:
-                            if not halted_kind:
-                                halted_kind = exc.kind
-                                halted_reason = str(exc)
+                            if not self._global_halted_kind:
+                                self._global_halted_kind = exc.kind
+                                self._global_halted_reason = str(exc)
                         self.repo.update_clip_result(clip.id, ClipStatus.PENDING, error_message=str(exc))
                         return
 
@@ -328,15 +349,24 @@ class SynthesisScheduler:
                         on_clip_progress(completed_counter, summary.total_clips, f"片段失败：{clip.segment_id}")
                     return
                 finally:
+                    if on_clip_active_delta:
+                        on_clip_active_delta(-1)
                     await limiter.release()
 
         tasks = [asyncio.create_task(_worker(c)) for c in pending_clips]
-        await asyncio.gather(*tasks, return_exceptions=False)
+        try:
+            await asyncio.gather(*tasks, return_exceptions=False)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
-        if halted_kind:
-            summary.halted_kind = halted_kind
-            summary.halted_reason = halted_reason
-            self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message=halted_reason)
+        if self._global_halted_kind:
+            summary.halted_kind = self._global_halted_kind
+            summary.halted_reason = self._global_halted_reason
+            self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message=self._global_halted_reason)
         elif self._cancel_requested:
             summary.halted_kind = "cancelled"
             summary.halted_reason = "任务已由用户取消"

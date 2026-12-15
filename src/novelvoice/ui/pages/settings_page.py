@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,6 +27,8 @@ from novelvoice import __version__
 from novelvoice.core.audio_engine import default_ffmpeg_threads
 from novelvoice.core.models import WorkflowMode
 from novelvoice.infra.updater import (
+    DEFAULT_RELEASES_PAGE_URL,
+    DEFAULT_UPDATE_MANIFEST_URL,
     UpdateInfo,
     apply_local_zip_update,
     check_remote_update,
@@ -135,6 +138,12 @@ class SettingsPage(QWidget):
         self._llm_temp_spin = QDoubleSpinBox()
         self._llm_temp_spin.setRange(0.0, 1.5)
         self._llm_temp_spin.setSingleStep(0.1)
+        self._llm_conc_spin = QSpinBox()
+        self._llm_conc_spin.setRange(1, 20)
+        self._llm_conc_spin.setSuffix(" 路并发")
+        self._llm_conc_spin.setToolTip(
+            "控制多章节/多块文本批注时的最大并发大模型请求数；建议 3~6，过高可能触发服务商限流。"
+        )
         self._llm_reasoning_combo = QComboBox()
         self._llm_reasoning_combo.addItem("不指定（留空，跟随模型默认）", "")
         self._llm_reasoning_combo.addItem("none（关闭思考）", "none")
@@ -153,6 +162,7 @@ class SettingsPage(QWidget):
         llm_form.addRow("模型名称：", self._llm_model_combo)
         llm_form.addRow("API Key：", self._llm_key_edit)
         llm_form.addRow("Temperature：", self._llm_temp_spin)
+        llm_form.addRow("并发批注请求数：", self._llm_conc_spin)
         llm_form.addRow("思考强度（可选）：", self._llm_reasoning_combo)
         llm_form.addRow("", self._llm_json_cb)
         llm_card.body_layout.addLayout(llm_form)
@@ -258,26 +268,31 @@ class SettingsPage(QWidget):
 
         upd_note = QLabel(
             "更新过程严格排除 data/ 目录，您的项目数据库、DPAPI 加密密钥、配置文件、单句音频缓存及本地背景音乐均不会被覆盖或删除。"
+            "本地导入同时支持 GitHub Releases 便携包与 GitHub Actions 构建产物双层 ZIP。"
         )
         upd_note.setObjectName("MutedText")
         upd_note.setWordWrap(True)
         upd_card.body_layout.addWidget(upd_note)
 
-        upd_form = QFormLayout()
-        upd_form.setSpacing(10)
-        self._update_url_edit = QLineEdit()
-        self._update_url_edit.setPlaceholderText(
-            "更新清单 URL（支持自定义 JSON 或 https://api.github.com/repos/作者/仓库/releases/latest）"
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
+        self._update_source_lbl = QLabel(f"官方发布源：{DEFAULT_RELEASES_PAGE_URL}")
+        self._update_source_lbl.setObjectName("MutedText")
+        self._update_source_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._open_releases_btn = M3Button("打开 Releases 页面", variant="text", compact=True)
+        self._open_releases_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(DEFAULT_RELEASES_PAGE_URL))
         )
-        upd_form.addRow("在线更新地址：", self._update_url_edit)
-        upd_card.body_layout.addLayout(upd_form)
+        source_row.addWidget(self._update_source_lbl, 1)
+        source_row.addWidget(self._open_releases_btn)
+        upd_card.body_layout.addLayout(source_row)
 
         upd_btns = QHBoxLayout()
         self._check_upd_btn = M3Button("检查在线更新", variant="outlined", icon_name="system_update")
         self._check_upd_btn.clicked.connect(self._check_online_update)
         self._local_upd_btn = M3Button("从本地 ZIP 更新包更新", variant="tonal", icon_name="folder_open")
         self._local_upd_btn.clicked.connect(self._apply_local_zip)
-        self._upd_status_chip = M3Chip("随时可检查或导入新版便携包", "neutral")
+        self._upd_status_chip = M3Chip("随时可一键检查或导入新版便携包", "neutral")
         upd_btns.addWidget(self._check_upd_btn)
         upd_btns.addWidget(self._local_upd_btn)
         upd_btns.addWidget(self._upd_status_chip)
@@ -301,6 +316,7 @@ class SettingsPage(QWidget):
             self._llm_test_chip,
             self._fish_test_chip,
             self._ver_chip,
+            self._open_releases_btn,
             self._check_upd_btn,
             self._local_upd_btn,
             self._upd_status_chip,
@@ -321,6 +337,7 @@ class SettingsPage(QWidget):
         self._populate_preset_models(profile.preset_id, profile.model)
         self._llm_key_edit.setText(self.ctx.secrets.get(profile.secret_key_name))
         self._llm_temp_spin.setValue(profile.temperature)
+        self._llm_conc_spin.setValue(max(1, min(20, int(profile.concurrency))))
         effort_val = (profile.reasoning_effort or "").strip()
         effort_idx = self._llm_reasoning_combo.findData(effort_val)
         if effort_idx < 0 and effort_val:
@@ -346,7 +363,6 @@ class SettingsPage(QWidget):
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
         self._llm_proxy_edit.setText(cfg.proxy.llm_proxy)
         self._fish_proxy_edit.setText(cfg.proxy.fish_proxy)
-        self._update_url_edit.setText(cfg.update_manifest_url)
 
     def _populate_preset_models(self, preset_id: str, selected_model: str) -> None:
         self._llm_model_combo.clear()
@@ -399,6 +415,7 @@ class SettingsPage(QWidget):
         profile.base_url = self._llm_base_edit.text().strip() or "https://api.deepseek.com"
         profile.model = self._llm_model_combo.currentText().strip() or "deepseek-chat"
         profile.temperature = float(self._llm_temp_spin.value())
+        profile.concurrency = int(self._llm_conc_spin.value())
         effort_data = str(self._llm_reasoning_combo.currentData() or "").strip()
         profile.reasoning_effort = effort_data or None
         profile.use_json_mode = self._llm_json_cb.isChecked()
@@ -424,7 +441,7 @@ class SettingsPage(QWidget):
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
         cfg.proxy.llm_proxy = self._llm_proxy_edit.text().strip()
         cfg.proxy.fish_proxy = self._fish_proxy_edit.text().strip()
-        cfg.update_manifest_url = self._update_url_edit.text().strip()
+        cfg.update_manifest_url = DEFAULT_UPDATE_MANIFEST_URL
 
         self.ctx.save_config()
         if theme_changed:
@@ -462,19 +479,15 @@ class SettingsPage(QWidget):
 
     def _check_online_update(self) -> None:
         self._save_all()
-        url = self.ctx.config.update_manifest_url.strip()
-        if not url:
-            QMessageBox.information(
-                self,
-                "未配置更新地址",
-                "请先填写在线更新清单 URL（或直接点击「从本地 ZIP 更新包更新」使用离线便携包无损更新）。",
-            )
-            return
         self._upd_status_chip.set_chip("正在检查新版本...", "info")
         self._check_upd_btn.setEnabled(False)
 
         async def _job() -> UpdateInfo:
-            return await check_remote_update(url, __version__, proxy_settings=self.ctx.config.proxy)
+            return await check_remote_update(
+                DEFAULT_UPDATE_MANIFEST_URL,
+                __version__,
+                proxy_settings=self.ctx.config.proxy,
+            )
 
         self.ctx.runtime.submit("check_update", _job, "检查在线更新")
 

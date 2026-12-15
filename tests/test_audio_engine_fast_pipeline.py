@@ -350,7 +350,7 @@ async def test_ffmpeg_thread_flags_low_priority_and_parallel_chapter_export(
     # 2. 验证多章批量运行时 FFmpeg 导出并发池并行执行并保持章节顺序
     monkeypatch.setattr(audio_engine_mod, "_run_ffmpeg", orig_run)
     pm = ProjectManager(paths)
-    book, repo = pm.create_project("并行导出测试", workflow_mode=WorkflowMode.AUTO)
+    book, repo = pm.create_project("并行导出测试", workflow_mode=WorkflowMode.AUTO, fish_model="s3-pro")
     chapter_ids = ["c0001", "c0002", "c0003"]
     chapters = [
         Chapter(id=cid, chapter_index=i, title=f"第{i}章", raw_text=f"正文{i}", clean_text=f"正文{i}", status=ChapterStatus.REVIEWED)
@@ -364,15 +364,16 @@ async def test_ffmpeg_thread_flags_low_priority_and_parallel_chapter_export(
         )
 
     wav_bytes = wav.read_bytes()
+    fish_cfg = FishSettings(model="s3-pro", format="wav", concurrency=4, min_interval_ms=0)
     fish = FishAudioClient(
         "fish-key",
-        FishSettings(model="s3-pro-free", format="wav", min_interval_ms=0),
+        fish_cfg,
         catalog,
         transport=httpx.MockTransport(lambda req: httpx.Response(200, content=wav_bytes)),
     )
     cache = ClipCache(paths.project_dir(book.id) / "cache" / "clips")
     cfg = AppConfig(
-        fish=FishSettings(model="s3-pro-free", format="wav", min_interval_ms=0),
+        fish=fish_cfg,
         audio=AudioExportSettings(format="mp3", ffmpeg_max_threads=4, ffmpeg_low_priority=True),
     )
 
