@@ -70,6 +70,8 @@ def build_windows_portable(ffmpeg_path: Path | None, include_zip: bool = True) -
         "--enable-plugin=pyside6",
         # Nuitka 默认自动包含 sensible 插件族（platforms/styles/imageformats/iconengines/tls 等），此处追加 multimedia
         "--include-qt-plugins=multimedia",
+        # 显式打包 socksio，确保自定义或系统 SOCKS5 代理在便携包中可用
+        "--include-package=socksio",
         # 关闭 MSVC LTO 以大幅提速并提升 clcache 命中率，同时排除未使用的测试/重型模块
         "--lto=no",
         "--nofollow-import-to=pytest,_pytest,tkinter,PySide6.QtWebEngine,PySide6.Qt3DCore",

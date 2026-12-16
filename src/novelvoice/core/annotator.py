@@ -270,7 +270,11 @@ class NovelAnnotator:
             {"role": "user", "content": user_prompt},
         ]
 
-        data, resp = await llm_client.chat_json(messages)
+        data, resp = await llm_client.chat_json(
+            messages,
+            step_label=f"角色圣经抽取（{len(excerpt_parts)} 章节选）",
+            stage="role_extract",
+        )
         usage = UsageLog(
             provider="llm",
             model=resp.model,
@@ -468,12 +472,22 @@ class NovelAnnotator:
                     {"role": "user", "content": "\n\n".join(user_parts)},
                 ]
 
+                step_suffix = f"（校验重试 {attempt + 1}/3）" if attempt > 0 else ""
+                step_label = f"{chapter.chapter_index:03d} {chapter.title} · 块 {b_idx}/{total_batches}{step_suffix}"
+
                 try:
                     async with sem:
                         if on_chunk_state:
                             on_chunk_state(b_idx, total_batches, "running")
                         try:
-                            data, resp = await llm_client.chat_json(messages)
+                            data, resp = await llm_client.chat_json(
+                                messages,
+                                step_label=step_label,
+                                stage="annotate",
+                                chapter_id=chapter.id,
+                                chunk_index=b_idx,
+                                chunk_total=total_batches,
+                            )
                         finally:
                             if on_chunk_state:
                                 on_chunk_state(b_idx, total_batches, "idle")

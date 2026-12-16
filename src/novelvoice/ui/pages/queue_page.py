@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+import time
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
@@ -18,9 +19,19 @@ from PySide6.QtWidgets import (
 )
 
 from novelvoice.app.orchestrator import PipelineProgressSnapshot
+from novelvoice.core.llm_client import LlmRequestEvent
+from novelvoice.infra.proxy import RouteStatusReport, proxy_host_port, resolve_proxy_for_target
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.theme.tokens import LIGHT_TOKENS, M3Tokens
 from novelvoice.ui.widgets.m3_widgets import ChipKind, M3Button, M3Card, M3Chip
+
+_LLM_STATUS_STYLE: dict[str, tuple[str, ChipKind]] = {
+    "sending": ("请求中", "info"),
+    "retrying": ("重试中", "warning"),
+    "done": ("已完成", "success"),
+    "failed": ("失败", "error"),
+}
+_MAX_LLM_TRACE_ROWS = 200
 
 _STAGE_CHIP_KIND: dict[str, ChipKind] = {
     "queued": "neutral",
@@ -92,6 +103,15 @@ class QueuePage(QWidget):
         self._row_bars: list[QProgressBar] = []
         self._last_done_count = -1
 
+        self._llm_trace_order: list[str] = []
+        self._llm_trace_events: dict[str, LlmRequestEvent] = {}
+        self._llm_trace_chips: dict[str, M3Chip] = {}
+        self._last_routes: dict[str, RouteStatusReport] = {}
+
+        self._llm_tick_timer = QTimer(self)
+        self._llm_tick_timer.setInterval(200)
+        self._llm_tick_timer.timeout.connect(self._tick_inflight_llm_elapsed)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
         root.setSpacing(12)
@@ -148,6 +168,21 @@ class QueuePage(QWidget):
         for card in self._step_cards:
             steps_row.addWidget(card, 1)
         prog_card.body_layout.addLayout(steps_row)
+
+        # 网络代理路由直观指示条
+        route_row = QHBoxLayout()
+        route_row.setSpacing(8)
+        route_lbl = QLabel("网络路由：")
+        route_lbl.setObjectName("MutedText")
+        self._llm_route_chip = M3Chip("LLM: 解析中", "neutral")
+        self._fish_route_chip = M3Chip("Fish: 解析中", "neutral")
+        self._route_detail_lbl = QLabel("将在发起实际请求时自动验证 TCP 对端地址")
+        self._route_detail_lbl.setObjectName("MutedText")
+        route_row.addWidget(route_lbl)
+        route_row.addWidget(self._llm_route_chip)
+        route_row.addWidget(self._fish_route_chip)
+        route_row.addWidget(self._route_detail_lbl, 1)
+        prog_card.body_layout.addLayout(route_row)
         root.addWidget(prog_card)
 
         # 2. 章节实时进度明细表
@@ -179,7 +214,43 @@ class QueuePage(QWidget):
         self._chapter_table.setColumnWidth(2, 122)
         self._chapter_table.setColumnWidth(3, 150)
         ch_card.body_layout.addWidget(self._chapter_table, 1)
-        root.addWidget(ch_card, 3)
+        root.addWidget(ch_card, 2)
+
+        # 2.5 每一步 LLM 请求与响应时间实时进度表
+        trace_card = M3Card(padding=12)
+        trace_head = QHBoxLayout()
+        trace_title = QLabel("LLM 请求与响应时间进度")
+        trace_title.setObjectName("SectionTitle")
+        self._llm_trace_summary_lbl = QLabel("等待 LLM 请求...")
+        self._llm_trace_summary_lbl.setObjectName("MutedText")
+        self._clear_trace_btn = M3Button("清空记录", variant="text", compact=True)
+        self._clear_trace_btn.clicked.connect(self.clear_llm_traces)
+        trace_head.addWidget(trace_title)
+        trace_head.addSpacing(8)
+        trace_head.addWidget(self._llm_trace_summary_lbl, 1)
+        trace_head.addWidget(self._clear_trace_btn)
+        trace_card.body_layout.addLayout(trace_head)
+
+        self._llm_trace_table = QTableWidget(0, 6)
+        self._llm_trace_table.setHorizontalHeaderLabels(["步骤 / 章节块", "状态", "代理路由", "发送时间", "响应耗时", "模型与详情"])
+        self._llm_trace_table.verticalHeader().setVisible(False)
+        self._llm_trace_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self._llm_trace_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self._llm_trace_table.setMinimumHeight(120)
+        tr_header = self._llm_trace_table.horizontalHeader()
+        tr_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        tr_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        tr_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        tr_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        tr_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        tr_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self._llm_trace_table.setColumnWidth(0, 210)
+        self._llm_trace_table.setColumnWidth(1, 90)
+        self._llm_trace_table.setColumnWidth(2, 185)
+        self._llm_trace_table.setColumnWidth(3, 76)
+        self._llm_trace_table.setColumnWidth(4, 96)
+        trace_card.body_layout.addWidget(self._llm_trace_table, 1)
+        root.addWidget(trace_card, 2)
 
         # 3. 用量统计卡
         usage_row = QHBoxLayout()
@@ -213,16 +284,262 @@ class QueuePage(QWidget):
         self._log_view.setReadOnly(True)
         self._log_view.setMinimumHeight(96)
         log_card.body_layout.addWidget(self._log_view, 1)
-        root.addWidget(log_card, 2)
+        root.addWidget(log_card, 1)
+
+        self.refresh_proxy_status()
 
     def apply_theme(self, tokens: M3Tokens) -> None:
         self._tokens = tokens
-        for w in (self._pause_btn, self._resume_btn, self._cancel_btn, self._state_chip, self._clear_btn):
+        for w in (
+            self._pause_btn,
+            self._resume_btn,
+            self._cancel_btn,
+            self._state_chip,
+            self._clear_btn,
+            self._clear_trace_btn,
+            self._llm_route_chip,
+            self._fish_route_chip,
+        ):
             w.apply_theme(tokens)
         for card in self._step_cards:
             card.apply_theme(tokens)
         for chip in self._row_chips:
             chip.apply_theme(tokens)
+        for chip in self._llm_trace_chips.values():
+            chip.apply_theme(tokens)
+
+    def refresh_proxy_status(self) -> None:
+        """根据当前配置与最近一次实连验证结果刷新 LLM / Fish 代理状态条。"""
+        cfg = self.ctx.config
+        profile = cfg.get_active_llm_profile()
+        r_llm = resolve_proxy_for_target(cfg.proxy, "llm", profile.base_url)
+        r_fish = resolve_proxy_for_target(cfg.proxy, "fish", cfg.fish.base_url)
+
+        llm_rep = self._last_routes.get("llm")
+        fish_rep = self._last_routes.get("fish")
+
+        self._apply_route_chip(self._llm_route_chip, "LLM", r_llm.uses_proxy, r_llm.display_proxy, r_llm.reason, llm_rep)
+        self._apply_route_chip(self._fish_route_chip, "Fish", r_fish.uses_proxy, r_fish.display_proxy, r_fish.reason, fish_rep)
+
+        mode_names = {"system": "跟随系统代理", "none": "直连", "custom": "自定义代理"}
+        parts = [f"模式：{mode_names.get(cfg.proxy.mode, cfg.proxy.mode)}"]
+        if llm_rep and llm_rep.peer_addr:
+            parts.append(f"LLM 实连 {llm_rep.peer_addr} ({llm_rep.latency_ms} ms)")
+        if fish_rep and fish_rep.peer_addr:
+            parts.append(f"Fish 实连 {fish_rep.peer_addr} ({fish_rep.latency_ms} ms)")
+        if not (llm_rep and llm_rep.peer_addr) and not (fish_rep and fish_rep.peer_addr):
+            if r_llm.warning or r_fish.warning:
+                parts.append(r_llm.warning or r_fish.warning)
+            else:
+                parts.append("发起请求后将自动显示实连对端 IP:端口")
+        self._route_detail_lbl.setText(" · ".join(parts))
+
+    def _apply_route_chip(
+        self,
+        chip: M3Chip,
+        name: str,
+        cfg_uses_proxy: bool,
+        cfg_proxy: str,
+        cfg_reason: str,
+        report: RouteStatusReport | None,
+    ) -> None:
+        # 仅当 report 的模式与代理地址仍与当前配置一致时展示实连结果，避免改设置后残留旧状态
+        valid_rep = report if (report is not None and report.mode == self.ctx.config.proxy.mode and report.proxy_url == cfg_proxy) else None
+        if valid_rep is not None:
+            text = valid_rep.badge_text()
+            if not valid_rep.ok:
+                kind: ChipKind = "error"
+            elif valid_rep.uses_proxy and valid_rep.verified_via_proxy is True:
+                kind = "success"
+            elif valid_rep.uses_proxy:
+                kind = "info"
+            else:
+                kind = "neutral"
+            tip = f"{name} 最近请求：{valid_rep.detail} | 路由：{valid_rep.proxy_url or '直连'} | 实连：{valid_rep.peer_addr or '未知'}"
+            chip.set_chip(text, kind)
+            chip.setToolTip(tip)
+            return
+
+        if cfg_uses_proxy and cfg_proxy:
+            hp = proxy_host_port(cfg_proxy)
+            short = f"{hp[0]}:{hp[1]}" if hp else cfg_proxy
+            chip.set_chip(f"{name}: 代理 {short}", "info")
+            chip.setToolTip(f"{name} 配置路由：代理 {cfg_proxy}（{cfg_reason}，待请求验证）")
+        else:
+            chip.set_chip(f"{name}: 直连", "neutral")
+            chip.setToolTip(f"{name} 配置路由：直连（{cfg_reason}）")
+
+    def on_network_route_event(self, report: RouteStatusReport) -> None:
+        self._last_routes[report.target] = report
+        self.refresh_proxy_status()
+
+    def clear_llm_traces(self) -> None:
+        self._llm_tick_timer.stop()
+        self._llm_trace_order.clear()
+        self._llm_trace_events.clear()
+        self._llm_trace_chips.clear()
+        self._llm_trace_table.setRowCount(0)
+        self._llm_trace_summary_lbl.setText("等待 LLM 请求...")
+
+    @staticmethod
+    def _format_event_route(ev: LlmRequestEvent) -> tuple[str, str]:
+        if ev.uses_proxy and ev.proxy_url:
+            hp = proxy_host_port(ev.proxy_url)
+            short = f"{hp[0]}:{hp[1]}" if hp else ev.proxy_url
+            mark = " ✓" if ev.verified_via_proxy is True else ""
+            text = f"代理 {short}{mark}"
+            tip = f"代理地址：{ev.proxy_url}（{ev.route_reason}）" + (f"\n实连对端：{ev.peer_addr}" if ev.peer_addr else "")
+            return text, tip
+        text = f"直连 ({ev.peer_addr})" if ev.peer_addr else "直连"
+        tip = f"直连（{ev.route_reason}）" + (f"\n实连对端：{ev.peer_addr}" if ev.peer_addr else "")
+        return text, tip
+
+    @staticmethod
+    def _format_event_elapsed(ev: LlmRequestEvent) -> str:
+        if ev.status == "sending":
+            elapsed = max(0.0, time.perf_counter() - ev.started_mono)
+            return f"{elapsed:.1f} s..."
+        if ev.latency_ms < 1000:
+            base = f"{ev.latency_ms} ms"
+        else:
+            base = f"{ev.latency_ms / 1000.0:.2f} s"
+        if ev.status == "retrying":
+            return f"{base}（重试）"
+        return base
+
+    @staticmethod
+    def _format_event_detail(ev: LlmRequestEvent) -> str:
+        if ev.status == "sending":
+            return f"{ev.model} · {ev.message}"
+        if ev.status == "done":
+            tok = (
+                f"入 {ev.prompt_tokens:,} / 缓存 {ev.cached_tokens:,} / 出 {ev.completion_tokens:,}"
+                if (ev.prompt_tokens or ev.completion_tokens)
+                else "成功"
+            )
+            http_s = f"HTTP {ev.http_status} · " if ev.http_status else ""
+            return f"{ev.model} · {http_s}{tok}"
+        http_s = f"HTTP {ev.http_status} · " if ev.http_status else ""
+        return f"{ev.model} · {http_s}{ev.message}"
+
+    def on_llm_request_event(self, ev: LlmRequestEvent) -> None:
+        """实时插入或原地刷新单步 LLM 请求的代理路由、状态与耗时。"""
+        is_new = ev.request_id not in self._llm_trace_events
+        self._llm_trace_events[ev.request_id] = ev
+
+        if is_new:
+            self._llm_trace_order.insert(0, ev.request_id)
+            self._llm_trace_table.insertRow(0)
+            self._llm_trace_table.setRowHeight(0, 38)
+
+            step_item = QTableWidgetItem(ev.step_label)
+            step_item.setToolTip(f"{ev.step_label}\n目标：{ev.url}")
+            self._llm_trace_table.setItem(0, 0, step_item)
+
+            st_text, st_kind = _LLM_STATUS_STYLE.get(ev.status, (ev.status, "neutral"))
+            chip = M3Chip(st_text, st_kind)
+            chip.apply_theme(self._tokens)
+            chip_wrap = QWidget()
+            chip_lay = QHBoxLayout(chip_wrap)
+            chip_lay.setContentsMargins(6, 4, 6, 4)
+            chip_lay.addWidget(chip)
+            self._llm_trace_table.setCellWidget(0, 1, chip_wrap)
+            self._llm_trace_chips[ev.request_id] = chip
+
+            for col_i in (2, 3, 4, 5):
+                it = QTableWidgetItem("")
+                if col_i in (3, 4):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._llm_trace_table.setItem(0, col_i, it)
+
+            # 限制历史行数防止内存无限增长
+            while len(self._llm_trace_order) > _MAX_LLM_TRACE_ROWS:
+                old_id = self._llm_trace_order.pop()
+                self._llm_trace_events.pop(old_id, None)
+                self._llm_trace_chips.pop(old_id, None)
+                self._llm_trace_table.removeRow(self._llm_trace_table.rowCount() - 1)
+
+        row = self._llm_trace_order.index(ev.request_id)
+        self._update_llm_trace_row(row, ev)
+        self._update_llm_trace_summary()
+
+        # 同步一条精简日志，方便从日志回溯每一步耗时与代理路由
+        route_short, _ = self._format_event_route(ev)
+        if ev.status == "sending":
+            self.append_log(f"[LLM 发送] {ev.step_label}（第 {ev.attempt}/{ev.max_attempts} 次 · {route_short}）")
+        elif ev.status == "done":
+            self.append_log(
+                f"[LLM 完成] {ev.step_label} · 耗时 {self._format_event_elapsed(ev)} · {route_short} · "
+                f"tokens {ev.prompt_tokens}/{ev.completion_tokens}"
+            )
+        elif ev.status == "retrying":
+            self.append_log(f"[LLM 重试] {ev.step_label} · {self._format_event_elapsed(ev)} · {ev.message}")
+        elif ev.status == "failed":
+            self.append_log(f"[LLM 失败] {ev.step_label} · {self._format_event_elapsed(ev)} · {route_short} · {ev.message}")
+
+        has_inflight = any(e.status == "sending" for e in self._llm_trace_events.values())
+        if has_inflight and not self._llm_tick_timer.isActive():
+            self._llm_tick_timer.start()
+        elif not has_inflight and self._llm_tick_timer.isActive():
+            self._llm_tick_timer.stop()
+
+    def _update_llm_trace_row(self, row: int, ev: LlmRequestEvent) -> None:
+        step_item = self._llm_trace_table.item(row, 0)
+        if step_item is not None:
+            step_item.setText(ev.step_label)
+            step_item.setToolTip(f"{ev.step_label}\n目标：{ev.url}")
+
+        chip = self._llm_trace_chips.get(ev.request_id)
+        if chip is not None:
+            st_text, st_kind = _LLM_STATUS_STYLE.get(ev.status, (ev.status, "neutral"))
+            if ev.status == "sending" and ev.attempt > 1:
+                st_text = f"请求 #{ev.attempt}"
+            chip.set_chip(st_text, st_kind)
+
+        route_text, route_tip = self._format_event_route(ev)
+        route_item = self._llm_trace_table.item(row, 2)
+        if route_item is not None:
+            route_item.setText(route_text)
+            route_item.setToolTip(route_tip)
+
+        send_item = self._llm_trace_table.item(row, 3)
+        if send_item is not None:
+            send_item.setText(datetime.fromtimestamp(ev.started_at).strftime("%H:%M:%S"))
+
+        dur_item = self._llm_trace_table.item(row, 4)
+        if dur_item is not None:
+            dur_item.setText(self._format_event_elapsed(ev))
+
+        detail_text = self._format_event_detail(ev)
+        detail_item = self._llm_trace_table.item(row, 5)
+        if detail_item is not None:
+            detail_item.setText(detail_text)
+            detail_item.setToolTip(detail_text)
+
+    def _tick_inflight_llm_elapsed(self) -> None:
+        has_inflight = False
+        for row, req_id in enumerate(self._llm_trace_order):
+            ev = self._llm_trace_events.get(req_id)
+            if ev is not None and ev.status == "sending":
+                has_inflight = True
+                dur_item = self._llm_trace_table.item(row, 4)
+                if dur_item is not None:
+                    dur_item.setText(self._format_event_elapsed(ev))
+        if not has_inflight:
+            self._llm_tick_timer.stop()
+
+    def _update_llm_trace_summary(self) -> None:
+        events = list(self._llm_trace_events.values())
+        sending_n = sum(1 for e in events if e.status in ("sending", "retrying"))
+        done_evs = [e for e in events if e.status == "done"]
+        fail_n = sum(1 for e in events if e.status == "failed")
+        avg_part = ""
+        if done_evs:
+            avg_s = sum(e.latency_ms for e in done_evs) / len(done_evs) / 1000.0
+            avg_part = f" · 平均耗时 {avg_s:.2f} s"
+        self._llm_trace_summary_lbl.setText(
+            f"进行中 {sending_n} · 已完成 {len(done_evs)} · 失败 {fail_n}{avg_part}"
+        )
 
     def append_log(self, msg: str) -> None:
         ts = datetime.now().strftime("%H:%M:%S")

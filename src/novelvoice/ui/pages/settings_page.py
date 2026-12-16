@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
@@ -25,7 +26,13 @@ from PySide6.QtWidgets import (
 
 from novelvoice import __version__
 from novelvoice.core.audio_engine import default_ffmpeg_threads
-from novelvoice.core.models import WorkflowMode
+from novelvoice.core.models import ProxySettings, WorkflowMode
+from novelvoice.infra.proxy import (
+    inspect_system_proxies,
+    normalize_proxy_url,
+    probe_proxy_endpoint,
+    resolve_proxy_for_target,
+)
 from novelvoice.infra.updater import (
     DEFAULT_RELEASES_PAGE_URL,
     DEFAULT_UPDATE_MANIFEST_URL,
@@ -244,10 +251,18 @@ class SettingsPage(QWidget):
         self._proxy_mode_combo.addItem("跟随系统代理", "system")
         self._proxy_mode_combo.addItem("直连（不使用代理）", "none")
         self._proxy_mode_combo.addItem("自定义代理", "custom")
+        self._proxy_mode_combo.currentIndexChanged.connect(self._refresh_proxy_preview)
+
         self._llm_proxy_edit = QLineEdit()
-        self._llm_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891")
+        self._llm_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891（填写后自动切换自定义模式）")
+        self._llm_proxy_edit.textEdited.connect(self._on_custom_proxy_edited)
+        self._llm_proxy_edit.textChanged.connect(self._refresh_proxy_preview)
+
         self._fish_proxy_edit = QLineEdit()
-        self._fish_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890")
+        self._fish_proxy_edit.setPlaceholderText("例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891（填写后自动切换自定义模式）")
+        self._fish_proxy_edit.textEdited.connect(self._on_custom_proxy_edited)
+        self._fish_proxy_edit.textChanged.connect(self._refresh_proxy_preview)
+        self._llm_base_edit.textChanged.connect(self._refresh_proxy_preview)
 
         net_form.addRow("导出音频格式：", self._export_fmt_combo)
         net_form.addRow("FFmpeg CPU 线程上限：", self._ffmpeg_threads_spin)
@@ -257,6 +272,40 @@ class SettingsPage(QWidget):
         net_form.addRow("LLM 自定义代理：", self._llm_proxy_edit)
         net_form.addRow("Fish 自定义代理：", self._fish_proxy_edit)
         net_card.body_layout.addLayout(net_form)
+
+        # 代理实时生效预览与诊断区
+        proxy_preview_row = QHBoxLayout()
+        proxy_preview_row.setSpacing(8)
+        self._llm_proxy_preview_chip = M3Chip("LLM 路由：解析中", "neutral")
+        self._fish_proxy_preview_chip = M3Chip("Fish 路由：解析中", "neutral")
+        proxy_preview_row.addWidget(self._llm_proxy_preview_chip)
+        proxy_preview_row.addWidget(self._fish_proxy_preview_chip)
+        proxy_preview_row.addStretch()
+        net_card.body_layout.addLayout(proxy_preview_row)
+
+        self._proxy_warn_lbl = QLabel("")
+        self._proxy_warn_lbl.setObjectName("MutedText")
+        self._proxy_warn_lbl.setWordWrap(True)
+        self._proxy_warn_lbl.setVisible(False)
+        net_card.body_layout.addWidget(self._proxy_warn_lbl)
+
+        proxy_diag_row = QHBoxLayout()
+        proxy_diag_row.setSpacing(8)
+        self._diagnose_proxy_btn = M3Button("检查代理生效情况", variant="tonal", icon_name="search")
+        self._diagnose_proxy_btn.setToolTip("检查系统代理、测试代理端口 TCP 握手，并实发探测请求验证 LLM 与 Fish 实际 TCP 对端地址")
+        self._diagnose_proxy_btn.clicked.connect(self._diagnose_proxy)
+        self._proxy_diag_chip = M3Chip("点击可一键验证代理是否真正生效", "neutral")
+        proxy_diag_row.addWidget(self._diagnose_proxy_btn)
+        proxy_diag_row.addWidget(self._proxy_diag_chip)
+        proxy_diag_row.addStretch()
+        net_card.body_layout.addLayout(proxy_diag_row)
+
+        self._proxy_diag_output = QPlainTextEdit()
+        self._proxy_diag_output.setReadOnly(True)
+        self._proxy_diag_output.setMinimumHeight(115)
+        self._proxy_diag_output.setMaximumHeight(180)
+        self._proxy_diag_output.setVisible(False)
+        net_card.body_layout.addWidget(self._proxy_diag_output)
         col.addWidget(net_card)
 
         # 5. 软件更新卡（无损保留 data/ 目录）
@@ -319,6 +368,10 @@ class SettingsPage(QWidget):
             self._test_fish_btn,
             self._llm_test_chip,
             self._fish_test_chip,
+            self._llm_proxy_preview_chip,
+            self._fish_proxy_preview_chip,
+            self._diagnose_proxy_btn,
+            self._proxy_diag_chip,
             self._ver_chip,
             self._open_releases_btn,
             self._check_upd_btn,
@@ -364,9 +417,49 @@ class SettingsPage(QWidget):
         self._ffmpeg_threads_spin.setValue(max(0, min(self._ffmpeg_threads_spin.maximum(), cfg.audio.ffmpeg_max_threads)))
         self._ffmpeg_low_prio_cb.setChecked(cfg.audio.ffmpeg_low_priority)
         self._loudnorm_cb.setChecked(cfg.audio.normalize_loudness)
+        self._proxy_mode_combo.blockSignals(True)
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
+        self._proxy_mode_combo.blockSignals(False)
         self._llm_proxy_edit.setText(cfg.proxy.llm_proxy)
         self._fish_proxy_edit.setText(cfg.proxy.fish_proxy)
+        self._refresh_proxy_preview()
+
+    def _current_draft_proxy_settings(self) -> ProxySettings:
+        return ProxySettings(
+            mode=str(self._proxy_mode_combo.currentData() or "system"),  # type: ignore[arg-type]
+            llm_proxy=self._llm_proxy_edit.text().strip(),
+            fish_proxy=self._fish_proxy_edit.text().strip(),
+        )
+
+    def _on_custom_proxy_edited(self, text: str) -> None:
+        if text.strip() and str(self._proxy_mode_combo.currentData() or "system") != "custom":
+            custom_idx = self._proxy_mode_combo.findData("custom")
+            if custom_idx >= 0:
+                self._proxy_mode_combo.setCurrentIndex(custom_idx)
+
+    def _refresh_proxy_preview(self) -> None:
+        ps = self._current_draft_proxy_settings()
+        llm_base = self._llm_base_edit.text().strip() or self.ctx.config.get_active_llm_profile().base_url
+        fish_base = self.ctx.config.fish.base_url
+        r_llm = resolve_proxy_for_target(ps, "llm", llm_base)
+        r_fish = resolve_proxy_for_target(ps, "fish", fish_base)
+
+        llm_kind = "error" if r_llm.source == "invalid_custom" else ("info" if r_llm.uses_proxy else "neutral")
+        fish_kind = "error" if r_fish.source == "invalid_custom" else ("info" if r_fish.uses_proxy else "neutral")
+        self._llm_proxy_preview_chip.set_chip(f"LLM：{r_llm.detail_label()}", llm_kind)  # type: ignore[arg-type]
+        self._fish_proxy_preview_chip.set_chip(f"Fish：{r_fish.detail_label()}", fish_kind)  # type: ignore[arg-type]
+
+        warns: list[str] = []
+        if r_llm.warning:
+            warns.append(f"LLM：{r_llm.warning}")
+        if r_fish.warning and r_fish.warning != r_llm.warning:
+            warns.append(f"Fish：{r_fish.warning}")
+        if warns:
+            self._proxy_warn_lbl.setText("注意：" + "；".join(warns))
+            self._proxy_warn_lbl.setVisible(True)
+        else:
+            self._proxy_warn_lbl.setText("")
+            self._proxy_warn_lbl.setVisible(False)
 
     def _populate_preset_models(self, preset_id: str, selected_model: str) -> None:
         self._llm_model_combo.clear()
@@ -443,11 +536,26 @@ class SettingsPage(QWidget):
         cfg.audio.ffmpeg_low_priority = self._ffmpeg_low_prio_cb.isChecked()
         cfg.audio.normalize_loudness = self._loudnorm_cb.isChecked()
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
-        cfg.proxy.llm_proxy = self._llm_proxy_edit.text().strip()
-        cfg.proxy.fish_proxy = self._fish_proxy_edit.text().strip()
+        raw_llm_proxy = self._llm_proxy_edit.text().strip()
+        raw_fish_proxy = self._fish_proxy_edit.text().strip()
+        try:
+            norm_llm = normalize_proxy_url(raw_llm_proxy) if raw_llm_proxy else ""
+        except ValueError:
+            norm_llm = raw_llm_proxy
+        try:
+            norm_fish = normalize_proxy_url(raw_fish_proxy) if raw_fish_proxy else ""
+        except ValueError:
+            norm_fish = raw_fish_proxy
+        cfg.proxy.llm_proxy = norm_llm
+        cfg.proxy.fish_proxy = norm_fish
+        if norm_llm != self._llm_proxy_edit.text():
+            self._llm_proxy_edit.setText(norm_llm)
+        if norm_fish != self._fish_proxy_edit.text():
+            self._fish_proxy_edit.setText(norm_fish)
         cfg.update_manifest_url = DEFAULT_UPDATE_MANIFEST_URL
 
         self.ctx.save_config()
+        self._refresh_proxy_preview()
         if theme_changed:
             self.theme_changed.emit(new_theme)
         self.settings_saved.emit()
@@ -480,6 +588,91 @@ class SettingsPage(QWidget):
                 await c.aclose()
 
         self.ctx.runtime.submit("test_fish", _job, "测试 Fish Audio 连接")
+
+    def _diagnose_proxy(self) -> None:
+        self._save_all()
+        self._proxy_diag_chip.set_chip("正在诊断代理路由与端口...", "info")
+        self._diagnose_proxy_btn.setEnabled(False)
+
+        async def _job() -> tuple[bool, str, str]:
+            import httpx
+            from novelvoice.infra.proxy import RequestTraceCollector, apply_proxy_to_httpx_kwargs, inspect_client_proxy_for_url
+
+            cfg = self.ctx.config
+            ps = cfg.proxy
+            profile = cfg.get_active_llm_profile()
+            llm_url = f"{profile.base_url.rstrip('/')}/chat/completions"
+            fish_url = f"{cfg.fish.base_url.rstrip('/')}/model"
+            sys_proxies = inspect_system_proxies()
+
+            lines: list[str] = []
+            mode_names = {"system": "跟随系统代理", "none": "直连（不使用代理）", "custom": "自定义代理"}
+            lines.append(f"【代理配置】模式：{mode_names.get(ps.mode, ps.mode)}（{ps.mode}）")
+            if sys_proxies:
+                lines.append("【系统代理】检测到：" + "，".join(f"{k}={v}" for k, v in sys_proxies.items()))
+            else:
+                lines.append("【系统代理】未检测到环境变量或系统设置代理")
+
+            all_ok = True
+            summary_parts: list[str] = []
+
+            async def _probe_target(label: str, target_key: str, target_url: str) -> None:
+                nonlocal all_ok
+                resolved = resolve_proxy_for_target(ps, target_key, target_url)  # type: ignore[arg-type]
+                lines.append("")
+                lines.append(f"【{label}】目标：{target_url}")
+                lines.append(f"  解析路由：{resolved.detail_label()}")
+                if resolved.warning:
+                    lines.append(f"  配置提醒：{resolved.warning}")
+                if resolved.source == "invalid_custom":
+                    all_ok = False
+                    summary_parts.append(f"{label} 格式错误")
+                    return
+
+                if resolved.uses_proxy and resolved.effective_proxy:
+                    tcp = await probe_proxy_endpoint(resolved.effective_proxy)
+                    lines.append(f"  代理端口检查：{'通过' if tcp.reachable else '失败'} — {tcp.message}")
+                    if not tcp.reachable:
+                        all_ok = False
+                        summary_parts.append(f"{label} 代理不可达")
+                        return
+
+                kwargs: dict[str, object] = {
+                    "timeout": httpx.Timeout(connect=10.0, read=10.0, write=10.0, pool=10.0),
+                }
+                apply_proxy_to_httpx_kwargs(kwargs, resolved)
+                async with httpx.AsyncClient(**kwargs) as client:  # type: ignore[arg-type]
+                    t_proxy, t_proxy_str = inspect_client_proxy_for_url(client, target_url)
+                    collector = RequestTraceCollector(resolved, transport_uses_proxy=t_proxy)
+                    try:
+                        resp = await client.get(target_url, extensions={"trace": collector.trace})
+                        collector.capture_from_response(resp)
+                        peer = collector.resolved_peer_display() or "未知"
+                        verified = collector.verified_via_proxy()
+                        route_verdict = (
+                            "已验证走代理"
+                            if verified is True
+                            else ("已验证直连" if verified is False else "未能识别对端")
+                        )
+                        lines.append(
+                            f"  实发探测：收到 HTTP {resp.status_code} · 实连对端 {peer} · 判定：{route_verdict}"
+                            + (f"（httpx 池：{t_proxy_str}）" if t_proxy_str else "")
+                        )
+                        summary_parts.append(f"{label} {route_verdict}")
+                    except httpx.HTTPError as exc:
+                        peer = collector.resolved_peer_display()
+                        lines.append(
+                            f"  实发探测失败：{exc}"
+                            + (f"（尝试连接对端 {peer}）" if peer else "")
+                        )
+                        all_ok = False
+                        summary_parts.append(f"{label} 探测失败")
+
+            await _probe_target("LLM", "llm", llm_url)
+            await _probe_target("Fish", "fish", fish_url)
+            return all_ok, " · ".join(summary_parts), "\n".join(lines)
+
+        self.ctx.runtime.submit("diagnose_proxy", _job, "检查代理生效情况")
 
     def _check_online_update(self) -> None:
         self._save_all()
@@ -551,10 +744,19 @@ class SettingsPage(QWidget):
             self._test_llm_btn.setEnabled(True)
             ok, msg, _ = result  # type: ignore[misc]
             self._llm_test_chip.set_chip(msg, "success" if ok else "error")
+            self._llm_test_chip.setToolTip(msg)
         elif task_id == "test_fish":
             self._test_fish_btn.setEnabled(True)
             ok, msg, _ = result  # type: ignore[misc]
             self._fish_test_chip.set_chip(msg, "success" if ok else "error")
+            self._fish_test_chip.setToolTip(msg)
+        elif task_id == "diagnose_proxy":
+            self._diagnose_proxy_btn.setEnabled(True)
+            ok, summary, report = result  # type: ignore[misc]
+            self._proxy_diag_chip.set_chip(summary or ("诊断完成" if ok else "存在异常"), "success" if ok else "warning")
+            self._proxy_diag_chip.setToolTip(report)
+            self._proxy_diag_output.setPlainText(report)
+            self._proxy_diag_output.setVisible(True)
         elif task_id == "check_update":
             self._check_upd_btn.setEnabled(True)
             info = result
@@ -586,6 +788,11 @@ class SettingsPage(QWidget):
         elif task_id == "test_fish":
             self._test_fish_btn.setEnabled(True)
             self._fish_test_chip.set_chip(f"测试失败：{err}", "error")
+        elif task_id == "diagnose_proxy":
+            self._diagnose_proxy_btn.setEnabled(True)
+            self._proxy_diag_chip.set_chip(f"诊断异常：{err[:40]}", "error")
+            self._proxy_diag_output.setPlainText(err)
+            self._proxy_diag_output.setVisible(True)
         elif task_id in ("check_update", "download_update"):
             self._check_upd_btn.setEnabled(True)
             self._upd_status_chip.set_chip(f"更新失败：{err[:40]}", "error")

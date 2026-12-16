@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 from novelvoice.app.orchestrator import ChapterRunOutcome, PipelineProgressSnapshot
+from novelvoice.core.llm_client import LlmRequestEvent
 from novelvoice.core.models import Segment, WorkflowMode
+from novelvoice.infra.proxy import RouteStatusReport, resolve_proxy_for_target
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.pages.bgm_page import BgmPage
 from novelvoice.ui.pages.chapters_page import ChaptersPage
@@ -99,6 +101,10 @@ class MainWindow(QMainWindow):
         self._project_pill = QLabel("未打开项目")
         self._project_pill.setObjectName("MutedText")
 
+        self._proxy_pill_btn = M3Button("代理状态", variant="outlined", compact=True)
+        self._proxy_pill_btn.setToolTip("查看或检查 LLM / Fish 代理设置")
+        self._proxy_pill_btn.clicked.connect(lambda: self.navigate_to("settings"))
+
         self._theme_btn = M3Button("", variant="icon", icon_name="dark_mode")
         self._theme_btn.setToolTip("切换浅色 / 深色主题")
         self._theme_btn.setFixedSize(38, 38)
@@ -107,6 +113,7 @@ class MainWindow(QMainWindow):
         top_lay.addWidget(brand_box)
         top_lay.addWidget(self._search_edit, 1)
         top_lay.addStretch()
+        top_lay.addWidget(self._proxy_pill_btn)
         top_lay.addWidget(self._project_pill)
         top_lay.addWidget(self._theme_btn)
         outer.addWidget(top_bar)
@@ -205,7 +212,9 @@ class MainWindow(QMainWindow):
         self._snackbar = M3Snackbar(self)
 
         self._wire_signals()
+        self._last_route_reports: dict[str, RouteStatusReport] = {}
         self.apply_theme(ctx.config.theme)
+        self._refresh_proxy_pill()
         self.navigate_to("home")
 
         app = QApplication.instance()
@@ -258,6 +267,8 @@ class MainWindow(QMainWindow):
         rt.clip_progress.connect(self._on_clip_progress)
         rt.pipeline_progress.connect(self._on_pipeline_progress)
         rt.rate_limit_notice.connect(self._on_rate_limit_notice)
+        rt.llm_request_event.connect(self._on_llm_request_event)
+        rt.network_route_event.connect(self._on_network_route_event)
 
     def apply_theme(self, theme_name: str) -> None:
         self._tokens = get_tokens(theme_name)
@@ -276,6 +287,7 @@ class MainWindow(QMainWindow):
         self._logo_lbl.setPixmap(render_app_logo_pixmap(icons_dir, 30))
         self._theme_btn._icon_name = "light_mode" if theme_name == "dark" else "dark_mode"
         self._theme_btn.apply_theme(self._tokens)
+        self._proxy_pill_btn.apply_theme(self._tokens)
         self._fab_new.apply_theme(self._tokens)
         for btn in self._nav_buttons.values():
             btn.apply_theme(self._tokens)
@@ -310,6 +322,7 @@ class MainWindow(QMainWindow):
             self.bgm_page.refresh()
         elif page_key == "queue":
             self.queue_page.refresh_usage()
+            self.queue_page.refresh_proxy_status()
 
     def show_toast(self, message: str) -> None:
         self._snackbar.show_message(message)
@@ -350,6 +363,50 @@ class MainWindow(QMainWindow):
         self.roles_page.refresh()
         self.bgm_page.refresh()
         self.queue_page.refresh_usage()
+        self.queue_page.refresh_proxy_status()
+        self._refresh_proxy_pill()
+
+    def _refresh_proxy_pill(self) -> None:
+        cfg = self.ctx.config
+        profile = cfg.get_active_llm_profile()
+        r_llm = resolve_proxy_for_target(cfg.proxy, "llm", profile.base_url)
+        r_fish = resolve_proxy_for_target(cfg.proxy, "fish", cfg.fish.base_url)
+
+        def _tag(target: str, uses_proxy: bool, cfg_proxy: str) -> str:
+            rep = self._last_route_reports.get(target)
+            valid = rep if (rep and rep.mode == cfg.proxy.mode and rep.proxy_url == cfg_proxy) else None
+            if uses_proxy:
+                mark = "✓" if (valid and valid.verified_via_proxy is True and valid.ok) else ""
+                return f"代理{mark}"
+            return "直连"
+
+        llm_tag = _tag("llm", r_llm.uses_proxy, r_llm.display_proxy)
+        fish_tag = _tag("fish", r_fish.uses_proxy, r_fish.display_proxy)
+        self._proxy_pill_btn.setText(f"LLM:{llm_tag} | Fish:{fish_tag}")
+
+        tip_lines = [
+            f"代理模式：{cfg.proxy.mode}",
+            f"LLM 路由：{r_llm.detail_label()}",
+            f"Fish 路由：{r_fish.detail_label()}",
+        ]
+        for key, label in (("llm", "LLM 最近实连"), ("fish", "Fish 最近实连")):
+            rep = self._last_route_reports.get(key)
+            if rep and rep.peer_addr:
+                tip_lines.append(f"{label}：{rep.peer_addr}（{rep.detail}）")
+        if r_llm.warning or r_fish.warning:
+            tip_lines.append(f"提醒：{r_llm.warning or r_fish.warning}")
+        tip_lines.append("点击前往「设置」查看或诊断代理")
+        self._proxy_pill_btn.setToolTip("\n".join(tip_lines))
+
+    def _on_llm_request_event(self, ev: object) -> None:
+        if isinstance(ev, LlmRequestEvent):
+            self.queue_page.on_llm_request_event(ev)
+
+    def _on_network_route_event(self, rep: object) -> None:
+        if isinstance(rep, RouteStatusReport):
+            self._last_route_reports[rep.target] = rep
+            self.queue_page.on_network_route_event(rep)
+            self._refresh_proxy_pill()
 
     def _open_chapter_review(self, chapter_id: str) -> None:
         self.review_page.open_chapter(chapter_id)
@@ -592,7 +649,7 @@ class MainWindow(QMainWindow):
                 self.show_toast(f"处理完成（导出 {done_n} 章 / 待审校 {ann_n} 章）")
 
     def _on_task_failed(self, task_id: str, err: str) -> None:
-        if task_id in ("test_llm", "test_fish", "voice_search", "voice_audition", "check_update", "download_update"):
+        if task_id in ("test_llm", "test_fish", "diagnose_proxy", "voice_search", "voice_audition", "check_update", "download_update"):
             return
         self.queue_page.set_running_state("任务异常中止", False, "error")
         self.queue_page.append_log(f"[错误] {err}")
@@ -613,6 +670,7 @@ class MainWindow(QMainWindow):
         self.ctx.save_config()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.queue_page._llm_tick_timer.stop()
         self.audio_player.stop_and_hide()
         self.ctx.shutdown()
         super().closeEvent(event)

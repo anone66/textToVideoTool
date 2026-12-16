@@ -21,6 +21,8 @@ class AsyncRuntime(QObject):
     clip_progress = Signal(int, int, str)  # done, total, desc
     pipeline_progress = Signal(object)  # PipelineProgressSnapshot
     rate_limit_notice = Signal(str)
+    llm_request_event = Signal(object)  # LlmRequestEvent
+    network_route_event = Signal(object)  # RouteStatusReport
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)

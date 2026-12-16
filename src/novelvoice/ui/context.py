@@ -70,11 +70,24 @@ class AppContext:
     def create_llm_client(self) -> LlmClient:
         profile = self.config.get_active_llm_profile()
         key = self.secrets.get(profile.secret_key_name)
-        return LlmClient(profile, key, self.catalog, self.config.proxy)
+        return LlmClient(
+            profile,
+            key,
+            self.catalog,
+            self.config.proxy,
+            on_request_event=self.runtime.llm_request_event.emit,
+            on_route_event=self.runtime.network_route_event.emit,
+        )
 
     def create_fish_client(self) -> FishAudioClient:
         key = self.secrets.get(self.config.fish.secret_key_name)
-        return FishAudioClient(key, self.config.fish, self.catalog, self.config.proxy)
+        return FishAudioClient(
+            key,
+            self.config.fish,
+            self.catalog,
+            self.config.proxy,
+            on_route_event=self.runtime.network_route_event.emit,
+        )
 
     def create_audio_engine(self) -> AudioEngine:
         return AudioEngine(self.paths.resolve_ffmpeg())

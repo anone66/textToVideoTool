@@ -26,6 +26,7 @@ from typing import Any, Callable
 import httpx
 
 from novelvoice.core.models import ProxySettings
+from novelvoice.infra.proxy import apply_proxy_to_httpx_kwargs, resolve_proxy_for_target
 
 logger = logging.getLogger(__name__)
 
@@ -85,20 +86,17 @@ def is_newer_version(latest: str, current: str) -> bool:
     return tuple(a) > tuple(b)
 
 
-def _make_httpx_kwargs(proxy_settings: ProxySettings | None, transport: httpx.AsyncBaseTransport | None) -> dict[str, Any]:
+def _make_httpx_kwargs(
+    proxy_settings: ProxySettings | None,
+    transport: httpx.AsyncBaseTransport | None,
+    target_url: str = DEFAULT_UPDATE_MANIFEST_URL,
+) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0),
         "follow_redirects": True,
     }
-    if proxy_settings is None or proxy_settings.mode == "system":
-        kwargs["trust_env"] = True
-    elif proxy_settings.mode == "none":
-        kwargs["trust_env"] = False
-    elif proxy_settings.mode == "custom":
-        kwargs["trust_env"] = False
-        proxy_url = (proxy_settings.fish_proxy or proxy_settings.llm_proxy or "").strip()
-        if proxy_url:
-            kwargs["proxy"] = proxy_url
+    resolved = resolve_proxy_for_target(proxy_settings, "update", target_url)
+    apply_proxy_to_httpx_kwargs(kwargs, resolved)
     if transport is not None:
         kwargs["transport"] = transport
     return kwargs
