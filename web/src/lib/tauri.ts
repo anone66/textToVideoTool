@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppConfig,
+  AuditionVoicePayload,
+  AuditionVoiceResult,
   BgmTrack,
   Book,
   BootstrapInfo,
@@ -105,6 +107,8 @@ export const api = {
     language: string;
     pageNumber: number;
   }) => invoke<FishVoiceModel[]>("search_fish_voices", args),
+  auditionVoice: (payload: AuditionVoicePayload) =>
+    invoke<AuditionVoiceResult>("audition_voice", { payload }),
   saveVoiceBookmarks: (bookmarks: VoiceBookmark[]) =>
     invoke<void>("save_voice_bookmarks", { bookmarks }),
 

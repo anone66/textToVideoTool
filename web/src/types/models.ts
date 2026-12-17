@@ -354,6 +354,25 @@ export interface FishVoiceModel {
   sample_audio_url: string;
 }
 
+export interface AuditionVoicePayload {
+  mode: "sample" | "tts";
+  character_id?: string | null;
+  reference_id?: string | null;
+  sample_url?: string | null;
+  text?: string | null;
+  speed?: number | null;
+  direction?: string | null;
+  voice_name?: string | null;
+}
+
+export interface AuditionVoiceResult {
+  path: string;
+  title: string;
+  subtitle: string;
+  reference_id: string;
+  from_fallback_pool: boolean;
+}
+
 export interface ChapterStageProgress {
   chapter_id: string;
   chapter_index: number;

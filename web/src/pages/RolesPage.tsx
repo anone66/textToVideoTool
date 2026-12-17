@@ -1,8 +1,24 @@
 import { useEffect, useState } from "react";
-import { Layers, Play, Save, Search, ShieldCheck, Star, UserCheck, Users } from "lucide-react";
+import {
+  Layers,
+  Loader2,
+  Play,
+  Save,
+  Search,
+  ShieldCheck,
+  Star,
+  UserCheck,
+  Users,
+  Volume2,
+} from "lucide-react";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import type { Character, FishVoiceModel, VoiceAssignment } from "@/types/models";
+import type {
+  AuditionVoicePayload,
+  Character,
+  FishVoiceModel,
+  VoiceAssignment,
+} from "@/types/models";
 
 function extractRefId(raw: string): string {
   const s = raw.trim();
@@ -30,6 +46,8 @@ export function RolesPage() {
   const [searchTerm, setSearchTerm] = useState("");
   const [marketVoices, setMarketVoices] = useState<FishVoiceModel[]>([]);
   const [searching, setSearching] = useState(false);
+  const [previewText, setPreviewText] = useState("");
+  const [auditioningKey, setAuditioningKey] = useState<string | null>(null);
 
   // 单角色绑定表单
   const [refIdInput, setRefIdInput] = useState("");
@@ -146,17 +164,80 @@ export function RolesPage() {
     }
   };
 
+  const runAudition = async (busyKey: string, payload: AuditionVoicePayload) => {
+    setAuditioningKey(busyKey);
+    try {
+      const res = await api.auditionVoice(payload);
+      playSingle({
+        id: `${busyKey}-${Date.now()}`,
+        title: res.title,
+        subtitle: res.subtitle,
+        path: res.path,
+      });
+    } catch (err) {
+      notify("error", `试听失败：${String(err)}`);
+    } finally {
+      setAuditioningKey(null);
+    }
+  };
+
+  const handleAuditionCurrentChar = () => {
+    if (!currentChar) return;
+    void runAudition(`char:${currentChar.id}`, {
+      mode: "tts",
+      character_id: currentChar.id,
+      reference_id: refIdInput.trim() || null,
+      speed: speedInput,
+      direction: dirInput.trim() || null,
+      voice_name: voiceNameInput.trim() || currentChar.name,
+      text: previewText.trim() || null,
+    });
+  };
+
+  const handleAuditionCharRow = (ch: Character) => {
+    const va = assignments[ch.id];
+    void runAudition(`char:${ch.id}`, {
+      mode: "tts",
+      character_id: ch.id,
+      reference_id: va?.reference_id || null,
+      speed: va?.speed ?? 1.0,
+      direction: va?.default_direction || null,
+      voice_name: ch.name,
+      text: previewText.trim() || null,
+    });
+  };
+
+  const handleAuditionPoolField = (label: string, rawCsv: string) => {
+    const firstId = parseIdList(rawCsv)[0];
+    if (!firstId) {
+      notify("warning", `请先在「${label}」填入至少一个音色 ID`);
+      return;
+    }
+    void runAudition(`pool:${label}`, {
+      mode: "tts",
+      reference_id: firstId,
+      voice_name: label,
+      text: previewText.trim() || null,
+    });
+  };
+
   const renderVoiceMarket = () => (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-sm font-semibold">Fish Audio 中文音色市场</h3>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={previewText}
+            onChange={(e) => setPreviewText(e.target.value)}
+            placeholder="自定义试听台词（留空则使用默认句子）"
+            className="w-60 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[var(--nv-primary)]"
+          />
           <input
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleSearchVoices()}
             placeholder="输入关键词（如：旁白、古风、御姐、少年）..."
-            className="w-64 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[var(--nv-primary)]"
+            className="w-56 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-1.5 text-xs outline-none focus:border-[var(--nv-primary)]"
           />
           <button
             onClick={handleSearchVoices}
@@ -170,95 +251,125 @@ export function RolesPage() {
       </div>
 
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-        {marketVoices.map((v) => (
-          <div
-            key={v.id}
-            className="flex flex-col justify-between rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-3.5"
-          >
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-sm font-semibold">{v.title}</span>
-                <span className="inline-flex items-center gap-1 text-[11px] text-[var(--nv-text-muted)]">
-                  <Star className="h-3 w-3 text-amber-500" />
-                  {v.like_count}
-                </span>
+        {marketVoices.map((v) => {
+          const sampleBusy = auditioningKey === `sample:${v.id}`;
+          const ttsBusy = auditioningKey === `tts:${v.id}`;
+          return (
+            <div
+              key={v.id}
+              className="flex flex-col justify-between rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-3.5"
+            >
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-semibold">{v.title}</span>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-[var(--nv-text-muted)]">
+                    <Star className="h-3 w-3 text-amber-500" />
+                    {v.like_count}
+                  </span>
+                </div>
+                <p className="mt-1 line-clamp-2 text-xs text-[var(--nv-text-muted)]">
+                  {v.description || v.author || v.id}
+                </p>
               </div>
-              <p className="mt-1 line-clamp-2 text-xs text-[var(--nv-text-muted)]">
-                {v.description || v.author || v.id}
-              </p>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
-              {v.sample_audio_url && (
+              <div className="mt-3 flex flex-wrap items-center justify-end gap-1.5">
+                {v.sample_audio_url && (
+                  <button
+                    onClick={() =>
+                      runAudition(`sample:${v.id}`, {
+                        mode: "sample",
+                        reference_id: v.id,
+                        sample_url: v.sample_audio_url,
+                        voice_name: v.title,
+                      })
+                    }
+                    disabled={auditioningKey !== null}
+                    title="通过代理下载并缓存 Fish 官方示例音频"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--nv-border)] px-2.5 py-1 text-xs hover:border-[var(--nv-primary)] disabled:opacity-50"
+                  >
+                    {sampleBusy ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    {sampleBusy ? "加载中..." : "官方试听"}
+                  </button>
+                )}
                 <button
                   onClick={() =>
-                    playSingle({
-                      id: v.id,
-                      title: v.title,
-                      subtitle: "Fish 音色试听",
-                      path: v.sample_audio_url,
+                    runAudition(`tts:${v.id}`, {
+                      mode: "tts",
+                      reference_id: v.id,
+                      voice_name: v.title,
+                      text: previewText.trim() || null,
                     })
                   }
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--nv-border)] px-2.5 py-1 text-xs hover:border-[var(--nv-primary)]"
+                  disabled={auditioningKey !== null}
+                  title="用当前试听台词调用 Fish 实时合成试听（自动本地缓存）"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--nv-border)] px-2.5 py-1 text-xs hover:border-[var(--nv-primary)] disabled:opacity-50"
                 >
-                  <Play className="h-3 w-3" />
-                  试听
+                  {ttsBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Volume2 className="h-3 w-3" />
+                  )}
+                  {ttsBusy ? "合成中..." : "台词试听"}
                 </button>
-              )}
-              {viewTab === "roles" ? (
-                <button
-                  onClick={() => {
-                    setRefIdInput(v.id);
-                    setVoiceNameInput(v.title);
-                    notify("info", `已填入音色「${v.title}」，点击“保存选角”生效`);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--nv-primary-soft)] px-2.5 py-1 text-xs font-medium text-[var(--nv-primary)] hover:bg-[var(--nv-primary)] hover:text-white"
-                >
-                  <UserCheck className="h-3 w-3" />
-                  应用给当前角色
-                </button>
-              ) : (
-                <>
+                {viewTab === "roles" ? (
                   <button
                     onClick={() => {
-                      setNarratorVoiceId(v.id);
-                      notify("info", `已设为默认旁白「${v.title}」，点击“保存兜底池”生效`);
+                      setRefIdInput(v.id);
+                      setVoiceNameInput(v.title);
+                      notify("info", `已填入音色「${v.title}」，点击“保存选角”生效`);
                     }}
-                    className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
+                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--nv-primary-soft)] px-2.5 py-1 text-xs font-medium text-[var(--nv-primary)] hover:bg-[var(--nv-primary)] hover:text-white"
                   >
-                    +旁白
+                    <UserCheck className="h-3 w-3" />
+                    应用给当前角色
                   </button>
-                  <button
-                    onClick={() => {
-                      setDefaultPool((prev) => appendToCsv(prev, v.id));
-                      notify("info", `已加入通用兜底角色池`);
-                    }}
-                    className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
-                  >
-                    +通用兜底
-                  </button>
-                  <button
-                    onClick={() => {
-                      setMaleYoungPool((prev) => appendToCsv(prev, v.id));
-                      notify("info", `已加入男声兜底池`);
-                    }}
-                    className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
-                  >
-                    +男声池
-                  </button>
-                  <button
-                    onClick={() => {
-                      setFemaleYoungPool((prev) => appendToCsv(prev, v.id));
-                      notify("info", `已加入女声兜底池`);
-                    }}
-                    className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
-                  >
-                    +女声池
-                  </button>
-                </>
-              )}
+                ) : (
+                  <>
+                    <button
+                      onClick={() => {
+                        setNarratorVoiceId(v.id);
+                        notify("info", `已设为默认旁白「${v.title}」，点击“保存兜底池”生效`);
+                      }}
+                      className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
+                    >
+                      +旁白
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDefaultPool((prev) => appendToCsv(prev, v.id));
+                        notify("info", `已加入通用兜底角色池`);
+                      }}
+                      className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
+                    >
+                      +通用兜底
+                    </button>
+                    <button
+                      onClick={() => {
+                        setMaleYoungPool((prev) => appendToCsv(prev, v.id));
+                        notify("info", `已加入男声兜底池`);
+                      }}
+                      className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
+                    >
+                      +男声池
+                    </button>
+                    <button
+                      onClick={() => {
+                        setFemaleYoungPool((prev) => appendToCsv(prev, v.id));
+                        notify("info", `已加入女声兜底池`);
+                      }}
+                      className="rounded-lg border border-[var(--nv-border)] px-2 py-1 text-[11px] hover:border-[var(--nv-primary)]"
+                    >
+                      +女声池
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
@@ -324,29 +435,59 @@ export function RolesPage() {
             </div>
 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              <label className="space-y-1 text-xs">
-                <span className="font-semibold text-[var(--nv-primary)]">
-                  默认旁白音色（兼作最终兜底）
-                </span>
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--nv-primary)]">
+                    默认旁白音色（兼作最终兜底）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleAuditionPoolField("默认旁白音色", narratorVoiceId)}
+                    disabled={auditioningKey !== null}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--nv-border)] px-2 py-0.5 text-[11px] text-[var(--nv-primary)] hover:border-[var(--nv-primary)] disabled:opacity-50"
+                  >
+                    {auditioningKey === "pool:默认旁白音色" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    试听
+                  </button>
+                </div>
                 <input
                   value={narratorVoiceId}
                   onChange={(e) => setNarratorVoiceId(e.target.value)}
                   placeholder="32 位 reference_id 或 Fish 链接"
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                 />
-              </label>
+              </div>
 
-              <label className="space-y-1 text-xs">
-                <span className="font-semibold text-[var(--nv-primary)]">
-                  通用兜底角色音色（性别未知 / 未命中分池时使用）
-                </span>
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-[var(--nv-primary)]">
+                    通用兜底角色音色（性别未知 / 未命中分池时使用）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleAuditionPoolField("通用兜底角色音色", defaultPool)}
+                    disabled={auditioningKey !== null}
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--nv-border)] px-2 py-0.5 text-[11px] text-[var(--nv-primary)] hover:border-[var(--nv-primary)] disabled:opacity-50"
+                  >
+                    {auditioningKey === "pool:通用兜底角色音色" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3" />
+                    )}
+                    试听
+                  </button>
+                </div>
                 <input
                   value={defaultPool}
                   onChange={(e) => setDefaultPool(e.target.value)}
                   placeholder="多个 ID 用逗号分隔"
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                 />
-              </label>
+              </div>
 
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-[var(--nv-text-muted)]">青年男声兜底池</span>
@@ -435,11 +576,17 @@ export function RolesPage() {
               {chars.map((c) => {
                 const va = assignments[c.id];
                 const active = currentChar?.id === c.id;
+                const rowBusy = auditioningKey === `char:${c.id}`;
                 return (
-                  <button
+                  <div
                     key={c.id}
                     onClick={() => setSelectedId(c.id)}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") setSelectedId(c.id);
+                    }}
+                    className={`flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2.5 text-left transition ${
                       active
                         ? "bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
                         : "hover:bg-[var(--nv-canvas)]"
@@ -462,7 +609,23 @@ export function RolesPage() {
                           : "未绑定（自动走兜底音色池）"}
                       </div>
                     </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleAuditionCharRow(c);
+                      }}
+                      disabled={auditioningKey !== null}
+                      title={`试听角色「${c.name}」的当前配音`}
+                      className="shrink-0 rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] p-1.5 text-[var(--nv-text-muted)] transition hover:border-[var(--nv-primary)] hover:text-[var(--nv-primary)] disabled:opacity-40"
+                    >
+                      {rowBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-[var(--nv-primary)]" />
+                      ) : (
+                        <Play className="h-3 w-3" />
+                      )}
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -489,6 +652,19 @@ export function RolesPage() {
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
+                    <button
+                      onClick={handleAuditionCurrentChar}
+                      disabled={auditioningKey !== null}
+                      title="按当前填入的音色、语速和演绎基调即时合成试听（留空音色则试听兜底池匹配音色）"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--nv-primary-soft)] px-3.5 py-2 text-xs font-medium text-[var(--nv-primary)] transition hover:bg-[var(--nv-primary)] hover:text-white disabled:opacity-50"
+                    >
+                      {auditioningKey === `char:${currentChar.id}` ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5" />
+                      )}
+                      {auditioningKey === `char:${currentChar.id}` ? "合成试听中..." : "试听角色"}
+                    </button>
                     <button
                       onClick={() => setViewTab("pool")}
                       className="rounded-xl border border-[var(--nv-border)] px-3 py-2 text-xs font-medium text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)] hover:text-[var(--nv-primary)]"

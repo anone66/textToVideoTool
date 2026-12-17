@@ -222,6 +222,47 @@ fn parse_age_group(val: &str) -> AgeGroup {
     }
 }
 
+fn extract_paragraph_key(segment_id: &str) -> Option<&str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"-(p\d+)-").unwrap());
+    re.captures(segment_id)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+fn parse_pause_ms_value(item: &Value) -> Option<i32> {
+    let v = item.get("pause_after_ms")?;
+    let raw = if let Some(i) = v.as_i64() {
+        i
+    } else if let Some(f) = v.as_f64() {
+        f.round() as i64
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<i64>().ok()?
+    } else {
+        return None;
+    };
+    if raw < 0 {
+        return None;
+    }
+    Some((raw as i32).clamp(0, 2500))
+}
+
+/// 将单批次 LLM 返回的 pause_after_ms 应用到目标片段：
+/// - 只要该批次中模型为至少一个片段给出了 > 0 的停顿值，即认定模型已启用动态节奏控制，
+///   直接信任模型输出的停顿（包含刻意给出的 0ms 紧促衔接与较短停顿），不再被固定下限强制拉高；
+/// - 若模型在整批中完全遗漏或全部填 0，则安全回退到预切分器的启发式默认停顿。
+pub(crate) fn apply_model_pause_ms(
+    target: &mut Segment,
+    item: &Value,
+    batch_has_explicit_pauses: bool,
+) {
+    if let Some(ms) = parse_pause_ms_value(item) {
+        if ms > 0 || batch_has_explicit_pauses {
+            target.pause_after_ms = ms;
+        }
+    }
+}
+
 fn format_role_bible(characters: &[Character]) -> String {
     let mut sorted = characters.to_vec();
     sorted.sort_by(|a, b| (!a.is_special, &a.id).cmp(&(!b.is_special, &b.id)));
@@ -582,6 +623,22 @@ impl NovelAnnotator {
             prev_lines.join("\n")
         });
 
+        // 预先标记哪些片段位于自然段末尾，供 LLM 结合段落结构决定自然停顿节奏
+        let mut para_end_ids: HashSet<String> = HashSet::new();
+        for (i, seg) in segments.iter().enumerate() {
+            if matches!(seg.seg_type, SegmentType::SceneBreak | SegmentType::Title) {
+                continue;
+            }
+            let cur_pk = extract_paragraph_key(&seg.id);
+            let next_pk = segments
+                .get(i + 1)
+                .and_then(|n| extract_paragraph_key(&n.id));
+            if cur_pk.is_none() || cur_pk != next_pk {
+                para_end_ids.insert(seg.id.clone());
+            }
+        }
+        let para_end_ids = Arc::new(para_end_ids);
+
         let mut handles = Vec::with_capacity(total_batches);
         for (idx0, (batch, before_ctx, after_ctx)) in batch_specs.iter().cloned().enumerate() {
             let b_idx = idx0 + 1;
@@ -590,6 +647,7 @@ impl NovelAnnotator {
             let sys_p = Arc::clone(&system_prompt);
             let rb = Arc::clone(&role_bible);
             let prev_ctx = Arc::clone(&prev_context);
+            let para_ends = Arc::clone(&para_end_ids);
             let catalog = self.catalog.clone();
             let max_tags = self.settings.max_tags_per_segment;
             let ch_id = chapter.id.clone();
@@ -619,7 +677,14 @@ impl NovelAnnotator {
                     }
                     let input_payload: Vec<Value> = pending
                         .iter()
-                        .map(|s| json!({"id": s.id, "type": s.seg_type.as_str(), "text": s.raw_text}))
+                        .map(|s| {
+                            json!({
+                                "id": s.id,
+                                "type": s.seg_type.as_str(),
+                                "para_end": para_ends.contains(&s.id),
+                                "text": s.raw_text
+                            })
+                        })
                         .collect();
 
                     let mut user_parts = vec![
@@ -783,6 +848,9 @@ impl NovelAnnotator {
             if !b_sum.is_empty() {
                 summary_parts.push(b_sum);
             }
+            let batch_has_explicit_pauses = result_map
+                .values()
+                .any(|(item, _, _, _)| parse_pause_ms_value(item).is_some_and(|ms| ms > 0));
             for seg in batch {
                 let Some(target) = seg_map.get_mut(&seg.id) else {
                     continue;
@@ -915,19 +983,7 @@ impl NovelAnnotator {
                     .unwrap_or(0.9)
                     .clamp(0.0, 1.0);
 
-                if let Some(raw_pause) = item.get("pause_after_ms").and_then(Value::as_i64) {
-                    if raw_pause > 0 {
-                        let floor = target.pause_after_ms.max(0);
-                        let min_allowed = if floor >= 550 {
-                            floor
-                        } else if floor >= 320 {
-                            320.max((floor as f64 * 0.9) as i32)
-                        } else {
-                            180.max((floor as f64 * 0.85) as i32)
-                        };
-                        target.pause_after_ms = (raw_pause as i32).clamp(min_allowed, 3000);
-                    }
-                }
+                apply_model_pause_ms(target, item, batch_has_explicit_pauses);
             }
         }
 
@@ -985,5 +1041,28 @@ mod tests {
             validate_verbatim("轻声说道", "[unknown_tag] 轻声说道", &cat, 3);
         assert_eq!(st3, ValidationState::Repaired);
         assert_eq!(cleaned3.trim(), "轻声说道");
+    }
+
+    #[test]
+    fn model_pause_ms_is_respected_without_fixed_floor_override() {
+        let mut seg = Segment {
+            pause_after_ms: 600,
+            ..Default::default()
+        };
+        // 模型主动决定较短紧促停顿 140ms，不应被 600ms 段落默认值强制拉高
+        apply_model_pause_ms(&mut seg, &json!({"pause_after_ms": 140}), true);
+        assert_eq!(seg.pause_after_ms, 140);
+
+        // 批次有动态停顿时，单句刻意给 0ms 抢话也应保留 0ms
+        apply_model_pause_ms(&mut seg, &json!({"pause_after_ms": 0}), true);
+        assert_eq!(seg.pause_after_ms, 0);
+
+        // 若弱模型整批全部填 0（未启用动态停顿），保留预切分默认停顿作为安全兜底
+        let mut fallback_seg = Segment {
+            pause_after_ms: 350,
+            ..Default::default()
+        };
+        apply_model_pause_ms(&mut fallback_seg, &json!({"pause_after_ms": 0}), false);
+        assert_eq!(fallback_seg.pause_after_ms, 350);
     }
 }

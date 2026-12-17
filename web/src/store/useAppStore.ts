@@ -51,6 +51,7 @@ interface AppStoreState {
 
   playlist: PlaylistItem[];
   currentTrackIndex: number;
+  playTrigger: number;
   loopMode: "list" | "single";
   playbackRate: number;
 
@@ -122,6 +123,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   playlist: [],
   currentTrackIndex: -1,
+  playTrigger: 0,
   loopMode: "list",
   playbackRate: 1.0,
 
@@ -272,12 +274,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   setPipelineRunning: (pipelineRunning) => set({ pipelineRunning }),
 
-  playSingle: (item) => set({ playlist: [item], currentTrackIndex: 0 }),
+  playSingle: (item) =>
+    set((s) => ({ playlist: [item], currentTrackIndex: 0, playTrigger: s.playTrigger + 1 })),
   playPlaylist: (items, startIndex = 0) => {
     if (items.length === 0) return;
-    set({ playlist: items, currentTrackIndex: Math.max(0, Math.min(startIndex, items.length - 1)) });
+    set((s) => ({
+      playlist: items,
+      currentTrackIndex: Math.max(0, Math.min(startIndex, items.length - 1)),
+      playTrigger: s.playTrigger + 1,
+    }));
   },
-  setCurrentTrackIndex: (idx) => set({ currentTrackIndex: idx }),
+  setCurrentTrackIndex: (idx) =>
+    set((s) => ({ currentTrackIndex: idx, playTrigger: s.playTrigger + 1 })),
   toggleLoopMode: () =>
     set((s) => ({ loopMode: s.loopMode === "list" ? "single" : "list" })),
   setPlaybackRate: (playbackRate) => set({ playbackRate }),

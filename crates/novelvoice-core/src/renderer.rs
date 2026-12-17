@@ -25,11 +25,6 @@ fn para_key_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"-(p\d+)-").unwrap())
 }
 
-fn strong_end_punct_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[。！？!?…；;][”’」』》）\]】]*$").unwrap())
-}
-
 pub fn extract_paragraph_key(segment_id: &str) -> Option<String> {
     para_key_re()
         .captures(segment_id)
@@ -400,15 +395,13 @@ pub fn render_merged_segments_for_fish(
 
         if !pieces.is_empty() {
             let prev_seg = &segments[idx - 1];
-            let prev_pk = extract_paragraph_key(&prev_seg.id);
-            let cur_pk = extract_paragraph_key(&seg.id);
-            let cross_para =
-                (prev_pk.is_some() && cur_pk.is_some() && prev_pk != cur_pk)
-                    || prev_seg.pause_after_ms >= 500;
-            if cross_para {
+            let prev_pause = prev_seg.pause_after_ms;
+            if prev_pause >= 500 {
                 pieces.push("\n[long-break]\n".to_string());
-            } else if strong_end_punct_re().is_match(prev_seg.raw_text.trim()) {
+            } else if prev_pause >= 220 {
                 pieces.push(" [break] ".to_string());
+            } else {
+                pieces.push(" ".to_string());
             }
         }
         pieces.push(seg_text);

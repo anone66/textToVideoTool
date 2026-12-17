@@ -126,6 +126,10 @@ impl PortablePaths {
         self.data_dir.join("logs")
     }
 
+    pub fn voice_samples_dir(&self) -> PathBuf {
+        self.data_dir.join("cache").join("voice_samples")
+    }
+
     pub fn projects_dir(&self) -> PathBuf {
         self.data_dir.join("projects")
     }

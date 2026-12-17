@@ -7,6 +7,8 @@ use novelvoice_infra::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -563,9 +565,12 @@ impl FishAudioClient {
                 let sample_audio_url = it
                     .get("samples")
                     .and_then(Value::as_array)
-                    .and_then(|s| s.first())
-                    .and_then(|s| s.get("audio"))
-                    .and_then(Value::as_str)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.get("audio").and_then(Value::as_str))
+                            .map(str::trim)
+                            .find(|u| !u.is_empty())
+                    })
                     .unwrap_or("")
                     .to_string();
                 Some(FishVoiceModel {
@@ -607,6 +612,99 @@ impl FishAudioClient {
                 })
             })
             .collect())
+    }
+
+    /// 通过当前配置的 Fish 代理下载音色官方示例音频到本地缓存文件（不消耗 TTS 额度）。
+    pub async fn download_sample_audio(
+        &self,
+        sample_url: &str,
+        dest_path: &Path,
+    ) -> Result<PathBuf, FishError> {
+        let raw_url = sample_url.trim();
+        if raw_url.is_empty() {
+            return Err(FishError::new(
+                "该音色未提供官方示例音频链接，请改用「台词试听」",
+                Some(400),
+                FishErrorKind::BadRequest,
+            ));
+        }
+        if dest_path.is_file()
+            && fs::metadata(dest_path)
+                .map(|m| m.len() > 200)
+                .unwrap_or(false)
+        {
+            return Ok(dest_path.to_path_buf());
+        }
+
+        let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url.to_string()
+        } else {
+            format!(
+                "{}/{}",
+                self.settings.base_url.trim_end_matches('/'),
+                raw_url.trim_start_matches('/')
+            )
+        };
+
+        let _ = self.refresh_proxy_client();
+        let client = self.bundle.read().client.clone();
+        let resp = client.get(&url).send().await.map_err(|e| {
+            FishError::new(
+                format!("下载官方示例音频失败：{e}"),
+                None,
+                FishErrorKind::Network,
+            )
+        })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(FishError::new(
+                format!("官方示例音频无法下载（HTTP {status}），请改用「台词试听」"),
+                Some(status),
+                FishErrorKind::Server,
+            ));
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            FishError::new(
+                format!("读取官方示例音频失败：{e}"),
+                Some(status),
+                FishErrorKind::Network,
+            )
+        })?;
+        if bytes.len() < 128 {
+            return Err(FishError::new(
+                "官方示例音频内容为空或损坏，请改用「台词试听」",
+                Some(status),
+                FishErrorKind::Server,
+            ));
+        }
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                FishError::new(
+                    format!("创建试听缓存目录失败：{e}"),
+                    None,
+                    FishErrorKind::Server,
+                )
+            })?;
+        }
+        let tmp = dest_path.with_extension("tmp");
+        fs::write(&tmp, &bytes).map_err(|e| {
+            FishError::new(
+                format!("写入试听缓存失败：{e}"),
+                None,
+                FishErrorKind::Server,
+            )
+        })?;
+        if dest_path.exists() {
+            let _ = fs::remove_file(dest_path);
+        }
+        fs::rename(&tmp, dest_path).map_err(|e| {
+            FishError::new(
+                format!("保存试听缓存失败：{e}"),
+                None,
+                FishErrorKind::Server,
+            )
+        })?;
+        Ok(dest_path.to_path_buf())
     }
 
     pub async fn test_connection(&self) -> Result<(bool, String), FishError> {

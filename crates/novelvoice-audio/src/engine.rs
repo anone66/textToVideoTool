@@ -80,15 +80,29 @@ fn resolve_effective_pause_ms(
     next_seg: Option<&Segment>,
     export_settings: &AudioExportSettings,
 ) -> i32 {
-    let base = seg.pause_after_ms.max(0);
     if seg.seg_type == SegmentType::SceneBreak {
-        return base.max(export_settings.pause_scene_break_ms);
+        return if seg.pause_after_ms > 0 {
+            seg.pause_after_ms.clamp(0, 3000)
+        } else {
+            export_settings.pause_scene_break_ms.clamp(0, 3000)
+        };
     }
     if seg.seg_type == SegmentType::Title {
-        return base.max(export_settings.pause_paragraph_ms);
+        return if seg.pause_after_ms > 0 {
+            seg.pause_after_ms.clamp(0, 3000)
+        } else {
+            export_settings.pause_paragraph_ms.clamp(0, 3000)
+        };
     }
+
+    // 优先完全尊重模型动态标注或用户审校设置的 pause_after_ms（含 0ms 无缝衔接与紧促短停顿），
+    // 仅当未赋值（< 0）时回退到全局兜底规则。
+    if seg.pause_after_ms >= 0 {
+        return seg.pause_after_ms.clamp(0, 3000);
+    }
+
     let Some(next) = next_seg else {
-        return base;
+        return export_settings.pause_paragraph_ms.max(0);
     };
 
     let cur_pk = extract_paragraph_key(&seg.id);
@@ -96,24 +110,23 @@ fn resolve_effective_pause_ms(
     let has_para_meta = cur_pk.is_some() && next_pk.is_some();
 
     if has_para_meta && cur_pk != next_pk {
-        return base.max(export_settings.pause_paragraph_ms);
+        return export_settings.pause_paragraph_ms.max(0);
     }
 
     let speaker_changed = seg.speaker_id != next.speaker_id || seg.seg_type != next.seg_type;
     if speaker_changed {
         let raw_stripped = seg.raw_text.trim();
         if seg.seg_type == SegmentType::Narration && leadin_colon_re().is_match(raw_stripped) {
-            let leadin_floor = 240.max((export_settings.pause_speaker_switch_ms as f64 * 0.65) as i32);
-            return base.max(leadin_floor);
+            return 240.max((export_settings.pause_speaker_switch_ms as f64 * 0.65) as i32);
         }
-        return base.max(export_settings.pause_speaker_switch_ms);
+        return export_settings.pause_speaker_switch_ms.max(0);
     }
 
     if has_para_meta && strong_end_punct_re().is_match(seg.raw_text.trim()) {
-        return base.max(export_settings.pause_sentence_ms);
+        return export_settings.pause_sentence_ms.max(0);
     }
 
-    base
+    export_settings.pause_sentence_ms.max(0)
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +240,7 @@ impl AudioEngine {
             let next_seg = segments.get(idx + 1);
             let eff_pause = resolve_effective_pause_ms(seg, next_seg, export_settings);
             if eff_pause > 0 && !next_is_same_group {
-                timeline.push(TimelineItem::SilenceMs(eff_pause.max(50) as u32));
+                timeline.push(TimelineItem::SilenceMs(eff_pause as u32));
             }
             if !next_is_same_group {
                 active_merged_leader.clear();
@@ -433,4 +446,44 @@ pub fn batch_export_chapters_structured(
     }
 
     Ok((project_dir, exported))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_pause_respects_dynamic_model_values() {
+        let cfg = AudioExportSettings {
+            pause_sentence_ms: 250,
+            pause_speaker_switch_ms: 350,
+            pause_paragraph_ms: 600,
+            pause_scene_break_ms: 1500,
+            ..Default::default()
+        };
+        let seg_tight = Segment {
+            id: "c1-p001-s01".to_string(),
+            seg_type: SegmentType::Dialogue,
+            speaker_id: "char_a".to_string(),
+            raw_text: "闭嘴！".to_string(),
+            pause_after_ms: 110,
+            ..Default::default()
+        };
+        let next_para = Segment {
+            id: "c1-p002-s01".to_string(),
+            seg_type: SegmentType::Dialogue,
+            speaker_id: "char_b".to_string(),
+            raw_text: "你敢再说一遍？".to_string(),
+            pause_after_ms: 820,
+            ..Default::default()
+        };
+        // 即使跨段且换人，也应保留模型给出的 110ms 紧促抢话，而不是强行拉高到 600ms
+        assert_eq!(resolve_effective_pause_ms(&seg_tight, Some(&next_para), &cfg), 110);
+        // 长留白同样精确保留
+        assert_eq!(resolve_effective_pause_ms(&next_para, None, &cfg), 820);
+        // 0ms 紧贴衔接不被覆盖
+        let mut seg_zero = seg_tight.clone();
+        seg_zero.pause_after_ms = 0;
+        assert_eq!(resolve_effective_pause_ms(&seg_zero, Some(&next_para), &cfg), 0);
+    }
 }

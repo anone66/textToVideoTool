@@ -422,6 +422,259 @@ async fn search_fish_voices(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AuditionVoicePayload {
+    /// "sample" 下载官方示例音频；"tts" 使用 Fish TTS 实时合成试听
+    pub mode: String,
+    pub character_id: Option<String>,
+    pub reference_id: Option<String>,
+    pub sample_url: Option<String>,
+    pub text: Option<String>,
+    pub speed: Option<f64>,
+    pub direction: Option<String>,
+    pub voice_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditionVoiceResult {
+    pub path: String,
+    pub title: String,
+    pub subtitle: String,
+    pub reference_id: String,
+    pub from_fallback_pool: bool,
+}
+
+#[tauri::command]
+async fn audition_voice(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    payload: AuditionVoicePayload,
+) -> Result<AuditionVoiceResult, String> {
+    let cfg = state.config.lock().clone();
+    let api_key = state.secrets.lock().get(&cfg.fish.secret_key_name);
+    let app_for_fish = app.clone();
+    let state_for_fish = Arc::clone(state.inner());
+    let client = FishAudioClient::new(
+        api_key,
+        cfg.fish.clone(),
+        state.catalog.clone(),
+        cfg.proxy.clone(),
+        None,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_for_fish.fish_traces.lock();
+                if traces.len() >= 200 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_for_fish.emit("fish:trace", &ev);
+        })),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let samples_dir = state.paths.voice_samples_dir();
+    let mode = payload.mode.trim().to_ascii_lowercase();
+
+    if mode == "sample" {
+        let sample_url = payload.sample_url.unwrap_or_default();
+        let ref_id = extract_reference_id(payload.reference_id.as_deref().unwrap_or(""));
+        let safe_id: String = ref_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let file_stem = if safe_id.is_empty() {
+            format!(
+                "sample_{:x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            )
+        } else {
+            format!("sample_{safe_id}")
+        };
+        let lower_url = sample_url.to_ascii_lowercase();
+        let ext = if lower_url.contains(".wav") {
+            "wav"
+        } else if lower_url.contains(".ogg") {
+            "ogg"
+        } else if lower_url.contains(".m4a") {
+            "m4a"
+        } else {
+            "mp3"
+        };
+        let dest = samples_dir.join(format!("{file_stem}.{ext}"));
+        let saved = client
+            .download_sample_audio(&sample_url, &dest)
+            .await
+            .map_err(|e| e.to_string())?;
+        let title = payload
+            .voice_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if ref_id.is_empty() {
+                    "Fish 官方音色".to_string()
+                } else {
+                    let prefix: String = ref_id.chars().take(10).collect();
+                    format!("音色 {prefix}")
+                }
+            });
+        return Ok(AuditionVoiceResult {
+            path: saved.to_string_lossy().to_string(),
+            title,
+            subtitle: "Fish 官方示例（本地代理缓存）".to_string(),
+            reference_id: ref_id,
+            from_fallback_pool: false,
+        });
+    }
+
+    // TTS 实时合成试听：支持「当前角色试听（含兜底池解析）」与「音色市场/兜底池任意 ID 试听」
+    let mut ref_id = extract_reference_id(payload.reference_id.as_deref().unwrap_or(""));
+    let mut speed = payload.speed.unwrap_or(1.0).clamp(0.5, 2.0);
+    let mut direction = payload.direction.unwrap_or_default().trim().to_string();
+    let mut display_name = payload.voice_name.unwrap_or_default().trim().to_string();
+    let mut from_fallback_pool = false;
+    let mut model = cfg.fish.model.clone();
+    let mut default_text = "夜色深沉，微风拂过青石板路，远处的灯火在雨幕中轻轻摇曳。".to_string();
+
+    if let Ok((book, repo)) = state.open_active_repo() {
+        if !book.fish_model.is_empty() {
+            model = book.fish_model.clone();
+        }
+        if let Some(cid) = payload
+            .character_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let chars = repo.list_characters().map_err(|e| e.to_string())?;
+            let assignments = repo.list_voice_assignments().map_err(|e| e.to_string())?;
+            if let Some(ch) = chars.iter().find(|c| c.id == cid) {
+                if display_name.is_empty() {
+                    display_name = ch.name.clone();
+                }
+                if ch.id != "narrator" {
+                    default_text = format!(
+                        "你好，我是{}，这是当前的配音试听效果，听听语速和语气是否合适。",
+                        ch.name
+                    );
+                }
+                let saved_va = assignments.get(&ch.id);
+                if payload.speed.is_none() {
+                    if let Some(va) = saved_va {
+                        speed = va.speed.clamp(0.5, 2.0);
+                    }
+                }
+                if direction.is_empty() {
+                    if let Some(va) = saved_va {
+                        direction = va.default_direction.trim().to_string();
+                    }
+                }
+                if ref_id.is_empty() {
+                    let resolved = resolve_voice_for_character(ch, &assignments, &cfg.voice_pool);
+                    ref_id = resolved.reference_id;
+                    from_fallback_pool = resolved.is_auto_assigned
+                        || saved_va.is_none_or(|a| a.reference_id.trim().is_empty());
+                }
+            }
+        }
+        drop(repo);
+    }
+
+    let raw_text = payload
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or(default_text);
+
+    let clean_dir = direction.replace(['[', ']'], "");
+    let tts_text = if clean_dir.trim().is_empty() {
+        raw_text
+    } else {
+        format!("[{}] {raw_text}", clean_dir.trim())
+    };
+
+    let safe_latency = client.resolve_safe_latency(&model, &cfg.fish.latency);
+    let cache_key = compute_clip_cache_key(&ClipCacheKeyInput {
+        rendered_text: &tts_text,
+        reference_id: &ref_id,
+        fish_model: &model,
+        speed,
+        volume_db: 0.0,
+        latency: &safe_latency,
+        normalize: cfg.fish.normalize,
+        audio_format: &cfg.fish.format,
+        mp3_bitrate: cfg.fish.mp3_bitrate,
+        sample_rate: cfg.fish.sample_rate,
+        dict_hash: "",
+        temperature: Some(cfg.fish.temperature),
+        top_p: Some(cfg.fish.top_p),
+    });
+
+    let cache = ClipCache::open(samples_dir);
+    let saved_path = if let Some(hit) = cache.get(&cache_key, &cfg.fish.format) {
+        hit
+    } else {
+        let bytes = client
+            .synthesize(&SynthesizeRequest {
+                text: tts_text,
+                reference_id: ref_id.clone(),
+                model_id: Some(model.clone()),
+                speed,
+                step_label: format!(
+                    "角色试听 · {}",
+                    if display_name.is_empty() {
+                        "音色预览"
+                    } else {
+                        display_name.as_str()
+                    }
+                ),
+                attempt: 1,
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        cache
+            .put_bytes(&cache_key, &bytes, &cfg.fish.format)
+            .map_err(|e| e.to_string())?
+    };
+
+    let title = if display_name.is_empty() {
+        if ref_id.is_empty() {
+            "默认音色试听".to_string()
+        } else {
+            let prefix: String = ref_id.chars().take(10).collect();
+            format!("音色 {prefix}")
+        }
+    } else {
+        display_name
+    };
+    let short_ref = if ref_id.is_empty() {
+        "默认声线".to_string()
+    } else {
+        let prefix: String = ref_id.chars().take(8).collect();
+        format!("{prefix}…")
+    };
+    let subtitle = if from_fallback_pool {
+        format!("兜底音色池试听 ({short_ref}) · {model}")
+    } else {
+        format!("台词合成试听 ({short_ref}) · {model}")
+    };
+
+    Ok(AuditionVoiceResult {
+        path: saved_path.to_string_lossy().to_string(),
+        title,
+        subtitle,
+        reference_id: ref_id,
+        from_fallback_pool,
+    })
+}
+
 #[tauri::command]
 fn save_voice_bookmarks(
     state: State<'_, Arc<AppState>>,
@@ -947,6 +1200,7 @@ pub fn run() {
             merge_characters,
             save_voice_assignment,
             search_fish_voices,
+            audition_voice,
             save_voice_bookmarks,
             get_chapter_review_data,
             update_segment,

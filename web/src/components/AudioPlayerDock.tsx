@@ -26,12 +26,14 @@ export function AudioPlayerDock() {
   const {
     playlist,
     currentTrackIndex,
+    playTrigger,
     loopMode,
     playbackRate,
     setCurrentTrackIndex,
     toggleLoopMode,
     setPlaybackRate,
     closePlayer,
+    notify,
   } = useAppStore();
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -46,13 +48,22 @@ export function AudioPlayerDock() {
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !src) return;
+    el.pause();
     el.src = src;
+    el.currentTime = 0;
     el.playbackRate = playbackRate;
     el.volume = volume;
+    el.load();
     el.play()
       .then(() => setPlaying(true))
-      .catch(() => setPlaying(false));
-  }, [src, currentTrackIndex]);
+      .catch((err) => {
+        setPlaying(false);
+        if (err && typeof err === "object" && "name" in err && err.name === "AbortError") {
+          return;
+        }
+        notify("warning", `音频未能自动播放，请点击底部播放按钮重试：${String(err)}`);
+      });
+  }, [src, currentTrackIndex, playTrigger]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -115,6 +126,10 @@ export function AudioPlayerDock() {
         onEnded={handleEnded}
         onPause={() => setPlaying(false)}
         onPlay={() => setPlaying(true)}
+        onError={() => {
+          setPlaying(false);
+          notify("error", `音频加载失败（${track.title}），请确认文件存在或网络/代理正常`);
+        }}
       />
       <div className="flex items-center gap-4">
         <div className="flex min-w-0 w-60 items-center gap-3">

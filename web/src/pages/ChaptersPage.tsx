@@ -1,13 +1,15 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   CheckSquare,
   Download,
   FileEdit,
+  ListChecks,
   Play,
   RefreshCw,
   RotateCcw,
   Sparkles,
   Square,
+  X,
 } from "lucide-react";
 import { api, pickDirectory } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
@@ -41,7 +43,10 @@ export function ChaptersPage() {
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [filterStatus, setFilterStatus] = useState<string>("all");
+  const [rangeStart, setRangeStart] = useState<string>("");
+  const [rangeEnd, setRangeEnd] = useState<string>("");
   const [busy, setBusy] = useState(false);
+  const lastClickedIdxRef = useRef<number | null>(null);
 
   const chapters = activeProject?.chapters ?? [];
   const filtered = useMemo(() => {
@@ -55,6 +60,10 @@ export function ChaptersPage() {
     });
   }, [chapters, searchQuery, filterStatus]);
 
+  const minChapterIndex = filtered.length > 0 ? filtered[0].chapter_index : 1;
+  const maxChapterIndex =
+    filtered.length > 0 ? filtered[filtered.length - 1].chapter_index : 1;
+
   if (!activeProject) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-[var(--nv-text-muted)]">
@@ -63,13 +72,26 @@ export function ChaptersPage() {
     );
   }
 
-  const toggleOne = (id: string) => {
+  const toggleOne = (id: string, rowIdx: number, shiftKey: boolean) => {
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      const willSelect = !next.has(id);
+      if (shiftKey && lastClickedIdxRef.current !== null) {
+        const lo = Math.min(lastClickedIdxRef.current, rowIdx);
+        const hi = Math.max(lastClickedIdxRef.current, rowIdx);
+        for (let i = lo; i <= hi; i++) {
+          const item = filtered[i];
+          if (!item) continue;
+          if (willSelect) next.add(item.id);
+          else next.delete(item.id);
+        }
+      } else {
+        if (willSelect) next.add(id);
+        else next.delete(id);
+      }
       return next;
     });
+    lastClickedIdxRef.current = rowIdx;
   };
 
   const toggleAll = () => {
@@ -78,6 +100,50 @@ export function ChaptersPage() {
     } else {
       setSelected(new Set(filtered.map((c) => c.id)));
     }
+  };
+
+  const applyRangeSelection = (mode: "add" | "replace" | "remove") => {
+    if (filtered.length === 0) {
+      notify("warning", "当前列表没有可勾选的章节");
+      return;
+    }
+    const startRaw = rangeStart.trim() === "" ? minChapterIndex : Number(rangeStart);
+    const endRaw = rangeEnd.trim() === "" ? maxChapterIndex : Number(rangeEnd);
+    if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) {
+      notify("warning", "请输入有效的起始和结束章节序号（例如 1 到 20）");
+      return;
+    }
+    const lo = Math.min(Math.floor(startRaw), Math.floor(endRaw));
+    const hi = Math.max(Math.floor(startRaw), Math.floor(endRaw));
+    const matched = filtered.filter((c) => c.chapter_index >= lo && c.chapter_index <= hi);
+    if (matched.length === 0) {
+      notify("warning", `当前筛选条件下没有序号在 #${lo} ~ #${hi} 范围内的章节`);
+      return;
+    }
+    setSelected((prev) => {
+      const next = mode === "replace" ? new Set<string>() : new Set(prev);
+      for (const ch of matched) {
+        if (mode === "remove") next.delete(ch.id);
+        else next.add(ch.id);
+      }
+      return next;
+    });
+    const verb = mode === "remove" ? "已取消勾选" : mode === "replace" ? "已仅勾选" : "已勾选";
+    notify("success", `${verb}第 #${lo} ~ #${hi} 章（命中 ${matched.length} 章）`);
+  };
+
+  const selectPendingBatch = (limit: number) => {
+    const pending = filtered.filter((c) => c.status !== "done").slice(0, limit);
+    if (pending.length === 0) {
+      notify("info", "当前列表中的章节已全部完成");
+      return;
+    }
+    setSelected(new Set(pending.map((c) => c.id)));
+    const first = pending[0].chapter_index;
+    const last = pending[pending.length - 1].chapter_index;
+    setRangeStart(String(first));
+    setRangeEnd(String(last));
+    notify("success", `已勾选未完成的 ${pending.length} 章（#${first} ~ #${last}）`);
   };
 
   const runSelected = async (mode: WorkflowMode, forceReannotate = false) => {
@@ -215,6 +281,89 @@ export function ChaptersPage() {
         </div>
       </div>
 
+      {/* 章节范围快速勾选条 */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--nv-border)] bg-[var(--nv-canvas)]/60 px-6 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 font-medium text-[var(--nv-text-muted)]">
+            <ListChecks className="h-3.5 w-3.5 text-[var(--nv-primary)]" />
+            范围勾选：
+          </span>
+          <input
+            type="number"
+            min={minChapterIndex}
+            max={maxChapterIndex}
+            value={rangeStart}
+            onChange={(e) => setRangeStart(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && applyRangeSelection("replace")}
+            placeholder={`起始 #${minChapterIndex}`}
+            className="w-24 rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1 text-xs tabular-nums outline-none focus:border-[var(--nv-primary)]"
+          />
+          <span className="text-[var(--nv-text-muted)]">至</span>
+          <input
+            type="number"
+            min={minChapterIndex}
+            max={maxChapterIndex}
+            value={rangeEnd}
+            onChange={(e) => setRangeEnd(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && applyRangeSelection("replace")}
+            placeholder={`结束 #${maxChapterIndex}`}
+            className="w-24 rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1 text-xs tabular-nums outline-none focus:border-[var(--nv-primary)]"
+          />
+          <button
+            onClick={() => applyRangeSelection("replace")}
+            className="rounded-lg bg-[var(--nv-primary-soft)] px-2.5 py-1 font-medium text-[var(--nv-primary)] transition hover:bg-[var(--nv-primary)] hover:text-white"
+            title="清空原选区并勾选该范围章节"
+          >
+            勾选范围
+          </button>
+          <button
+            onClick={() => applyRangeSelection("add")}
+            className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1 font-medium text-[var(--nv-text)] transition hover:border-[var(--nv-primary)] hover:text-[var(--nv-primary)]"
+            title="保留已选章节并追加该范围"
+          >
+            +追加范围
+          </button>
+          <button
+            onClick={() => applyRangeSelection("remove")}
+            className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1 text-[var(--nv-text-muted)] transition hover:border-[var(--nv-warning)] hover:text-[var(--nv-warning)]"
+            title="从已选中移除该范围"
+          >
+            取消范围
+          </button>
+
+          <span className="mx-1 h-3.5 w-px bg-[var(--nv-border)]" />
+
+          <button
+            onClick={() => selectPendingBatch(10)}
+            className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2 py-1 text-[11px] text-[var(--nv-text-muted)] transition hover:border-[var(--nv-primary)] hover:text-[var(--nv-primary)]"
+          >
+            未完成前 10 章
+          </button>
+          <button
+            onClick={() => selectPendingBatch(50)}
+            className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2 py-1 text-[11px] text-[var(--nv-text-muted)] transition hover:border-[var(--nv-primary)] hover:text-[var(--nv-primary)]"
+          >
+            未完成前 50 章
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-[var(--nv-text-muted)]">
+          <span>
+            已选 <strong className="text-[var(--nv-primary)]">{selected.size}</strong> /{" "}
+            {filtered.length} 章 · 支持 Shift+点击连选
+          </span>
+          {selected.size > 0 && (
+            <button
+              onClick={() => setSelected(new Set())}
+              className="inline-flex items-center gap-0.5 rounded-md border border-[var(--nv-border)] px-1.5 py-0.5 text-[11px] hover:text-[var(--nv-text)]"
+            >
+              <X className="h-3 w-3" />
+              清空
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* 表头 */}
       <div className="grid grid-cols-[44px_76px_1fr_92px_100px_148px] items-center border-b border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-6 py-2.5 text-xs font-medium text-[var(--nv-text-muted)]">
         <button onClick={toggleAll} className="flex items-center justify-center">
@@ -233,7 +382,7 @@ export function ChaptersPage() {
 
       {/* 列表体 */}
       <div className="flex-1 overflow-y-auto divide-y divide-[var(--nv-border)]">
-        {filtered.map((ch) => {
+        {filtered.map((ch, rowIdx) => {
           const isSel = selected.has(ch.id);
           const meta = STATUS_META[ch.status] ?? STATUS_META.raw;
           return (
@@ -243,7 +392,11 @@ export function ChaptersPage() {
                 isSel ? "bg-[var(--nv-primary-soft)]/35" : ""
               }`}
             >
-              <button onClick={() => toggleOne(ch.id)} className="flex items-center justify-center">
+              <button
+                onClick={(e) => toggleOne(ch.id, rowIdx, e.shiftKey)}
+                title="点击勾选，按住 Shift 点击可连续范围勾选"
+                className="flex items-center justify-center"
+              >
                 {isSel ? (
                   <CheckSquare className="h-4 w-4 text-[var(--nv-primary)]" />
                 ) : (

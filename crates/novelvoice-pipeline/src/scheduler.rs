@@ -195,7 +195,7 @@ impl SynthesisScheduler {
 
                     let basic_ok = !matches!(prev_seg.seg_type, SegmentType::Title | SegmentType::SceneBreak)
                         && !matches!(seg.seg_type, SegmentType::Title | SegmentType::SceneBreak)
-                        && prev_seg.pause_after_ms < 1000
+                        && prev_seg.pause_after_ms < 750
                         && same_voice
                         && (seg.sfx_before.is_empty() || !valid_sfx.contains(&seg.sfx_before))
                         && (prev_seg.emotion.trim().is_empty()
