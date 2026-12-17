@@ -279,16 +279,17 @@ class FishSettings(BaseModel):
 class AudioExportSettings(BaseModel):
     format: Literal["mp3", "wav", "opus"] = "mp3"
     mp3_bitrate_kbps: int = 192
-    pause_sentence_ms: int = 250
-    pause_speaker_switch_ms: int = 350
-    pause_paragraph_ms: int = 600
+    pause_sentence_ms: int = 350
+    pause_speaker_switch_ms: int = 480
+    pause_paragraph_ms: int = 750
     pause_scene_break_ms: int = 1500
     pause_chapter_head_ms: int = 1000
     pause_chapter_tail_ms: int = 1000
     filename_template: str = "{index:03d}_{title}.mp3"
     normalize_loudness: bool = False
     trim_clip_silence: bool = True
-    smooth_fade_ms: int = 12
+    level_clip_loudness: bool = True
+    smooth_fade_ms: int = 10
     bgm_default_volume_db: float = -18.0
     bgm_fade_in_sec: float = 2.0
     bgm_fade_out_sec: float = 3.0

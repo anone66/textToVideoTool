@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import array
 import asyncio
 import logging
+import math
 import os
 import re
 import shutil
@@ -28,13 +30,51 @@ from mutagen import File as MutagenFile
 from mutagen.id3 import ID3, TALB, TIT2, TPE1, TRCK
 from mutagen.mp3 import MP3
 
-from novelvoice.core.models import AudioExportSettings, BgmMode, Chapter, Clip, ClipStatus, Segment
+from novelvoice.core.models import AudioExportSettings, BgmMode, Chapter, Clip, ClipStatus, Segment, SegmentType
+from novelvoice.core.renderer import extract_paragraph_key
 
 logger = logging.getLogger(__name__)
 
 _INVALID_WIN_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_LEADIN_COLON_RE = re.compile(r"[：:]$")
+_STRONG_END_PUNCT_RE = re.compile(r"[。！？!?…；;][”’」』》）\]】]*$")
 _BATCH_CONVERT_SIZE = 24
 _SILENCE_GEN_BATCH_SIZE = 32
+
+
+def _resolve_effective_pause_ms(
+    seg: Segment,
+    next_seg: Segment | None,
+    export_settings: AudioExportSettings,
+) -> int:
+    """结合导出停顿配置与段落/换人结构保底计算实际停顿时长，修正旧标注中被压扁的过短停顿。"""
+    base = int(seg.pause_after_ms or 0)
+    if seg.seg_type == SegmentType.SCENE_BREAK:
+        return max(base, int(export_settings.pause_scene_break_ms))
+    if seg.seg_type == SegmentType.TITLE:
+        return max(base, int(export_settings.pause_paragraph_ms))
+    if next_seg is None:
+        return base
+
+    cur_pk = extract_paragraph_key(seg.id)
+    next_pk = extract_paragraph_key(next_seg.id)
+    has_para_meta = cur_pk is not None and next_pk is not None
+
+    if has_para_meta and cur_pk != next_pk:
+        return max(base, int(export_settings.pause_paragraph_ms))
+
+    speaker_changed = (seg.speaker_id != next_seg.speaker_id) or (seg.seg_type != next_seg.seg_type)
+    if speaker_changed:
+        raw_stripped = (seg.raw_text or "").strip()
+        if seg.seg_type == SegmentType.NARRATION and _LEADIN_COLON_RE.search(raw_stripped):
+            leadin_floor = max(240, int(export_settings.pause_speaker_switch_ms * 0.65))
+            return max(base, leadin_floor)
+        return max(base, int(export_settings.pause_speaker_switch_ms))
+
+    if has_para_meta and _STRONG_END_PUNCT_RE.search((seg.raw_text or "").strip()):
+        return max(base, int(export_settings.pause_sentence_ms))
+
+    return base
 
 
 class AudioEngineError(Exception):
@@ -294,6 +334,95 @@ def _codec_output_args(export_settings: AudioExportSettings, *, threads: int = 1
     return ["-threads", t_str, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
 
 
+def _measure_and_level_wav_in_place(
+    wav_path: Path,
+    *,
+    target_dbfs: float = -19.0,
+    pull_ratio: float = 0.80,
+    min_gain_db: float = -8.0,
+    max_gain_db: float = 10.0,
+) -> float:
+    """对 16-bit PCM WAV 执行片段级有效语音段 RMS 温和响度均衡（含软拐点防削波），返回施加的增益 dB。
+
+    核心优势：
+    1. 仅统计有效人声帧（> -45 dBFS），不受前后静音长短干扰；
+    2. 每个片段采用单一恒定增益，彻底杜绝动态压缩器在气口处的「抽吸式」忽大忽小；
+    3. 80% 温和拉齐 + [-8, +10] dB 限幅，既消除异常低声/炸耳与跨角色音色电平差，又保留耳语略轻、激昂略强的自然动态。
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            nframes = wf.getnframes()
+            if sampwidth != 2 or nframes <= 0 or framerate <= 0:
+                return 0.0
+            raw = wf.readframes(nframes)
+    except Exception:
+        return 0.0
+
+    arr = array.array("h")
+    arr.frombytes(raw)
+    if sys.byteorder == "big":
+        arr.byteswap()
+    total_samples = len(arr)
+    if total_samples == 0:
+        return 0.0
+
+    # 按 20ms 窗口、步长 16 采样计算有效人声帧均方根能量（极快，5 秒音频约 2ms）
+    win_samples = max(64, int(framerate * nchannels * 0.02))
+    step = 16
+    active_sq: list[float] = []
+    for start in range(0, total_samples, win_samples):
+        chunk = arr[start : start + win_samples : step]
+        if not chunk:
+            continue
+        sq = sum(x * x for x in chunk) / len(chunk)
+        if sq >= 180.0 * 180.0:  # > -45 dBFS 视为有效人声帧
+            active_sq.append(sq)
+
+    if not active_sq:
+        return 0.0
+
+    active_rms = math.sqrt(sum(active_sq) / len(active_sq))
+    measured_dbfs = 20.0 * math.log10(max(active_rms, 1.0) / 32768.0)
+    delta_db = target_dbfs - measured_dbfs
+    applied_db = max(min_gain_db, min(max_gain_db, delta_db * pull_ratio))
+    if abs(applied_db) < 1.2:
+        return 0.0
+
+    gain = 10.0 ** (applied_db / 20.0)
+    # 构造 65536 点查表（含 0.85 以上 tanh 软限幅至 0.96，杜绝削波失真）
+    knee = 0.85
+    headroom = 0.11  # 0.85 + 0.11 = 0.96 最大峰值
+    lut = array.array("h", [0] * 65536)
+    for idx in range(65536):
+        norm = ((idx - 32768) / 32768.0) * gain
+        an = abs(norm)
+        if an > knee:
+            shaped = knee + headroom * math.tanh((an - knee) / headroom)
+            norm = shaped if norm >= 0.0 else -shaped
+        val = int(round(norm * 32767.0))
+        if val > 32767:
+            val = 32767
+        elif val < -32768:
+            val = -32768
+        lut[idx] = val
+
+    out_arr = array.array("h", (lut[x + 32768] for x in arr))
+    if sys.byteorder == "big":
+        out_arr.byteswap()
+
+    tmp_path = wav_path.with_suffix(".lvl.wav")
+    with wave.open(str(tmp_path), "wb") as wf:
+        wf.setnchannels(nchannels)
+        wf.setsampwidth(2)
+        wf.setframerate(framerate)
+        wf.writeframes(out_arr.tobytes())
+    tmp_path.replace(wav_path)
+    return applied_db
+
+
 def _build_bgm_filter_complex(
     *,
     voice_duration: float,
@@ -310,8 +439,8 @@ def _build_bgm_filter_complex(
 
     voice_base = "aresample=44100,aformat=channel_layouts=stereo"
     if normalize_loudness:
-        # 先做温和动态响度平滑以消除片段间忽大忽小，再做 EBU R128 响度归一并重采回 44.1kHz
-        voice_base += ",dynaudnorm=f=150:g=15:p=0.9:m=6,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
+        # loudnorm 内部会升采样到 192kHz，立即重采回 44.1kHz 避免后续混音做 4 倍无效计算
+        voice_base += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
     voice_pad = f"[0:a]{voice_base},apad=pad_dur={tail_hold:.3f}[vpad]"
 
     bgm_parts = [
@@ -430,8 +559,8 @@ class AudioEngine:
         per_proc_threads = max(1, int(thread_budget) // max_workers)
         sem = asyncio.Semaphore(max_workers)
         t_str = str(per_proc_threads)
-        fade_in_sec = max(0.0, min(0.05, float(fade_ms) / 1000.0))
-        fade_out_sec = max(0.0, min(0.06, float(fade_ms + 3) / 1000.0))
+        fade_in_sec = max(0.0, min(0.04, float(fade_ms) / 1000.0))
+        fade_out_sec = max(0.0, min(0.05, float(fade_ms + 2) / 1000.0))
 
         async def _run_batch(batch: list[tuple[Path, str, float]]) -> None:
             args: list[str] = [*_global_thread_args(per_proc_threads)]
@@ -447,12 +576,12 @@ class AudioEngine:
                 ]
                 if trim_silence:
                     filters: list[str] = []
-                    # 仅对 >= 0.18s 的片段裁剪首尾多余死寂空白，并保留 35ms 呼吸余量防止切字
-                    if est_dur <= 0.0 or est_dur >= 0.18:
+                    # 温和裁剪首尾超过 -52dB RMS 的纯死寂空白：头部留 60ms，尾部留 110ms 完整保护尾音与自然气息
+                    if est_dur <= 0.0 or est_dur >= 0.25:
                         filters.append(
-                            "silenceremove=start_periods=1:start_silence=0.035:start_threshold=-45dB:detection=peak,"
+                            "silenceremove=start_periods=1:start_silence=0.06:start_threshold=-52dB:detection=rms,"
                             "areverse,"
-                            "silenceremove=start_periods=1:start_silence=0.035:start_threshold=-45dB:detection=peak,"
+                            "silenceremove=start_periods=1:start_silence=0.11:start_threshold=-52dB:detection=rms,"
                             "areverse"
                         )
                     if fade_in_sec > 0.001:
@@ -541,8 +670,10 @@ class AudioEngine:
                 ):
                     next_is_same_group = True
 
-            if seg.pause_after_ms > 0 and not next_is_same_group:
-                ordered_items.append(("sil", max(50, int(seg.pause_after_ms))))
+            next_seg = segments[idx + 1] if idx + 1 < len(segments) else None
+            eff_pause_ms = _resolve_effective_pause_ms(seg, next_seg, export_settings)
+            if eff_pause_ms > 0 and not next_is_same_group:
+                ordered_items.append(("sil", max(50, eff_pause_ms)))
             if not next_is_same_group:
                 active_merged_leader = ""
 
@@ -556,7 +687,9 @@ class AudioEngine:
         specs_by_path: dict[Path, _AudioSpec | None] = {p: _probe_audio_spec(p) for p in unique_clips}
         all_specs = [specs_by_path[p] for p in unique_clips]
         trim_silence = bool(export_settings.trim_clip_silence)
-        is_homogeneous = (not trim_silence) and bool(unique_clips) and all(s is not None for s in all_specs)
+        level_loudness = bool(export_settings.level_clip_loudness)
+        needs_per_clip_dsp = trim_silence or level_loudness
+        is_homogeneous = (not needs_per_clip_dsp) and bool(unique_clips) and all(s is not None for s in all_specs)
         homo_sig: tuple[Literal["mp3", "wav_s16le"], int, int] | None = None
         if is_homogeneous:
             sigs = {(s.codec, s.sample_rate, s.channels) for s in all_specs if s is not None}
@@ -610,7 +743,7 @@ class AudioEngine:
                     spec = specs_by_path[src]
                     est_dur = spec.duration_sec if spec is not None else 0.0
                     if (
-                        not trim_silence
+                        not needs_per_clip_dsp
                         and spec is not None
                         and spec.codec == "wav_s16le"
                         and spec.sample_rate == 44100
@@ -633,6 +766,12 @@ class AudioEngine:
                     trim_silence=trim_silence,
                     fade_ms=export_settings.smooth_fade_ms,
                 )
+                if level_loudness and converted_wavs:
+                    def _level_all() -> None:
+                        for _, wav_path in converted_wavs:
+                            _measure_and_level_wav_in_place(wav_path)
+
+                    await asyncio.to_thread(_level_all)
                 for src, wav_path in converted_wavs:
                     clip_durations[src] = probe_duration_fast(wav_path)
 
@@ -740,7 +879,7 @@ class AudioEngine:
                     args.extend(
                         [
                             "-af",
-                            "aresample=44100,aformat=channel_layouts=stereo,dynaudnorm=f=150:g=15:p=0.9:m=6,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
+                            "aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
                         ]
                     )
                 args.extend([*_codec_output_args(export_settings, threads=effective_threads), tmp_out_name])

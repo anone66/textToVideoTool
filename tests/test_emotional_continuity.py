@@ -183,7 +183,7 @@ async def test_continuous_merge_synthesis_and_silence_trim_audio_export(tmp_path
     assert clips_by_seg["c1-s2"].status == ClipStatus.SKIPPED and clips_by_seg["c1-s2"].cache_key == "merged:clip_c1-s1"
     assert clips_by_seg["c1-s3"].status == ClipStatus.SKIPPED and clips_by_seg["c1-s3"].cache_key == "merged:clip_c1-s1"
 
-    # 导出音频：3 个 1.4s 带前后 0.5s 空白的片段，经裁剪首尾空白后每段约 0.47s，总时长应远小于未裁剪的 5.4s
+    # 导出音频：3 个 1.4s 带前后 0.5s 空白的片段，经温和裁剪（保留 60ms 头 + 110ms 尾）后每段约 0.57s
     engine = AudioEngine(ffmpeg_bin)
     out_mp3 = tmp_path / "001_细雨.mp3"
     final_path, dur = await engine.assemble_chapter(
@@ -194,8 +194,72 @@ async def test_continuous_merge_synthesis_and_silence_trim_audio_export(tmp_path
         chapter_title="第一章 细雨",
     )
     assert final_path.is_file()
-    # 3*(~0.47s 有效音频) + 0.35s + 0.25s + 0.4s + 0.2s(头尾) ≈ 2.6s（远低于未裁剪的 ~5.4s）
-    assert 1.8 <= dur <= 3.4, f"期望裁剪多余首尾空白且跳过合并内停顿，实测时长={dur:.2f}s"
+    # 3*(~0.57s) + 0.48s(换人保底) + 0.25s + 0.4s + 0.2s(头尾) ≈ 3.04s（远低于未裁剪的 ~5.6s）
+    assert 2.2 <= dur <= 3.9, f"期望温和裁剪死寂空白且跳过合并内停顿，实测时长={dur:.2f}s"
+
+
+def test_segmenter_keeps_compound_punctuation_and_export_enforces_pause_floor() -> None:
+    from novelvoice.core.audio_engine import _resolve_effective_pause_ms
+    from novelvoice.core.segmenter import segment_chapter
+
+    # 1. 连续标点 …… 与 ？！ 绝不被拆成两半
+    long_text = (
+        "他愣住了……这到底是怎么回事？！"
+        + "夜风吹过长街，灯火摇曳不定，远处的钟声缓缓响起。" * 4
+    )
+    segs = segment_chapter("c0001", long_text, max_segment_chars=60)
+    assert all(not s.raw_text.startswith(("…", "！", "？")) for s in segs)
+    assert any("……" in s.raw_text for s in segs)
+    assert any("？！" in s.raw_text for s in segs)
+
+    # 2. 旧标注中段落停顿被压扁到 250ms 时，导出阶段自动按段落/换人保底恢复自然停顿
+    exp = AudioExportSettings(pause_sentence_ms=350, pause_speaker_switch_ms=480, pause_paragraph_ms=750)
+    p1 = Segment(id="c0001-p001-s01", chapter_id="c0001", seq_order=1, speaker_id="narrator", raw_text="第一段结束。", pause_after_ms=250)
+    p2_lead = Segment(id="c0001-p002-s01", chapter_id="c0001", seq_order=2, seg_type=SegmentType.NARRATION, speaker_id="narrator", raw_text="他冷笑道：", pause_after_ms=200)
+    p2_dlg = Segment(id="c0001-p002-s02", chapter_id="c0001", seq_order=3, seg_type=SegmentType.DIALOGUE, speaker_id="char_a", raw_text="“别走。”", pause_after_ms=200)
+    p2_tail = Segment(id="c0001-p002-s03", chapter_id="c0001", seq_order=4, seg_type=SegmentType.NARRATION, speaker_id="narrator", raw_text="她说。", pause_after_ms=200)
+
+    assert _resolve_effective_pause_ms(p1, p2_lead, exp) == 750
+    assert 300 <= _resolve_effective_pause_ms(p2_lead, p2_dlg, exp) < 480
+    assert _resolve_effective_pause_ms(p2_dlg, p2_tail, exp) == 480
+
+
+def test_per_clip_loudness_leveling_balances_quiet_and_loud_clips(tmp_path: Path) -> None:
+    import array
+    from novelvoice.core.audio_engine import _measure_and_level_wav_in_place
+
+    def _write_amp_wav(p: Path, amp: int) -> None:
+        sr = 44100
+        samples = array.array("h", [int(amp * math.sin(2.0 * math.pi * 440.0 * i / sr)) for i in range(sr // 2)])
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(samples.tobytes())
+
+    def _rms_dbfs(p: Path) -> float:
+        with wave.open(str(p), "rb") as wf:
+            arr = array.array("h")
+            arr.frombytes(wf.readframes(wf.getnframes()))
+        rms = math.sqrt(sum(x * x for x in arr) / len(arr))
+        return 20.0 * math.log10(max(rms, 1.0) / 32768.0)
+
+    quiet_wav = tmp_path / "quiet.wav"
+    loud_wav = tmp_path / "loud.wav"
+    _write_amp_wav(quiet_wav, 1100)   # 约 -32.5 dBFS（异常偏小）
+    _write_amp_wav(loud_wav, 26000)   # 约 -5.0 dBFS（异常偏大）
+
+    before_gap = _rms_dbfs(loud_wav) - _rms_dbfs(quiet_wav)
+    assert before_gap > 24.0
+
+    gain_q = _measure_and_level_wav_in_place(quiet_wav)
+    gain_l = _measure_and_level_wav_in_place(loud_wav)
+    assert gain_q > 6.0   # 极轻片段被温和提亮
+    assert gain_l < -5.0  # 极响片段被温和压回
+
+    after_gap = _rms_dbfs(loud_wav) - _rms_dbfs(quiet_wav)
+    assert after_gap < before_gap - 14.0  # 巨大音量落差被显著拉平，同时仍保留自然轻重层次
+    assert after_gap > 2.0
 
 
 def test_settings_and_roles_ui_emotional_continuity_roundtrip(tmp_path: Path) -> None:

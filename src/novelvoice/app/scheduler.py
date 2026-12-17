@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -27,6 +28,7 @@ from novelvoice.core.models import (
 )
 from novelvoice.core.renderer import (
     compute_scene_carry_emotions,
+    extract_paragraph_key,
     render_merged_segments_for_fish,
     render_segment_for_fish,
 )
@@ -36,6 +38,8 @@ from novelvoice.storage.cache import ClipCache, compute_clip_cache_key
 from novelvoice.storage.repository import ProjectRepository
 
 logger = logging.getLogger(__name__)
+_STRONG_END_PUNCT_RE = re.compile(r"[。！？!?…；;][”’」』》）\]】]*$")
+_LEADIN_COLON_RE = re.compile(r"[：:]$")
 
 
 @dataclass
@@ -179,7 +183,29 @@ class SynthesisScheduler:
             next_em = (next_seg.emotion or "").strip().lower()
             if prev_em and next_em and prev_em != next_em:
                 return False
+
+            prev_raw = (prev_seg.raw_text or "").strip()
+            if _LEADIN_COLON_RE.search(prev_raw):
+                return False
+
+            prev_pk = extract_paragraph_key(prev_seg.id)
+            next_pk = extract_paragraph_key(next_seg.id)
+            is_cross_para = prev_pk is not None and next_pk is not None and prev_pk != next_pk
+            prev_len = len((prev_seg.annotated_text or prev_seg.raw_text).strip())
             next_len = len((next_seg.annotated_text or next_seg.raw_text).strip())
+
+            if is_cross_para:
+                # 跨段落合并严格护栏：
+                # 1. 独立对白段落绝不跨段合并，确保对白段落间停顿清晰；
+                # 2. 前段必须以完整句末标点结尾，避免无标点条目/短标题粘连；
+                # 3. 仅合并连续较短的旁白段（各 <= 110 字），长段落保持自然段落呼吸
+                if prev_seg.seg_type == SegmentType.DIALOGUE or next_seg.seg_type == SegmentType.DIALOGUE:
+                    return False
+                if not _STRONG_END_PUNCT_RE.search(prev_raw):
+                    return False
+                if prev_len > 110 or next_len > 110:
+                    return False
+
             return (group_chars + next_len) <= merge_limit
 
         groups: list[tuple[list[Segment], object, bool]] = []

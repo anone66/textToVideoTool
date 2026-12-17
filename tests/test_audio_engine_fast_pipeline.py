@@ -164,6 +164,7 @@ async def test_tier1_homogeneous_mp3_stream_copy_uses_minimal_ffmpeg_calls(
         pause_chapter_tail_ms=300,
         normalize_loudness=False,
         trim_clip_silence=False,
+        level_clip_loudness=False,
     )
     final_path, dur = await engine.assemble_chapter(
         segments=segs,
@@ -222,6 +223,7 @@ async def test_tier2_single_pass_bgm_loudnorm_and_ducking(
         pause_chapter_tail_ms=200,
         normalize_loudness=True,
         trim_clip_silence=False,
+        level_clip_loudness=False,
     )
     plan = AudioMixPlan(
         bgm_mode=BgmMode.FIXED,
@@ -344,6 +346,7 @@ async def test_ffmpeg_thread_flags_low_priority_and_parallel_chapter_export(
             ffmpeg_max_threads=4,
             ffmpeg_low_priority=True,
             trim_clip_silence=False,
+            level_clip_loudness=False,
         ),
         thread_budget=3,
     )

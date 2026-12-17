@@ -13,6 +13,14 @@ from novelvoice.infra.config import ResourceCatalog
 _OUTER_QUOTES_PAIRS = [("“", "”"), ("「", "」"), ("『", "』"), ('"', '"')]
 _SPEAKABLE_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 _SCOPED_PAIR_RE = re.compile(r"<(whisper|emphasis|soft|fast|slow|stress|forceful)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
+_PARA_KEY_RE = re.compile(r"-(p\d+)-")
+_STRONG_END_PUNCT_RE = re.compile(r"[。！？!?…；;][”’」』》）\]】]*$")
+
+
+def extract_paragraph_key(segment_id: str) -> str | None:
+    """从标准片段 ID（如 c0001-p002-s01）提取段落键（p002）；非标准 ID 返回 None。"""
+    m = _PARA_KEY_RE.search(segment_id or "")
+    return m.group(1) if m else None
 
 _S2_SCOPED_DOWNGRADE = {
     "whisper": "[whispering]",
@@ -279,14 +287,25 @@ def render_merged_segments_for_fish(
 
         if pieces:
             prev_seg = segments[idx - 1]
-            connector = "[long-break]" if prev_seg.pause_after_ms >= 500 else "[break]"
-            pieces.append(connector)
+            prev_pk = extract_paragraph_key(prev_seg.id)
+            cur_pk = extract_paragraph_key(seg.id)
+            cross_para = (
+                (prev_pk is not None and cur_pk is not None and prev_pk != cur_pk)
+                or prev_seg.pause_after_ms >= 500
+            )
+            if cross_para:
+                pieces.append("\n[long-break]\n")
+            elif _STRONG_END_PUNCT_RE.search((prev_seg.raw_text or "").strip()):
+                pieces.append(" [break] ")
+            else:
+                # 同一超长句在逗号处拆开的两半合并时不再硬插 [break]，恢复自然连读
+                pieces.append("")
         pieces.append(seg_text)
 
     if not pieces:
         return RenderedPayload(text="", utf8_bytes=0, inline_dict_items=[], dict_hash="", is_speakable=False)
 
-    rendered = " ".join(pieces)
+    rendered = "".join(pieces).strip()
     inline_items, dict_hash = match_pronunciation_dict(rendered, all_dict)
     return RenderedPayload(
         text=rendered,

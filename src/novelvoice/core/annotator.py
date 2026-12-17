@@ -686,9 +686,21 @@ class NovelAnnotator:
                     target.confidence = 0.8
 
                 try:
-                    pause_val = int(item.get("pause_after_ms", target.pause_after_ms))
-                    if 50 <= pause_val <= 3000:
-                        target.pause_after_ms = pause_val
+                    raw_pause = item.get("pause_after_ms", None)
+                    if raw_pause is not None:
+                        pause_val = int(raw_pause)
+                        # 保护 segmenter 计算好的结构停顿下限（尤其段尾 600~750ms 与换人 350~480ms），
+                        # 避免模型套用默认 250ms 将段落和换人停顿压扁导致衔接过快；允许模型按戏剧需要适当拉长
+                        if pause_val > 0:
+                            structural_floor = int(target.pause_after_ms or 0)
+                            if structural_floor >= 550:
+                                min_allowed = structural_floor
+                            elif structural_floor >= 320:
+                                min_allowed = max(320, int(structural_floor * 0.9))
+                            else:
+                                min_allowed = max(180, int(structural_floor * 0.85))
+                            clamped = max(min_allowed, min(3000, pause_val))
+                            target.pause_after_ms = clamped
                 except (TypeError, ValueError):
                     pass
 

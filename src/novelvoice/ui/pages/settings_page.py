@@ -266,8 +266,27 @@ class SettingsPage(QWidget):
             "控制 FFmpeg 线程预算与多章并发导出进程上限；设为 0 时自动使用 CPU 总逻辑线程数的 3/4。"
         )
         self._ffmpeg_low_prio_cb = QCheckBox("FFmpeg 后台低优先级运行（满载导出时防前台应用卡顿）")
-        self._trim_silence_cb = QCheckBox("裁剪片段首尾多余空白并微淡入淡出平滑衔接（推荐，消除僵硬大停顿与拼贴感）")
-        self._loudnorm_cb = QCheckBox("导出前执行动态响度平滑与 EBU R128 归一（-16 LUFS，拉平句间音量起伏）")
+        self._trim_silence_cb = QCheckBox("温和裁剪片段首尾死寂空白并平滑微淡入淡出（保留尾音与呼吸，推荐）")
+        self._level_clip_loudness_cb = QCheckBox("片段级温和响度均衡（自动拉平不同角色/情绪间异常忽大忽小的音量，推荐）")
+        self._loudnorm_cb = QCheckBox("导出前对整章人声执行 EBU R128 响度归一（-16 LUFS，略增导出耗时）")
+
+        self._pause_sentence_spin = QSpinBox()
+        self._pause_sentence_spin.setRange(100, 1500)
+        self._pause_sentence_spin.setSingleStep(50)
+        self._pause_sentence_spin.setSuffix(" ms")
+        self._pause_sentence_spin.setToolTip("同段落句末停顿下限，推荐 300~450 ms。")
+
+        self._pause_switch_spin = QSpinBox()
+        self._pause_switch_spin.setRange(150, 2000)
+        self._pause_switch_spin.setSingleStep(50)
+        self._pause_switch_spin.setSuffix(" ms")
+        self._pause_switch_spin.setToolTip("旁白与对白、或不同角色切换时的停顿下限，推荐 450~600 ms。")
+
+        self._pause_para_spin = QSpinBox()
+        self._pause_para_spin.setRange(250, 3000)
+        self._pause_para_spin.setSingleStep(50)
+        self._pause_para_spin.setSuffix(" ms")
+        self._pause_para_spin.setToolTip("段落与段落之间的呼吸停顿下限，推荐 700~900 ms；调大后重新导出即可立即生效。")
 
         self._proxy_mode_combo = QComboBox()
         self._proxy_mode_combo.addItem("跟随系统代理", "system")
@@ -287,9 +306,13 @@ class SettingsPage(QWidget):
         self._llm_base_edit.textChanged.connect(self._refresh_proxy_preview)
 
         net_form.addRow("导出音频格式：", self._export_fmt_combo)
+        net_form.addRow("句间停顿下限：", self._pause_sentence_spin)
+        net_form.addRow("换人/旁白切换停顿：", self._pause_switch_spin)
+        net_form.addRow("段落间停顿下限：", self._pause_para_spin)
         net_form.addRow("FFmpeg CPU 线程上限：", self._ffmpeg_threads_spin)
         net_form.addRow("", self._ffmpeg_low_prio_cb)
         net_form.addRow("", self._trim_silence_cb)
+        net_form.addRow("", self._level_clip_loudness_cb)
         net_form.addRow("", self._loudnorm_cb)
         net_form.addRow("代理模式：", self._proxy_mode_combo)
         net_form.addRow("LLM 自定义代理：", self._llm_proxy_edit)
@@ -441,9 +464,13 @@ class SettingsPage(QWidget):
         self._qg_cb.setChecked(cfg.fish.quality_guard)
 
         self._export_fmt_combo.setCurrentText(cfg.audio.format)
+        self._pause_sentence_spin.setValue(max(100, min(1500, int(cfg.audio.pause_sentence_ms))))
+        self._pause_switch_spin.setValue(max(150, min(2000, int(cfg.audio.pause_speaker_switch_ms))))
+        self._pause_para_spin.setValue(max(250, min(3000, int(cfg.audio.pause_paragraph_ms))))
         self._ffmpeg_threads_spin.setValue(max(0, min(self._ffmpeg_threads_spin.maximum(), cfg.audio.ffmpeg_max_threads)))
         self._ffmpeg_low_prio_cb.setChecked(cfg.audio.ffmpeg_low_priority)
         self._trim_silence_cb.setChecked(bool(cfg.audio.trim_clip_silence))
+        self._level_clip_loudness_cb.setChecked(bool(cfg.audio.level_clip_loudness))
         self._loudnorm_cb.setChecked(cfg.audio.normalize_loudness)
         self._proxy_mode_combo.blockSignals(True)
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
@@ -564,9 +591,13 @@ class SettingsPage(QWidget):
             self.ctx.current_repo.save_book(self.ctx.current_book)
 
         cfg.audio.format = self._export_fmt_combo.currentText()  # type: ignore[assignment]
+        cfg.audio.pause_sentence_ms = int(self._pause_sentence_spin.value())
+        cfg.audio.pause_speaker_switch_ms = int(self._pause_switch_spin.value())
+        cfg.audio.pause_paragraph_ms = int(self._pause_para_spin.value())
         cfg.audio.ffmpeg_max_threads = int(self._ffmpeg_threads_spin.value())
         cfg.audio.ffmpeg_low_priority = self._ffmpeg_low_prio_cb.isChecked()
         cfg.audio.trim_clip_silence = self._trim_silence_cb.isChecked()
+        cfg.audio.level_clip_loudness = self._level_clip_loudness_cb.isChecked()
         cfg.audio.normalize_loudness = self._loudnorm_cb.isChecked()
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
         raw_llm_proxy = self._llm_proxy_edit.text().strip()

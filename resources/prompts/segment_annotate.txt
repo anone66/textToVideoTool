@@ -9,6 +9,7 @@
    - 标注密度：{DENSITY_HINT}
    - 【场景情绪延续】长音频最怕情绪「一惊一乍」或「突然掉回平淡」。处于悲伤、紧张、愤怒、温暖、悬疑等明确场景中的动作/心理旁白，应**承接当前场景的情绪基调**（填写与上下文一致的 emotion 或简短一致的 direction），不要让激烈对白之间夹着毫无感情的机械旁白；仅在平稳日常过渡时留空。
    - 【同一段落保持统一演绎尺度】同一角色在同一情绪段落内连续发言时，保持一致的 emotion 枚举值，避免相邻两句随意更换彼此冲突的 direction 措辞。
+   - 【慎用极端音量/音高标签】非极端高潮情节严禁滥用 <whisper>、<forceful>、hysterical、shouting、screaming 等会造成音量骤降或音高尖锐突变的标签；轻声说话优先用柔和中文 direction（如「轻声温和」）代替极限气声耳语。
    - 每个片段最多 1 条简短中文 direction（<=15字），annotated 中最多 2 处作用域或停顿标签。
 4. 【白名单标签】
    - emotion 枚举（可为空字符串）：{EMOTIONS}
@@ -26,7 +27,7 @@
       "direction": "简短中文演绎指令，可为空",
       "sfx_before": "",
       "annotated": "插入了白名单标签的原文本（剥离标签后必须与原text逐字一致）",
-      "pause_after_ms": 250,
+      "pause_after_ms": 0,
       "bgm_mood": "",
       "confidence": 0.95
     }

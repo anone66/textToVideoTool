@@ -9,8 +9,15 @@ from novelvoice.core.models import Segment, SegmentType, ValidationState
 _SCENE_BREAK_RE = re.compile(r"^[\s*＊\-—_=＝~～☆★·•●◆◇■□#]{3,}$")
 # 支持中文双引号 “...” / 「...」 / 『...』 以及配对英文双引号 "..."
 _QUOTE_RE = re.compile(r"(“[^”\n]+”|「[^」\n]+」|『[^』\n]+』|\"[^\"\n]+\")")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?……；;])")
-_SOFT_SPLIT_RE = re.compile(r"(?<=[，,、：:])")
+# 将整句与其末尾连续标点（如 ……、？！、！！、。”、》）作为不可拆分的整体匹配，杜绝把 …… 或 ？！ 切开
+_SENTENCE_TOKEN_RE = re.compile(r"[^。！？!?…；;]+(?:[。！？!?…；;]+[”’」』》）\]】]*|$)")
+_SOFT_TOKEN_RE = re.compile(r"[^，,、：:]+(?:[，,、：:]+|$)")
+_LEADIN_COLON_RE = re.compile(r"[：:]$")
+_STRONG_END_PUNCT_RE = re.compile(r"[。！？!?…；;][”’」』》）\]】]*$")
+
+
+def _tokenize_by_re(text: str, pattern: re.Pattern[str]) -> list[str]:
+    return [m.group(0) for m in pattern.finditer(text) if m.group(0)]
 
 
 def is_scene_break(line: str) -> bool:
@@ -19,13 +26,13 @@ def is_scene_break(line: str) -> bool:
 
 
 def _split_long_piece(text: str, max_chars: int) -> list[str]:
-    """把超长文本按句末标点安全切分，确保单句不超过 max_chars 且不丢字符。"""
+    """把超长文本按完整句末标点安全切分，绝不拆开 ……/？！ 等连续标点且不丢字符。"""
     s = text.strip()
     if not s or len(s) <= max_chars:
         return [s] if s else []
 
-    # 先按句末标点切
-    sentences = [part for part in _SENTENCE_SPLIT_RE.split(s) if part]
+    # 先按完整句末标点族切（保留 ……、？！、。” 等连续标点在同一句）
+    sentences = _tokenize_by_re(s, _SENTENCE_TOKEN_RE)
     chunks: list[str] = []
     current = ""
 
@@ -38,8 +45,8 @@ def _split_long_piece(text: str, max_chars: int) -> list[str]:
     for sent in sentences:
         if len(sent) > max_chars:
             flush()
-            # 进一步按逗号切
-            sub_parts = [p for p in _SOFT_SPLIT_RE.split(sent) if p]
+            # 进一步按逗号/顿号/冒号切
+            sub_parts = _tokenize_by_re(sent, _SOFT_TOKEN_RE)
             sub_cur = ""
             for sp in sub_parts:
                 if len(sp) > max_chars:
@@ -179,14 +186,22 @@ def segment_chapter(
                 seq += 1
                 sub_idx += 1
 
-        # 调整段内与段尾停顿
+        # 调整段内与段尾停顿（区分段尾、冒号引出对白、普通换人、超长句内逗号切分与普通句尾）
         for i, seg in enumerate(para_segs):
             if i == len(para_segs) - 1:
                 seg.pause_after_ms = pause_paragraph_ms
             else:
                 next_seg = para_segs[i + 1]
+                raw_stripped = seg.raw_text.strip()
                 if seg.seg_type != next_seg.seg_type:
-                    seg.pause_after_ms = pause_speaker_switch_ms
+                    if seg.seg_type == SegmentType.NARRATION and _LEADIN_COLON_RE.search(raw_stripped):
+                        # 如「他冷笑道：」紧接对白，停顿略短于普通换人，避免僵硬割裂
+                        seg.pause_after_ms = max(240, int(pause_speaker_switch_ms * 0.65))
+                    else:
+                        seg.pause_after_ms = pause_speaker_switch_ms
+                elif not _STRONG_END_PUNCT_RE.search(raw_stripped):
+                    # 超长句按逗号拆分出的前半句，使用较轻的子句停顿，避免把一句话听成两段
+                    seg.pause_after_ms = max(140, min(pause_sentence_ms, 180))
                 else:
                     seg.pause_after_ms = pause_sentence_ms
 
