@@ -43,18 +43,51 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tools/ffmpeg.exe
-          key: win64-ffmpeg-essentials-v1
+          key: win64-ffmpeg-essentials-v2
 
       - name: Download Windows FFmpeg essentials
         if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
-          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
-          $exe = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "tools" | Out-Null
-          Copy-Item $exe.FullName -Destination "tools/ffmpeg.exe"
-          Remove-Item -Recurse -Force "ffmpeg.zip", "ffmpeg_tmp"
+
+          $urls = @(
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          )
+
+          $downloaded = $false
+          foreach ($url in $urls) {
+            Write-Host "Trying FFmpeg download from: $url"
+            if (Test-Path "ffmpeg.zip") { Remove-Item -Force "ffmpeg.zip" }
+            & curl.exe -fSL --retry 3 --retry-delay 5 --connect-timeout 20 -o "ffmpeg.zip" "$url"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path "ffmpeg.zip") -and ((Get-Item "ffmpeg.zip").Length -gt 10MB)) {
+              $downloaded = $true
+              break
+            }
+            Write-Warning "Download failed from $url (exit=$LASTEXITCODE), trying next fallback..."
+          }
+
+          if ($downloaded) {
+            Expand-Archive -Path "ffmpeg.zip" -DestinationPath "ffmpeg_tmp" -Force
+            $exe = Get-ChildItem -Path "ffmpeg_tmp" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+            if (-not $exe) { throw "ffmpeg.exe not found inside downloaded archive" }
+            Copy-Item $exe.FullName -Destination "tools/ffmpeg.exe" -Force
+            Remove-Item -Recurse -Force "ffmpeg.zip", "ffmpeg_tmp"
+          } else {
+            Write-Warning "Direct downloads failed, falling back to Chocolatey ffmpeg..."
+            choco install ffmpeg --no-progress -y
+            $cmd = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+            if (-not $cmd) {
+              $cmd = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg*" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+              Copy-Item $cmd.FullName -Destination "tools/ffmpeg.exe" -Force
+            } else {
+              Copy-Item $cmd.Source -Destination "tools/ffmpeg.exe" -Force
+            }
+          }
+
+          & "tools/ffmpeg.exe" -version | Select-Object -First 2
 
       - name: Run test suite
         env:
