@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { CheckCircle2, Eye, Play, Sparkles, Volume2 } from "lucide-react";
+import { UiSelect } from "@/components/ui";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { Segment } from "@/types/models";
@@ -24,8 +25,35 @@ export function ReviewPage() {
 
   const chapters = activeProject?.chapters ?? [];
   const characters = activeProject?.characters ?? [];
-  const charById = new Map(characters.map((c) => [c.id, c]));
+  const charById = useMemo(() => new Map(characters.map((c) => [c.id, c])), [characters]);
   const emotions = bootstrap?.fish_tags?.emotions ?? [];
+
+  const chapterOptions = useMemo(
+    () =>
+      chapters.map((c) => ({
+        value: c.id,
+        label: `#${String(c.chapter_index).padStart(3, "0")} ${c.title}`,
+      })),
+    [chapters]
+  );
+
+  const characterOptions = useMemo(
+    () =>
+      characters.map((c) => ({
+        value: c.id,
+        label: c.name,
+        dotColor: c.color_hex || "#64748b",
+      })),
+    [characters]
+  );
+
+  const emotionOptions = useMemo(
+    () => [
+      { value: "", label: "自然语气" },
+      ...emotions.map((em) => ({ value: em, label: `[${em}]` })),
+    ],
+    [emotions]
+  );
 
   useEffect(() => {
     if (!reviewChapterId) return;
@@ -112,17 +140,14 @@ export function ReviewPage() {
       <div className="flex items-center justify-between gap-3 border-b border-[var(--nv-border)] px-6 py-3.5">
         <div className="flex items-center gap-3">
           <h1 className="text-base font-semibold">虚拟滚动剧本审校</h1>
-          <select
+          <UiSelect
             value={reviewChapterId ?? ""}
-            onChange={(e) => openReviewChapter(e.target.value)}
-            className="max-w-xs rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-1.5 text-xs outline-none"
-          >
-            {chapters.map((c) => (
-              <option key={c.id} value={c.id}>
-                #{String(c.chapter_index).padStart(3, "0")} {c.title}
-              </option>
-            ))}
-          </select>
+            onValueChange={(v) => openReviewChapter(v)}
+            options={chapterOptions}
+            placeholder="选择审校章节..."
+            size="sm"
+            className="w-64"
+          />
           <span className="text-xs text-[var(--nv-text-muted)]">
             共 {segments.length} 个片段
           </span>
@@ -184,29 +209,22 @@ export function ReviewPage() {
                         <span className="font-mono text-[11px] text-[var(--nv-text-muted)]">
                           #{seg.seq_order}
                         </span>
-                        <select
+                        <UiSelect
                           value={seg.speaker_id}
-                          onChange={(e) => patchSegment(seg, { speaker_id: e.target.value })}
-                          className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2 py-1 text-xs font-medium outline-none"
-                        >
-                          {characters.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                        <select
+                          onValueChange={(v) => patchSegment(seg, { speaker_id: v })}
+                          options={characterOptions}
+                          size="xs"
+                          surface="surface"
+                          className="min-w-[108px] max-w-[160px]"
+                        />
+                        <UiSelect
                           value={seg.emotion}
-                          onChange={(e) => patchSegment(seg, { emotion: e.target.value })}
-                          className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2 py-1 text-xs outline-none"
-                        >
-                          <option value="">自然语气</option>
-                          {emotions.map((em) => (
-                            <option key={em} value={em}>
-                              [{em}]
-                            </option>
-                          ))}
-                        </select>
+                          onValueChange={(v) => patchSegment(seg, { emotion: v })}
+                          options={emotionOptions}
+                          size="xs"
+                          surface="surface"
+                          className="min-w-[96px]"
+                        />
                         <input
                           defaultValue={seg.direction}
                           onBlur={(e) => {

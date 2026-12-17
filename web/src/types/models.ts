@@ -18,6 +18,7 @@ export type BgmMode = "off" | "fixed" | "mood";
 export type Gender = "male" | "female" | "unknown";
 export type AgeGroup = "child" | "teen" | "young" | "middle" | "elder";
 export type MasteringPreset = "broadcast" | "fast_pass_through" | "audiophile";
+export type LlmApiFormat = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
 
 export interface Book {
   id: string;
@@ -160,6 +161,7 @@ export interface LlmProfile {
   id: string;
   name: string;
   preset_id: string;
+  api_format: LlmApiFormat;
   base_url: string;
   model: string;
   secret_key_name: string;
@@ -269,6 +271,7 @@ export interface FishModelInfo {
 export interface LlmPreset {
   id: string;
   name: string;
+  api_format?: LlmApiFormat;
   base_url: string;
   default_model: string;
   models: string[];

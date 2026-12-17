@@ -13,13 +13,16 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Users,
 } from "lucide-react";
+import { UiConfirmDialog } from "@/components/ui";
 import { useAppStore, type NavKey } from "@/store/useAppStore";
 import { AudioPlayerDock } from "./AudioPlayerDock";
 import { NewProjectDialog } from "./NewProjectDialog";
 import { ToastHost } from "./ToastHost";
+import { UpdateDialog } from "./UpdateDialog";
 
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Home }[] = [
   { key: "home", label: "首页书架", icon: Home },
@@ -40,6 +43,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     searchQuery,
     setSearchQuery,
     setShowNewProjectDialog,
+    availableUpdate,
+    setShowUpdateDialog,
+    confirmDialog,
+    resolveConfirm,
     activeProject,
     config,
     proxyRoutes,
@@ -95,6 +102,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <div className="ml-auto flex items-center gap-2.5">
+          {availableUpdate?.has_update && (
+            <button
+              onClick={() => setShowUpdateDialog(true)}
+              title={`发现新版本 v${availableUpdate.latest_version}，点击查看更新说明并一键无损升级`}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--nv-primary)]/45 bg-[var(--nv-primary-soft)] px-3 py-1 text-xs font-semibold text-[var(--nv-primary)] shadow-xs transition hover:bg-[var(--nv-primary)] hover:text-white"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>新版本 v{availableUpdate.latest_version}</span>
+            </button>
+          )}
+
           {activeProject && (
             <button
               onClick={() => setNav("chapters")}
@@ -207,6 +225,19 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <AudioPlayerDock />
       <NewProjectDialog />
+      <UpdateDialog />
+      {confirmDialog && (
+        <UiConfirmDialog
+          open
+          title={confirmDialog.title}
+          description={confirmDialog.description}
+          confirmLabel={confirmDialog.confirmLabel}
+          cancelLabel={confirmDialog.cancelLabel}
+          tone={confirmDialog.tone}
+          onConfirm={() => resolveConfirm(true)}
+          onCancel={() => resolveConfirm(false)}
+        />
+      )}
       <ToastHost />
     </div>
   );

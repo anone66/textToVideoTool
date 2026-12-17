@@ -10,6 +10,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   ResolvedProxy,
+  UpdateInfo,
   VoiceBookmark,
 } from "@/types/models";
 
@@ -28,11 +29,26 @@ export interface ToastItem {
   message: string;
 }
 
+export interface ConfirmDialogOptions {
+  title: string;
+  description: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: "primary" | "warning" | "danger";
+}
+
+interface ActiveConfirmState extends ConfirmDialogOptions {
+  resolve: (accepted: boolean) => void;
+}
+
 interface AppStoreState {
   nav: NavKey;
   sidebarCollapsed: boolean;
   searchQuery: string;
   showNewProjectDialog: boolean;
+  showUpdateDialog: boolean;
+  availableUpdate: UpdateInfo | null;
+  confirmDialog: ActiveConfirmState | null;
   reviewChapterId: string | null;
 
   loading: boolean;
@@ -61,6 +77,10 @@ interface AppStoreState {
   toggleSidebar: () => void;
   setSearchQuery: (q: string) => void;
   setShowNewProjectDialog: (open: boolean) => void;
+  setShowUpdateDialog: (open: boolean) => void;
+  setAvailableUpdate: (info: UpdateInfo | null) => void;
+  confirmAction: (opts: ConfirmDialogOptions) => Promise<boolean>;
+  resolveConfirm: (accepted: boolean) => void;
   openReviewChapter: (chapterId: string) => void;
 
   init: () => Promise<void>;
@@ -105,6 +125,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   sidebarCollapsed: false,
   searchQuery: "",
   showNewProjectDialog: false,
+  showUpdateDialog: false,
+  availableUpdate: null,
+  confirmDialog: null,
   reviewChapterId: null,
 
   loading: true,
@@ -133,6 +156,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setShowNewProjectDialog: (showNewProjectDialog) => set({ showNewProjectDialog }),
+  setShowUpdateDialog: (showUpdateDialog) => set({ showUpdateDialog }),
+  setAvailableUpdate: (availableUpdate) => set({ availableUpdate }),
+  confirmAction: (opts) =>
+    new Promise<boolean>((resolve) => {
+      const prev = get().confirmDialog;
+      if (prev) prev.resolve(false);
+      set({ confirmDialog: { ...opts, resolve } });
+    }),
+  resolveConfirm: (accepted) => {
+    const cur = get().confirmDialog;
+    if (cur) {
+      cur.resolve(accepted);
+      set({ confirmDialog: null });
+    }
+  },
   openReviewChapter: (chapterId) => set({ reviewChapterId: chapterId, nav: "review" }),
 
   init: async () => {
@@ -176,6 +214,20 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         const target = info.projects.find((p) => p.id === recent) ?? info.projects[0];
         await get().openProject(target.id);
       }
+
+      // 启动后静默后台检查新版本，不阻塞工作台初始化
+      void api
+        .checkUpdate()
+        .then((u) => {
+          set({ availableUpdate: u });
+          if (u.has_update) {
+            get().notify(
+              "info",
+              `发现新版本 v${u.latest_version}，点击顶栏「新版本」即可一键无损更新`
+            );
+          }
+        })
+        .catch(() => {});
     } catch (err) {
       set({ loading: false });
       get().notify("error", `初始化应用失败：${String(err)}`);

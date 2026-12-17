@@ -309,6 +309,74 @@ pub async fn check_remote_update(
     })
 }
 
+/// 通过当前代理配置下载在线更新 ZIP，并在提供 SHA-256 时强制校验文件完整性。
+pub async fn download_update_zip(
+    download_url: &str,
+    expected_sha256: &str,
+    dest_zip: &Path,
+    proxy_settings: &ProxySettings,
+) -> Result<PathBuf, UpdateError> {
+    let url = download_url.trim();
+    if url.is_empty() {
+        return Err(UpdateError::Message(
+            "当前发布版本未提供便携版 ZIP 下载地址，请前往 GitHub Release 页面手动下载。".to_string(),
+        ));
+    }
+
+    let resolved = resolve_proxy_for_target(proxy_settings, ProxyTarget::Update, url);
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .user_agent("NovelVoice-Updater");
+    let builder = resolved
+        .apply_to_reqwest(builder)
+        .map_err(UpdateError::Message)?;
+    let client = builder
+        .build()
+        .map_err(|e| UpdateError::Message(format!("初始化更新下载客户端失败：{e}")))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Message(format!("下载更新包失败（请检查网络或代理）：{e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(UpdateError::Message(format!(
+            "下载更新包失败（HTTP {}）",
+            resp.status().as_u16()
+        )));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| UpdateError::Message(format!("读取更新包数据失败：{e}")))?;
+    if bytes.len() < 1024 {
+        return Err(UpdateError::Message(
+            "下载的更新包体积异常过小，已中止更新。".to_string(),
+        ));
+    }
+
+    let exp = expected_sha256.trim().to_ascii_lowercase();
+    if !exp.is_empty() {
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if actual != exp {
+            let exp_short: String = exp.chars().take(12).collect();
+            let act_short: String = actual.chars().take(12).collect();
+            return Err(UpdateError::Message(format!(
+                "在线更新包 SHA-256 校验失败（期望 {exp_short}...，实际 {act_short}...），已终止安装。"
+            )));
+        }
+    }
+
+    if let Some(parent) = dest_zip.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest_zip, &bytes)?;
+    Ok(dest_zip.to_path_buf())
+}
+
 fn is_valid_program_root(root: &Path) -> bool {
     root.join("NovelVoice.exe").is_file()
         || root.join("resources").is_dir()

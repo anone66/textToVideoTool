@@ -17,6 +17,7 @@ pub use proxy::{
 };
 pub use secrets::SecretStore;
 pub use updater::{
-    UpdateError, UpdateInfo, apply_staged_update_in_place, check_remote_update, is_newer_version,
-    normalize_update_url, stage_update_zip, write_windows_deferred_update_script,
+    UpdateError, UpdateInfo, apply_staged_update_in_place, check_remote_update,
+    download_update_zip, is_newer_version, normalize_update_url, stage_update_zip,
+    write_windows_deferred_update_script,
 };

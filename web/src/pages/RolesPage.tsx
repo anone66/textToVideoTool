@@ -11,6 +11,7 @@ import {
   Users,
   Volume2,
 } from "lucide-react";
+import { UiSlider } from "@/components/ui";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type {
@@ -705,20 +706,23 @@ export function RolesPage() {
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
-                  <label className="space-y-1 text-xs">
-                    <span className="font-medium text-[var(--nv-text-muted)]">
-                      语速倍率：{speedInput.toFixed(2)}x
-                    </span>
-                    <input
-                      type="range"
-                      min={0.7}
-                      max={1.4}
-                      step={0.05}
-                      value={speedInput}
-                      onChange={(e) => setSpeedInput(Number(e.target.value))}
-                      className="w-full accent-[var(--nv-primary)]"
-                    />
-                  </label>
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between font-medium text-[var(--nv-text-muted)]">
+                      <span>语速倍率</span>
+                      <span className="rounded-md bg-[var(--nv-surface)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--nv-primary)]">
+                        {speedInput.toFixed(2)}x
+                      </span>
+                    </div>
+                    <div className="pt-1.5">
+                      <UiSlider
+                        min={0.7}
+                        max={1.4}
+                        step={0.05}
+                        value={speedInput}
+                        onValueChange={setSpeedInput}
+                      />
+                    </div>
+                  </div>
                   <label className="space-y-1 text-xs">
                     <span className="font-medium text-[var(--nv-text-muted)]">
                       默认中文演绎基调（选填）

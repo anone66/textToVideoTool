@@ -15,6 +15,9 @@
   --nv-danger: #dc2626;
   --nv-scroll-thumb: rgba(100, 116, 139, 0.28);
   --nv-scroll-thumb-hover: rgba(100, 116, 139, 0.52);
+  --nv-shadow-popover: 0 12px 32px -4px rgba(15, 23, 42, 0.12), 0 4px 12px -2px rgba(15, 23, 42, 0.06);
+  --nv-surface-hover: #f1f4fa;
+  color-scheme: light;
 }
 
 :root[data-theme="dark"] {
@@ -32,12 +35,61 @@
   --nv-danger: #ef4444;
   --nv-scroll-thumb: rgba(148, 163, 184, 0.22);
   --nv-scroll-thumb-hover: rgba(148, 163, 184, 0.44);
+  --nv-shadow-popover: 0 16px 40px -6px rgba(0, 0, 0, 0.55), 0 4px 14px -2px rgba(0, 0, 0, 0.35);
+  --nv-surface-hover: #222738;
+  color-scheme: dark;
 }
 
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
   scrollbar-color: var(--nv-scroll-thumb) transparent;
+}
+
+/* 去除浏览器默认的粗糙数字输入框上下微调箭头 */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* 优雅弹层与对话框入场动画 */
+@keyframes nv-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes nv-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.nv-popover-animate {
+  animation: nv-pop-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: var(--nv-shadow-popover);
+}
+
+.nv-overlay-animate {
+  animation: nv-fade-in 0.14s ease-out;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
 }
 
 /* WebView2 / Chromium 精致悬浮细圆角滚动条 */

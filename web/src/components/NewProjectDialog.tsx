@@ -1,5 +1,7 @@
 import { useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { BookPlus, FileText, Sparkles, X } from "lucide-react";
+import { UiSelect } from "@/components/ui";
 import { api, pickFile } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { ImportPreviewResult, WorkflowMode } from "@/types/models";
@@ -26,8 +28,6 @@ export function NewProjectDialog() {
   const [chapterPattern, setChapterPattern] = useState("");
   const [preview, setPreview] = useState<ImportPreviewResult | null>(null);
   const [busy, setBusy] = useState(false);
-
-  if (!showNewProjectDialog) return null;
 
   const handleChooseFile = async () => {
     const picked = await pickFile([{ name: "简体中文小说 TXT", extensions: ["txt"] }]);
@@ -103,27 +103,34 @@ export function NewProjectDialog() {
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface)] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[var(--nv-border)] px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]">
-              <BookPlus className="h-4 w-4" />
+    <Dialog.Root
+      open={showNewProjectDialog}
+      onOpenChange={(open) => {
+        if (!busy) setShowNewProjectDialog(open);
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="nv-overlay-animate fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px]" />
+        <Dialog.Content className="nv-popover-animate fixed top-1/2 left-1/2 z-[55] flex max-h-[88vh] w-[92vw] max-w-2xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface)] text-[var(--nv-text)] outline-none">
+          <div className="flex items-center justify-between border-b border-[var(--nv-border)] px-6 py-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]">
+                <BookPlus className="h-4 w-4" />
+              </div>
+              <div>
+                <Dialog.Title className="text-base font-semibold">新建小说有声化项目</Dialog.Title>
+                <Dialog.Description className="text-xs text-[var(--nv-text-muted)]">
+                  自动识别 UTF-8 / GB18030 / GBK 编码并智能分章清洗
+                </Dialog.Description>
+              </div>
             </div>
-            <div>
-              <h2 className="text-base font-semibold">新建小说有声化项目</h2>
-              <p className="text-xs text-[var(--nv-text-muted)]">
-                自动识别 UTF-8 / GB18030 / GBK 编码并智能分章清洗
-              </p>
-            </div>
+            <button
+              onClick={() => setShowNewProjectDialog(false)}
+              className="rounded-lg p-1.5 text-[var(--nv-text-muted)] transition hover:bg-[var(--nv-canvas)] hover:text-[var(--nv-text)]"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
-          <button
-            onClick={() => setShowNewProjectDialog(false)}
-            className="rounded-lg p-1.5 text-[var(--nv-text-muted)] hover:bg-[var(--nv-canvas)]"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
           <div className="grid grid-cols-2 gap-4">
@@ -148,31 +155,39 @@ export function NewProjectDialog() {
           </div>
 
           <div className="grid grid-cols-2 gap-4">
-            <label className="space-y-1.5 text-sm">
-              <span className="font-medium">工作流模式</span>
-              <select
+            <div className="space-y-1.5 text-sm">
+              <span className="block font-medium">工作流模式</span>
+              <UiSelect
                 value={workflowMode}
-                onChange={(e) => setWorkflowMode(e.target.value as WorkflowMode)}
-                className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
-              >
-                <option value="auto">全自动模式（标注 → 合成 → 母带导出）</option>
-                <option value="review">审校模式（标注后停在剧本审校页）</option>
-              </select>
-            </label>
-            <label className="space-y-1.5 text-sm">
-              <span className="font-medium">Fish Audio 合成模型</span>
-              <select
+                onValueChange={(v) => setWorkflowMode(v as WorkflowMode)}
+                className="w-full"
+                options={[
+                  {
+                    value: "auto",
+                    label: "全自动模式",
+                    description: "标注 → 合成 → 母带导出一步到位",
+                  },
+                  {
+                    value: "review",
+                    label: "审校模式",
+                    description: "标注后停在剧本审校页供精修",
+                  },
+                ]}
+              />
+            </div>
+            <div className="space-y-1.5 text-sm">
+              <span className="block font-medium">Fish Audio 合成模型</span>
+              <UiSelect
                 value={fishModel}
-                onChange={(e) => setFishModel(e.target.value)}
-                className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
-              >
-                {fishModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label || m.id}
-                  </option>
-                ))}
-              </select>
-            </label>
+                onValueChange={setFishModel}
+                className="w-full"
+                options={fishModels.map((m) => ({
+                  value: m.id,
+                  label: m.label || m.id,
+                  badge: m.is_free ? "免费" : undefined,
+                }))}
+              />
+            </div>
           </div>
 
           <div className="space-y-2 rounded-xl border border-dashed border-[var(--nv-border)] bg-[var(--nv-canvas)] p-4">
@@ -262,15 +277,16 @@ export function NewProjectDialog() {
           >
             取消
           </button>
-          <button
-            onClick={handleCreate}
-            disabled={busy || !title.trim()}
-            className="rounded-xl bg-[var(--nv-primary)] px-5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-[var(--nv-primary-hover)] disabled:opacity-50"
-          >
-            {busy ? "处理中..." : "创建项目"}
-          </button>
-        </div>
-      </div>
-    </div>
+            <button
+              onClick={handleCreate}
+              disabled={busy || !title.trim()}
+              className="rounded-xl bg-[var(--nv-primary)] px-5 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-[var(--nv-primary-hover)] disabled:opacity-50"
+            >
+              {busy ? "处理中..." : "创建项目"}
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

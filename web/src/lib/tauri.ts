@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AppConfig,
   AuditionVoicePayload,
@@ -51,6 +52,15 @@ export async function pickDirectory(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openDialog({ multiple: false, directory: true });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return;
+  if (isTauriRuntime()) {
+    await openUrl(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 export const api = {
@@ -148,6 +158,8 @@ export const api = {
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyLocalUpdateZip: (zipPath: string) =>
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),
+  downloadAndApplyUpdate: (downloadUrl: string, sha256: string) =>
+    invoke<[boolean, string]>("download_and_apply_update", { downloadUrl, sha256 }),
 
   onPipelineProgress: (cb: (snap: PipelineProgressSnapshot) => void): Promise<UnlistenFn> =>
     listen<PipelineProgressSnapshot>("pipeline:progress", (e) => cb(e.payload)),

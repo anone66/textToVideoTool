@@ -4,6 +4,7 @@
     {
       "id": "deepseek",
       "name": "DeepSeek（推荐默认）",
+      "api_format": "openai_chat",
       "base_url": "https://api.deepseek.com",
       "default_model": "deepseek-chat",
       "models": ["deepseek-chat", "deepseek-reasoner"],
@@ -11,8 +12,49 @@
       "reasoning_models": ["deepseek-reasoner"]
     },
     {
+      "id": "openai",
+      "name": "OpenAI (Chat Completions)",
+      "api_format": "openai_chat",
+      "base_url": "https://api.openai.com/v1",
+      "default_model": "gpt-4o-mini",
+      "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+      "supports_json_mode": true,
+      "reasoning_models": ["o1", "o3-mini", "o4-mini"]
+    },
+    {
+      "id": "openai_responses",
+      "name": "OpenAI Responses / Codex 中转",
+      "api_format": "openai_responses",
+      "base_url": "https://api.openai.com/v1",
+      "default_model": "gpt-5-mini",
+      "models": ["gpt-5-mini", "gpt-5", "gpt-5.2-codex", "gpt-4.1-mini"],
+      "supports_json_mode": true,
+      "reasoning_models": ["o1", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5.2-codex"]
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic Claude",
+      "api_format": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "default_model": "claude-sonnet-4-5",
+      "models": ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-5"],
+      "supports_json_mode": false,
+      "reasoning_models": []
+    },
+    {
+      "id": "gemini",
+      "name": "Google Gemini",
+      "api_format": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "default_model": "gemini-2.5-flash",
+      "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+      "supports_json_mode": true,
+      "reasoning_models": []
+    },
+    {
       "id": "dashscope",
       "name": "通义千问 (DashScope)",
+      "api_format": "openai_chat",
       "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
       "default_model": "qwen-plus",
       "models": ["qwen-plus", "qwen-max", "qwen-turbo"],
@@ -22,6 +64,7 @@
     {
       "id": "moonshot",
       "name": "Kimi (Moonshot)",
+      "api_format": "openai_chat",
       "base_url": "https://api.moonshot.cn/v1",
       "default_model": "moonshot-v1-32k",
       "models": ["moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
@@ -31,6 +74,7 @@
     {
       "id": "zhipu",
       "name": "智谱 GLM",
+      "api_format": "openai_chat",
       "base_url": "https://open.bigmodel.cn/api/paas/v4",
       "default_model": "glm-4-plus",
       "models": ["glm-4-plus", "glm-4-air", "glm-4-flash"],
@@ -40,6 +84,7 @@
     {
       "id": "siliconflow",
       "name": "硅基流动 (SiliconFlow)",
+      "api_format": "openai_chat",
       "base_url": "https://api.siliconflow.cn/v1",
       "default_model": "deepseek-ai/DeepSeek-V3",
       "models": ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1", "Qwen/Qwen2.5-72B-Instruct"],
@@ -47,17 +92,9 @@
       "reasoning_models": ["deepseek-ai/DeepSeek-R1"]
     },
     {
-      "id": "openai",
-      "name": "OpenAI",
-      "base_url": "https://api.openai.com/v1",
-      "default_model": "gpt-4o-mini",
-      "models": ["gpt-4o-mini", "gpt-4o"],
-      "supports_json_mode": true,
-      "reasoning_models": ["o1", "o3-mini"]
-    },
-    {
       "id": "ollama",
       "name": "Ollama 本地模型",
+      "api_format": "openai_chat",
       "base_url": "http://127.0.0.1:11434/v1",
       "default_model": "qwen2.5:14b",
       "models": ["qwen2.5:14b", "deepseek-r1:14b"],

@@ -30,12 +30,38 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmApiFormat {
+    /// OpenAI Chat Completions (/chat/completions) — 兼容 DeepSeek / 通义 / Kimi / Ollama 等
+    #[default]
+    OpenaiChat,
+    /// OpenAI Responses API (/responses) — 适配 OpenAI 新版与 Codex / Responses 专属中转站
+    OpenaiResponses,
+    /// Anthropic Messages API (/messages) — Claude 原生协议
+    Anthropic,
+    /// Google Gemini API (/models/{model}:generateContent) — Gemini 原生协议
+    Gemini,
+}
+
+impl LlmApiFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OpenaiChat => "openai_chat",
+            Self::OpenaiResponses => "openai_responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmProfile {
     pub id: String,
     pub name: String,
     pub preset_id: String,
+    pub api_format: LlmApiFormat,
     pub base_url: String,
     pub model: String,
     pub secret_key_name: String,
@@ -56,6 +82,7 @@ impl Default for LlmProfile {
             id: "deepseek_default".to_string(),
             name: "DeepSeek 默认".to_string(),
             preset_id: "deepseek".to_string(),
+            api_format: LlmApiFormat::OpenaiChat,
             base_url: "https://api.deepseek.com".to_string(),
             model: "deepseek-chat".to_string(),
             secret_key_name: "llm_deepseek_default".to_string(),
@@ -357,5 +384,6 @@ mod tests {
         assert_eq!(cfg.audio.normalize_loudness, false);
         assert_eq!(cfg.update_manifest_url, DEFAULT_UPDATE_MANIFEST_URL);
         assert_eq!(cfg.active_llm_profile().reasoning_effort, None);
+        assert_eq!(cfg.active_llm_profile().api_format, LlmApiFormat::OpenaiChat);
     }
 }

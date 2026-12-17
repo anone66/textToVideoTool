@@ -13,8 +13,9 @@ use novelvoice_domain::{
 };
 use novelvoice_infra::{
     ConfigStore, PortablePaths, ProxyProbeResult, ProxyTarget, ResolvedProxy, ResourceCatalog,
-    SecretStore, UpdateInfo, check_remote_update, init_logging, probe_proxy_endpoint,
-    resolve_proxy_for_target, stage_update_zip, write_windows_deferred_update_script,
+    SecretStore, UpdateInfo, check_remote_update, download_update_zip, init_logging,
+    probe_proxy_endpoint, resolve_proxy_for_target, stage_update_zip,
+    write_windows_deferred_update_script,
 };
 use novelvoice_pipeline::{
     ChapterRunOutcome, PipelineOrchestrator, PipelineProgressSnapshot, TaskControlGate,
@@ -1138,13 +1139,13 @@ async fn check_update(state: State<'_, Arc<AppState>>) -> Result<UpdateInfo, Str
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn apply_local_update_zip(
-    state: State<'_, Arc<AppState>>,
-    zip_path: String,
+fn apply_update_zip_impl(
+    app: &AppHandle,
+    state: &AppState,
+    zip_path: &Path,
 ) -> Result<(bool, String), String> {
     let stage = std::env::temp_dir().join(format!("nv_stage_{}", std::process::id()));
-    let staged_root = stage_update_zip(Path::new(&zip_path), &stage).map_err(|e| e.to_string())?;
+    let staged_root = stage_update_zip(zip_path, &stage).map_err(|e| e.to_string())?;
     if cfg!(windows) {
         let script = write_windows_deferred_update_script(
             &staged_root,
@@ -1157,6 +1158,11 @@ fn apply_local_update_zip(
         let _ = std::process::Command::new("cmd.exe")
             .args(["/c", &script.to_string_lossy()])
             .spawn();
+        let app_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            app_exit.exit(0);
+        });
         Ok((
             true,
             "更新包校验完成！软件即将自动关闭并在严格保留 data/ 的前提下替换程序文件并重启。"
@@ -1174,6 +1180,32 @@ fn apply_local_update_zip(
             format!("已完成无损更新（更新 {} 项，data/ 未受影响），重启后生效。", items.len()),
         ))
     }
+}
+
+#[tauri::command]
+fn apply_local_update_zip(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    zip_path: String,
+) -> Result<(bool, String), String> {
+    apply_update_zip_impl(&app, state.inner(), Path::new(&zip_path))
+}
+
+#[tauri::command]
+async fn download_and_apply_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    download_url: String,
+    sha256: String,
+) -> Result<(bool, String), String> {
+    let proxy_cfg = state.config.lock().proxy.clone();
+    let dest_zip = std::env::temp_dir().join(format!("nv_update_dl_{}.zip", std::process::id()));
+    let saved_zip = download_update_zip(&download_url, &sha256, &dest_zip, &proxy_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    let res = apply_update_zip_impl(&app, state.inner(), &saved_zip);
+    let _ = fs::remove_file(&saved_zip);
+    res
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1219,6 +1251,7 @@ pub fn run() {
             test_fish_connection,
             check_update,
             apply_local_update_zip,
+            download_and_apply_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovelVoice Studio");

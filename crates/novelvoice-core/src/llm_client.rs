@@ -1,6 +1,6 @@
-//! DeepSeek 优先 + OpenAI 兼容异步 LLM 客户端、JSON 容错修复与请求追踪事件。
+//! 多协议异步 LLM 客户端（OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini）、JSON 容错修复与请求追踪事件。
 
-use novelvoice_domain::{LlmProfile, ProxySettings};
+use novelvoice_domain::{LlmApiFormat, LlmProfile, ProxySettings};
 use novelvoice_infra::{
     ProxyTarget, ResolvedProxy, ResourceCatalog, RouteStatusReport, resolve_proxy_for_target,
 };
@@ -185,6 +185,17 @@ pub fn extract_and_repair_json(raw_text: &str) -> Result<Value, String> {
     Err(format!("无法将模型返回解析为合法 JSON（前 200 字）：{preview}"))
 }
 
+fn has_url_path(base: &str) -> bool {
+    if let Some(after_scheme) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    {
+        after_scheme.contains('/')
+    } else {
+        base.contains('/')
+    }
+}
+
 pub fn build_chat_url(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
@@ -192,6 +203,500 @@ pub fn build_chat_url(base_url: &str) -> String {
     } else {
         format!("{base}/chat/completions")
     }
+}
+
+pub fn build_endpoint_url(base_url: &str, api_format: LlmApiFormat, model: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match api_format {
+        LlmApiFormat::OpenaiChat => build_chat_url(base),
+        LlmApiFormat::OpenaiResponses => {
+            if base.ends_with("/responses") {
+                base.to_string()
+            } else if let Some(prefix) = base.strip_suffix("/chat/completions") {
+                format!("{prefix}/responses")
+            } else if !has_url_path(base) {
+                format!("{base}/v1/responses")
+            } else {
+                format!("{base}/responses")
+            }
+        }
+        LlmApiFormat::Anthropic => {
+            if base.ends_with("/messages") {
+                base.to_string()
+            } else if !has_url_path(base) {
+                format!("{base}/v1/messages")
+            } else {
+                format!("{base}/messages")
+            }
+        }
+        LlmApiFormat::Gemini => {
+            if base.contains(":generateContent") {
+                return base.to_string();
+            }
+            let clean_model = model.trim().trim_start_matches("models/");
+            if base.ends_with("/models") {
+                format!("{base}/{clean_model}:generateContent")
+            } else if !has_url_path(base) {
+                format!("{base}/v1beta/models/{clean_model}:generateContent")
+            } else {
+                format!("{base}/models/{clean_model}:generateContent")
+            }
+        }
+    }
+}
+
+fn split_system_and_conversation(messages: &[ChatMessage]) -> (String, Vec<ChatMessage>) {
+    let mut sys_parts = Vec::new();
+    let mut conv = Vec::new();
+    for m in messages {
+        if m.role.eq_ignore_ascii_case("system") || m.role.eq_ignore_ascii_case("developer") {
+            let t = m.content.trim();
+            if !t.is_empty() {
+                sys_parts.push(t.to_string());
+            }
+        } else {
+            conv.push(m.clone());
+        }
+    }
+    if conv.is_empty() {
+        conv.push(ChatMessage {
+            role: "user".to_string(),
+            content: "请按要求输出。".to_string(),
+        });
+    }
+    (sys_parts.join("\n\n"), conv)
+}
+
+fn build_request_payload(
+    api_format: LlmApiFormat,
+    profile: &LlmProfile,
+    messages: &[ChatMessage],
+    json_mode: bool,
+    max_tokens: Option<u32>,
+    is_reasoning: bool,
+) -> Value {
+    let eff_max = max_tokens.unwrap_or(profile.max_tokens);
+    match api_format {
+        LlmApiFormat::OpenaiChat => {
+            let mut payload = json!({
+                "model": profile.model,
+                "messages": messages,
+                "max_tokens": eff_max,
+            });
+            if !is_reasoning {
+                payload["temperature"] = json!(profile.temperature);
+                if json_mode {
+                    payload["response_format"] = json!({"type": "json_object"});
+                }
+            }
+            if let Some(effort) = &profile.reasoning_effort {
+                if !effort.trim().is_empty() {
+                    payload["reasoning_effort"] = json!(effort.trim());
+                }
+            }
+            payload
+        }
+        LlmApiFormat::OpenaiResponses => {
+            let (instructions, conv) = split_system_and_conversation(messages);
+            let input_items: Vec<Value> = conv
+                .into_iter()
+                .map(|m| {
+                    let role = if m.role.eq_ignore_ascii_case("assistant") {
+                        "assistant"
+                    } else {
+                        "user"
+                    };
+                    json!({
+                        "role": role,
+                        "content": m.content,
+                    })
+                })
+                .collect();
+            let mut payload = json!({
+                "model": profile.model,
+                "input": input_items,
+                "max_output_tokens": eff_max.max(16),
+            });
+            if !instructions.is_empty() {
+                payload["instructions"] = json!(instructions);
+            }
+            if !is_reasoning {
+                payload["temperature"] = json!(profile.temperature);
+                if json_mode {
+                    payload["text"] = json!({ "format": { "type": "json_object" } });
+                }
+            }
+            if let Some(effort) = &profile.reasoning_effort {
+                if !effort.trim().is_empty() {
+                    payload["reasoning"] = json!({ "effort": effort.trim() });
+                }
+            }
+            payload
+        }
+        LlmApiFormat::Anthropic => {
+            let (system, conv) = split_system_and_conversation(messages);
+            // Anthropic 要求连续相同角色合并，且首条必须为 user
+            let mut merged: Vec<Value> = Vec::new();
+            for m in conv {
+                let role = if m.role.eq_ignore_ascii_case("assistant") {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                if let Some(last) = merged.last_mut() {
+                    if last.get("role").and_then(Value::as_str) == Some(role) {
+                        let prev = last
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        last["content"] = json!(format!("{prev}\n\n{}", m.content));
+                        continue;
+                    }
+                }
+                merged.push(json!({ "role": role, "content": m.content }));
+            }
+            let mut payload = json!({
+                "model": profile.model,
+                "max_tokens": eff_max.max(64),
+                "messages": merged,
+            });
+            if !system.is_empty() {
+                payload["system"] = json!(system);
+            }
+            if !is_reasoning {
+                payload["temperature"] = json!(profile.temperature);
+            }
+            payload
+        }
+        LlmApiFormat::Gemini => {
+            let (system, conv) = split_system_and_conversation(messages);
+            let contents: Vec<Value> = conv
+                .into_iter()
+                .map(|m| {
+                    let role = if m.role.eq_ignore_ascii_case("assistant")
+                        || m.role.eq_ignore_ascii_case("model")
+                    {
+                        "model"
+                    } else {
+                        "user"
+                    };
+                    json!({
+                        "role": role,
+                        "parts": [{ "text": m.content }]
+                    })
+                })
+                .collect();
+            let mut gen_cfg = json!({
+                "temperature": profile.temperature,
+                "maxOutputTokens": eff_max,
+            });
+            if json_mode {
+                gen_cfg["responseMimeType"] = json!("application/json");
+            }
+            let mut payload = json!({
+                "contents": contents,
+                "generationConfig": gen_cfg,
+            });
+            if !system.is_empty() {
+                payload["systemInstruction"] = json!({
+                    "parts": [{ "text": system }]
+                });
+            }
+            payload
+        }
+    }
+}
+
+struct ParsedProviderOutput {
+    content: String,
+    model: String,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached_tokens: i64,
+}
+
+fn extract_responses_text(parsed: &Value) -> String {
+    if let Some(s) = parsed.get("output_text").and_then(Value::as_str) {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(outputs) = parsed.get("output").and_then(Value::as_array) {
+        for item in outputs {
+            if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
+                for block in content_arr {
+                    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(btype, "output_text" | "text" | "") {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                }
+            } else if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return parts.concat();
+    }
+    // 兼容部分中转站返回 Chat Completions 结构
+    parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn parse_responses_sse_if_applicable(
+    body_text: &str,
+    fallback_model: &str,
+) -> Option<ParsedProviderOutput> {
+    let trimmed = body_text.trim_start();
+    if !trimmed.starts_with("data:") && !trimmed.starts_with("event:") {
+        return None;
+    }
+    let mut delta_buf = String::new();
+    let mut completed_resp: Option<Value> = None;
+
+    for line in body_text.lines() {
+        let Some(raw) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let data = raw.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        let ev_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if ev_type == "response.output_text.delta" {
+            if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                delta_buf.push_str(d);
+            }
+        } else if ev_type == "response.completed" {
+            if let Some(resp_obj) = v.get("response") {
+                completed_resp = Some(resp_obj.clone());
+            }
+        } else if let Some(d) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+            delta_buf.push_str(d);
+        }
+    }
+
+    if let Some(resp_obj) = completed_resp {
+        let text = extract_responses_text(&resp_obj);
+        let content = if text.is_empty() { delta_buf } else { text };
+        let usage = resp_obj.get("usage");
+        return Some(ParsedProviderOutput {
+            content,
+            model: resp_obj
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_model)
+                .to_string(),
+            prompt_tokens: usage
+                .and_then(|u| u.get("input_tokens").or_else(|| u.get("prompt_tokens")))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            completion_tokens: usage
+                .and_then(|u| u.get("output_tokens").or_else(|| u.get("completion_tokens")))
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            cached_tokens: usage
+                .and_then(|u| {
+                    u.pointer("/input_tokens_details/cached_tokens")
+                        .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+                })
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        });
+    }
+
+    if !delta_buf.is_empty() {
+        return Some(ParsedProviderOutput {
+            content: delta_buf,
+            model: fallback_model.to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+    }
+
+    None
+}
+
+fn parse_provider_response(
+    api_format: LlmApiFormat,
+    body_text: &str,
+    fallback_model: &str,
+) -> Result<ParsedProviderOutput, LlmError> {
+    if api_format == LlmApiFormat::OpenaiResponses {
+        if let Some(sse) = parse_responses_sse_if_applicable(body_text, fallback_model) {
+            return Ok(sse);
+        }
+    }
+
+    let parsed: Value = serde_json::from_str(body_text)
+        .map_err(|e| LlmError::new(format!("LLM 响应非合法 JSON：{e}"), Some(200), true))?;
+
+    match api_format {
+        LlmApiFormat::OpenaiChat => {
+            let content = parsed
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_model)
+                .to_string();
+            let usage = parsed.get("usage");
+            let prompt_tokens = usage
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = usage
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .and_then(|u| {
+                    u.get("prompt_cache_hit_tokens")
+                        .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+                })
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Ok(ParsedProviderOutput {
+                content,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            })
+        }
+        LlmApiFormat::OpenaiResponses => {
+            let content = extract_responses_text(&parsed);
+            let model = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_model)
+                .to_string();
+            let usage = parsed.get("usage");
+            let prompt_tokens = usage
+                .and_then(|u| u.get("input_tokens").or_else(|| u.get("prompt_tokens")))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = usage
+                .and_then(|u| u.get("output_tokens").or_else(|| u.get("completion_tokens")))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .and_then(|u| {
+                    u.pointer("/input_tokens_details/cached_tokens")
+                        .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+                })
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Ok(ParsedProviderOutput {
+                content,
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            })
+        }
+        LlmApiFormat::Anthropic => {
+            let mut parts = Vec::new();
+            if let Some(arr) = parsed.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            let model = parsed
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_model)
+                .to_string();
+            let usage = parsed.get("usage");
+            let prompt_tokens = usage
+                .and_then(|u| u.get("input_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = usage
+                .and_then(|u| u.get("output_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .and_then(|u| u.get("cache_read_input_tokens"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Ok(ParsedProviderOutput {
+                content: parts.concat(),
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            })
+        }
+        LlmApiFormat::Gemini => {
+            let mut parts = Vec::new();
+            if let Some(arr) = parsed
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+            {
+                for part in arr {
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(t) = part.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            let model = parsed
+                .get("modelVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(fallback_model)
+                .to_string();
+            let usage = parsed.get("usageMetadata");
+            let prompt_tokens = usage
+                .and_then(|u| u.get("promptTokenCount"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let completion_tokens = usage
+                .and_then(|u| u.get("candidatesTokenCount"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .and_then(|u| u.get("cachedContentTokenCount"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Ok(ParsedProviderOutput {
+                content: parts.concat(),
+                model,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+            })
+        }
+    }
+}
+
+fn should_auto_switch_to_responses(status: u16, body_text: &str) -> bool {
+    if !matches!(status, 400 | 404 | 405) {
+        return false;
+    }
+    let lower = body_text.to_ascii_lowercase();
+    lower.contains("chat_completions_disabled")
+        || (lower.contains("/responses") && lower.contains("chat/completions"))
 }
 
 pub type RequestEventHook = Arc<dyn Fn(LlmRequestEvent) + Send + Sync>;
@@ -217,7 +722,7 @@ impl LlmClient {
         on_request_event: Option<RequestEventHook>,
         on_route_event: Option<RouteEventHook>,
     ) -> Result<Self, LlmError> {
-        let url = build_chat_url(&profile.base_url);
+        let url = build_endpoint_url(&profile.base_url, profile.api_format, &profile.model);
         let resolved_proxy = resolve_proxy_for_target(&proxy_settings, ProxyTarget::Llm, &url);
         if resolved_proxy.source == "invalid_custom" {
             return Err(LlmError::new(
@@ -311,30 +816,27 @@ impl LlmClient {
             ));
         }
 
-        let url = build_chat_url(&self.profile.base_url);
         let is_reasoning = self.catalog.is_reasoning_model(&self.profile.model);
-        let mut payload = json!({
-            "model": self.profile.model,
-            "messages": messages,
-            "max_tokens": max_tokens.unwrap_or(self.profile.max_tokens),
-        });
-        if !is_reasoning {
-            payload["temperature"] = json!(self.profile.temperature);
-            if json_mode {
-                payload["response_format"] = json!({"type": "json_object"});
-            }
-        }
-        if let Some(effort) = &self.profile.reasoning_effort {
-            if !effort.trim().is_empty() {
-                payload["reasoning_effort"] = json!(effort.trim());
-            }
-        }
+        let mut active_format = self.profile.api_format;
+        let mut url = build_endpoint_url(&self.profile.base_url, active_format, &self.profile.model);
+        let mut payload = build_request_payload(
+            active_format,
+            &self.profile,
+            messages,
+            json_mode,
+            max_tokens,
+            is_reasoning,
+        );
 
         let max_attempts = self.profile.max_retries.max(1);
         let request_id = Uuid::new_v4().simple().to_string()[..12].to_string();
         let mut last_err: Option<LlmError> = None;
+        let mut switched_to_responses = false;
+        let mut stripped_optional_params = false;
 
-        for attempt in 1..=max_attempts {
+        let mut attempt = 0u32;
+        while attempt < max_attempts {
+            attempt += 1;
             self.emit_req(LlmRequestEvent {
                 request_id: request_id.clone(),
                 step_label: meta.step_label.clone(),
@@ -365,7 +867,21 @@ impl LlmClient {
 
             let mut req = self.client.post(&url).json(&payload);
             if !self.api_key.is_empty() {
-                req = req.bearer_auth(&self.api_key);
+                match active_format {
+                    LlmApiFormat::OpenaiChat | LlmApiFormat::OpenaiResponses => {
+                        req = req.bearer_auth(&self.api_key);
+                    }
+                    LlmApiFormat::Anthropic => {
+                        req = req
+                            .header("x-api-key", &self.api_key)
+                            .header("anthropic-version", "2023-06-01");
+                    }
+                    LlmApiFormat::Gemini => {
+                        req = req.header("x-goog-api-key", &self.api_key);
+                    }
+                }
+            } else if active_format == LlmApiFormat::Anthropic {
+                req = req.header("anthropic-version", "2023-06-01");
             }
             for (k, v) in &self.profile.extra_headers {
                 req = req.header(k, v);
@@ -378,6 +894,13 @@ impl LlmClient {
                     let body_text = resp.text().await.unwrap_or_default();
                     let ms = t0.elapsed().as_millis() as u64;
 
+                    let endpoint_tag = match active_format {
+                        LlmApiFormat::OpenaiChat => "POST /chat/completions",
+                        LlmApiFormat::OpenaiResponses => "POST /responses",
+                        LlmApiFormat::Anthropic => "POST /messages",
+                        LlmApiFormat::Gemini => "POST :generateContent",
+                    };
+
                     self.emit_route(RouteStatusReport {
                         target: ProxyTarget::Llm,
                         mode: self.resolved_proxy.mode.clone(),
@@ -388,46 +911,22 @@ impl LlmClient {
                         latency_ms: ms,
                         ok: status == 200,
                         reason: self.resolved_proxy.reason.clone(),
-                        detail: format!("POST /chat/completions HTTP {status} · {ms} ms"),
+                        detail: format!("{endpoint_tag} HTTP {status} · {ms} ms"),
                     });
 
                     if status == 200 {
-                        let parsed: Value = serde_json::from_str(&body_text).map_err(|e| {
-                            LlmError::new(format!("LLM 响应非合法 JSON：{e}"), Some(200), true)
-                        })?;
-                        let content = parsed
-                            .pointer("/choices/0/message/content")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let model = parsed
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&self.profile.model)
-                            .to_string();
-                        let usage = parsed.get("usage");
-                        let prompt_tokens = usage
-                            .and_then(|u| u.get("prompt_tokens"))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let completion_tokens = usage
-                            .and_then(|u| u.get("completion_tokens"))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let cached_tokens = usage
-                            .and_then(|u| {
-                                u.get("prompt_cache_hit_tokens")
-                                    .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
-                            })
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
+                        let out = parse_provider_response(
+                            active_format,
+                            &body_text,
+                            &self.profile.model,
+                        )?;
 
                         self.emit_req(LlmRequestEvent {
                             request_id,
                             step_label: meta.step_label,
                             stage: meta.stage,
                             status: "done".to_string(),
-                            model: model.clone(),
+                            model: out.model.clone(),
                             url,
                             attempt,
                             max_attempts,
@@ -437,9 +936,9 @@ impl LlmClient {
                             route_reason: self.resolved_proxy.reason.clone(),
                             latency_ms: ms,
                             http_status: Some(200),
-                            prompt_tokens,
-                            cached_tokens,
-                            completion_tokens,
+                            prompt_tokens: out.prompt_tokens,
+                            cached_tokens: out.cached_tokens,
+                            completion_tokens: out.completion_tokens,
                             chapter_id: meta.chapter_id,
                             chunk_index: meta.chunk_index,
                             chunk_total: meta.chunk_total,
@@ -447,27 +946,77 @@ impl LlmClient {
                         });
 
                         return Ok(LlmResponse {
-                            content,
-                            model,
-                            prompt_tokens,
-                            completion_tokens,
-                            cached_tokens,
+                            content: out.content,
+                            model: out.model,
+                            prompt_tokens: out.prompt_tokens,
+                            completion_tokens: out.completion_tokens,
+                            cached_tokens: out.cached_tokens,
                             latency_ms: ms,
                             uses_proxy: self.resolved_proxy.uses_proxy,
                             proxy_url: self.resolved_proxy.display_proxy(),
                         });
                     }
 
-                    // 某些模型不支持 response_format / reasoning_effort 时自动回退
-                    if status == 400
-                        && (payload.get("response_format").is_some()
-                            || payload.get("reasoning_effort").is_some())
+                    // 若站点停用 /chat/completions 并要求改用 /responses，自动切换为 Responses API 重试
+                    if active_format == LlmApiFormat::OpenaiChat
+                        && !switched_to_responses
+                        && should_auto_switch_to_responses(status, &body_text)
                     {
-                        if let Some(obj) = payload.as_object_mut() {
-                            obj.remove("response_format");
-                            obj.remove("reasoning_effort");
-                        }
+                        switched_to_responses = true;
+                        active_format = LlmApiFormat::OpenaiResponses;
+                        url = build_endpoint_url(
+                            &self.profile.base_url,
+                            active_format,
+                            &self.profile.model,
+                        );
+                        payload = build_request_payload(
+                            active_format,
+                            &self.profile,
+                            messages,
+                            json_mode,
+                            max_tokens,
+                            is_reasoning,
+                        );
+                        attempt = attempt.saturating_sub(1);
                         continue;
+                    }
+
+                    // 某些模型不支持可选参数（如 response_format / reasoning_effort / temperature）时自动剥离并重试一次
+                    if status == 400 && !stripped_optional_params {
+                        let mut changed = false;
+                        match active_format {
+                            LlmApiFormat::OpenaiChat => {
+                                if let Some(obj) = payload.as_object_mut() {
+                                    changed |= obj.remove("response_format").is_some();
+                                    changed |= obj.remove("reasoning_effort").is_some();
+                                }
+                            }
+                            LlmApiFormat::OpenaiResponses => {
+                                if let Some(obj) = payload.as_object_mut() {
+                                    changed |= obj.remove("text").is_some();
+                                    changed |= obj.remove("reasoning").is_some();
+                                    changed |= obj.remove("temperature").is_some();
+                                }
+                            }
+                            LlmApiFormat::Anthropic => {
+                                if let Some(obj) = payload.as_object_mut() {
+                                    changed |= obj.remove("temperature").is_some();
+                                }
+                            }
+                            LlmApiFormat::Gemini => {
+                                if let Some(gc) = payload
+                                    .get_mut("generationConfig")
+                                    .and_then(Value::as_object_mut)
+                                {
+                                    changed |= gc.remove("responseMimeType").is_some();
+                                }
+                            }
+                        }
+                        if changed {
+                            stripped_optional_params = true;
+                            attempt = attempt.saturating_sub(1);
+                            continue;
+                        }
                     }
 
                     let preview: String = body_text.chars().take(240).collect();
@@ -489,7 +1038,7 @@ impl LlmClient {
 
                     let retryable = err.retryable;
                     last_err = Some(err);
-                    if !retryable || attempt == max_attempts {
+                    if !retryable || attempt >= max_attempts {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
@@ -553,7 +1102,7 @@ impl LlmClient {
             .chat(
                 &msgs,
                 false,
-                Some(32),
+                Some(256),
                 LlmCallMeta {
                     step_label: "连通性测试".to_string(),
                     stage: "test".to_string(),
@@ -583,5 +1132,93 @@ mod tests {
         let v = extract_and_repair_json(raw).expect("should repair truncated json");
         assert_eq!(v["summary"], "测试");
         assert_eq!(v["segments"][0]["id"], "c1");
+    }
+
+    #[test]
+    fn builds_endpoints_for_all_four_api_formats() {
+        assert_eq!(
+            build_endpoint_url("https://api.deepseek.com", LlmApiFormat::OpenaiChat, "deepseek-chat"),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert_eq!(
+            build_endpoint_url("https://relay.example.com/v1", LlmApiFormat::OpenaiResponses, "gpt-5"),
+            "https://relay.example.com/v1/responses"
+        );
+        assert_eq!(
+            build_endpoint_url("https://api.openai.com", LlmApiFormat::OpenaiResponses, "gpt-5"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            build_endpoint_url("https://relay.example.com/v1/chat/completions", LlmApiFormat::OpenaiResponses, "gpt-5"),
+            "https://relay.example.com/v1/responses"
+        );
+        assert_eq!(
+            build_endpoint_url("https://api.anthropic.com", LlmApiFormat::Anthropic, "claude-sonnet-4-5"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            build_endpoint_url("https://api.anthropic.com/v1", LlmApiFormat::Anthropic, "claude-sonnet-4-5"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            build_endpoint_url("https://generativelanguage.googleapis.com/v1beta", LlmApiFormat::Gemini, "gemini-2.5-flash"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert_eq!(
+            build_endpoint_url("https://generativelanguage.googleapis.com", LlmApiFormat::Gemini, "models/gemini-2.5-pro"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+    }
+
+    #[test]
+    fn parses_responses_anthropic_and_gemini_outputs() {
+        // OpenAI Responses JSON
+        let resp_json = r#"{
+            "model": "gpt-5-mini",
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "message", "content": [{"type": "output_text", "text": "{\"ok\":true}"}]}
+            ],
+            "usage": {"input_tokens": 120, "output_tokens": 18, "input_tokens_details": {"cached_tokens": 40}}
+        }"#;
+        let out = parse_provider_response(LlmApiFormat::OpenaiResponses, resp_json, "fallback").unwrap();
+        assert_eq!(out.content, r#"{"ok":true}"#);
+        assert_eq!(out.prompt_tokens, 120);
+        assert_eq!(out.cached_tokens, 40);
+        assert_eq!(out.completion_tokens, 18);
+
+        // OpenAI Responses SSE fallback
+        let resp_sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.2-codex\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n";
+        let sse_out = parse_provider_response(LlmApiFormat::OpenaiResponses, resp_sse, "fallback").unwrap();
+        assert_eq!(sse_out.content, "ok");
+        assert_eq!(sse_out.model, "gpt-5.2-codex");
+
+        // Anthropic Messages JSON
+        let anth_json = r#"{
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "hello claude"}],
+            "usage": {"input_tokens": 80, "output_tokens": 12, "cache_read_input_tokens": 30}
+        }"#;
+        let a_out = parse_provider_response(LlmApiFormat::Anthropic, anth_json, "fallback").unwrap();
+        assert_eq!(a_out.content, "hello claude");
+        assert_eq!(a_out.cached_tokens, 30);
+
+        // Google Gemini JSON (skips thought parts)
+        let gem_json = r#"{
+            "modelVersion": "gemini-2.5-flash",
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"thought": true, "text": "internal thought"},
+                        {"text": "{\"status\":\"ok\"}"}
+                    ]
+                }
+            }],
+            "usageMetadata": {"promptTokenCount": 55, "candidatesTokenCount": 9, "cachedContentTokenCount": 15}
+        }"#;
+        let g_out = parse_provider_response(LlmApiFormat::Gemini, gem_json, "fallback").unwrap();
+        assert_eq!(g_out.content, r#"{"status":"ok"}"#);
+        assert_eq!(g_out.prompt_tokens, 55);
+        assert_eq!(g_out.cached_tokens, 15);
     }
 }

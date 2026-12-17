@@ -10,12 +10,19 @@ export function HomePage() {
     refreshProjects,
     setNav,
     setShowNewProjectDialog,
+    confirmAction,
     notify,
     bootstrap,
   } = useAppStore();
 
   const handleDelete = async (id: string, title: string) => {
-    if (!confirm(`确定删除项目《${title}》吗？（已导出的成品音频目录将会保留）`)) return;
+    const confirmed = await confirmAction({
+      title: `删除项目《${title}》？`,
+      description: "将移除项目数据库与临时缓存；已导出的成品 MP3 音频目录仍会被安全保留。",
+      confirmLabel: "确认删除",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     try {
       await api.deleteProject(id, true);
       await refreshProjects();

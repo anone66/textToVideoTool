@@ -10,6 +10,7 @@ import {
   X,
   AudioWaveform,
 } from "lucide-react";
+import { UiSlider } from "@/components/ui";
 import { toAudioUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
@@ -181,35 +182,34 @@ export function AudioPlayerDock() {
             </button>
           </div>
 
-          <div className="flex w-full max-w-xl items-center gap-2 text-[11px] tabular-nums text-[var(--nv-text-muted)]">
+          <div className="flex w-full max-w-xl items-center gap-2.5 text-[11px] tabular-nums text-[var(--nv-text-muted)]">
             <span className="w-9 text-right">{formatTime(currentTime)}</span>
-            <input
-              type="range"
+            <UiSlider
+              size="sm"
               min={0}
               max={duration || 1}
               step={0.1}
               value={Math.min(currentTime, duration || 1)}
-              onChange={(e) => {
-                const v = Number(e.target.value);
+              onValueChange={(v) => {
                 setCurrentTime(v);
                 if (audioRef.current) audioRef.current.currentTime = v;
               }}
-              className="h-1 flex-1 cursor-pointer accent-[var(--nv-primary)]"
+              className="flex-1"
             />
             <span className="w-9">{formatTime(duration)}</span>
           </div>
         </div>
 
         <div className="flex w-44 items-center justify-end gap-2">
-          <Volume2 className="h-4 w-4 text-[var(--nv-text-muted)]" />
-          <input
-            type="range"
+          <Volume2 className="h-4 w-4 shrink-0 text-[var(--nv-text-muted)]" />
+          <UiSlider
+            size="sm"
             min={0}
             max={1}
             step={0.02}
             value={volume}
-            onChange={(e) => setVolume(Number(e.target.value))}
-            className="h-1 w-24 cursor-pointer accent-[var(--nv-primary)]"
+            onValueChange={setVolume}
+            className="w-24"
           />
           <button
             onClick={closePlayer}

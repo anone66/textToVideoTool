@@ -11,6 +11,7 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { UiSelect } from "@/components/ui";
 import { api, pickDirectory } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { ChapterStatus, WorkflowMode } from "@/types/models";
@@ -38,6 +39,7 @@ export function ChaptersPage() {
     playPlaylist,
     setNav,
     setPipelineRunning,
+    confirmAction,
     notify,
   } = useAppStore();
 
@@ -173,7 +175,13 @@ export function ChaptersPage() {
   const handleReset = async () => {
     const ids = Array.from(selected);
     if (ids.length === 0) return;
-    if (!confirm(`确定重置所选 ${ids.length} 个章节（清空标注与缓存以全新重跑）？`)) return;
+    const confirmed = await confirmAction({
+      title: `重置所选 ${ids.length} 个章节？`,
+      description: "将清空所选章节的剧本标注与语音片段缓存，以便重新从头标注与合成（不影响其他章节）。",
+      confirmLabel: "确认重置",
+      tone: "warning",
+    });
+    if (!confirmed) return;
     setBusy(true);
     try {
       await api.resetChaptersForReprocess(ids);
@@ -226,17 +234,19 @@ export function ChaptersPage() {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--nv-border)] px-6 py-4">
         <div className="flex items-center gap-3">
           <h1 className="text-lg font-semibold">{activeProject.book.title}</h1>
-          <select
+          <UiSelect
             value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value)}
-            className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-2.5 py-1 text-xs outline-none"
-          >
-            <option value="all">全部状态 ({chapters.length})</option>
-            <option value="raw">未处理</option>
-            <option value="annotated">待审校</option>
-            <option value="done">已完成</option>
-            <option value="failed">失败</option>
-          </select>
+            onValueChange={setFilterStatus}
+            size="sm"
+            className="w-40"
+            options={[
+              { value: "all", label: `全部状态 (${chapters.length})` },
+              { value: "raw", label: "未处理", dotColor: "#64748b" },
+              { value: "annotated", label: "待审校", dotColor: "#f59e0b" },
+              { value: "done", label: "已完成", dotColor: "#16a34a" },
+              { value: "failed", label: "失败", dotColor: "#dc2626" },
+            ]}
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

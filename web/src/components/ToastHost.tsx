@@ -6,8 +6,16 @@ export function ToastHost() {
   if (toasts.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed right-5 bottom-20 z-50 flex flex-col gap-2">
+    <div className="pointer-events-none fixed right-5 bottom-20 z-[100] flex flex-col gap-2">
       {toasts.map((t) => {
+        const accentBorder =
+          t.kind === "success"
+            ? "border-l-emerald-500"
+            : t.kind === "error"
+              ? "border-l-red-500"
+              : t.kind === "warning"
+                ? "border-l-amber-500"
+                : "border-l-[var(--nv-primary)]";
         const icon =
           t.kind === "success" ? (
             <CheckCircle2 className="h-4 w-4 text-[var(--nv-success)]" />
@@ -23,7 +31,7 @@ export function ToastHost() {
         return (
           <div
             key={t.id}
-            className="pointer-events-auto flex max-w-sm items-start gap-2.5 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3.5 py-2.5 text-sm shadow-lg"
+            className={`nv-popover-animate pointer-events-auto flex max-w-sm items-start gap-2.5 rounded-xl border border-[var(--nv-border)] border-l-[3px] ${accentBorder} bg-[var(--nv-surface)]/95 px-3.5 py-2.5 text-sm backdrop-blur-md`}
           >
             <span className="mt-0.5 shrink-0">{icon}</span>
             <span className="flex-1 leading-snug">{t.message}</span>

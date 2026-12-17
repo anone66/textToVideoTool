@@ -22,7 +22,7 @@ pub use importer::{
 };
 pub use llm_client::{
     ChatMessage, LlmCallMeta, LlmClient, LlmError, LlmRequestEvent, LlmResponse,
-    RequestEventHook, RouteEventHook, build_chat_url, extract_and_repair_json,
+    RequestEventHook, RouteEventHook, build_chat_url, build_endpoint_url, extract_and_repair_json,
 };
 pub use renderer::{
     InlineDictItem, RenderedPayload, compute_scene_carry_emotions, extract_paragraph_key,

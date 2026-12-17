@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react";
 import { Music, Play, Plus, Trash2, Volume2 } from "lucide-react";
+import { UiSelect, UiSlider } from "@/components/ui";
 import { api, pickFile } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type { BgmMode } from "@/types/models";
@@ -12,6 +14,16 @@ export function BgmPage() {
     playSingle,
     notify,
   } = useAppStore();
+
+  const [bgmVolumeDraft, setBgmVolumeDraft] = useState<number>(
+    activeProject?.book.bgm_volume_db ?? -18
+  );
+
+  useEffect(() => {
+    if (activeProject) {
+      setBgmVolumeDraft(activeProject.book.bgm_volume_db);
+    }
+  }, [activeProject?.book.id, activeProject?.book.bgm_volume_db]);
 
   const handleImport = async () => {
     const picked = await pickFile([
@@ -73,46 +85,59 @@ export function BgmPage() {
 
       {activeProject && (
         <section className="grid grid-cols-1 gap-4 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-5 md:grid-cols-3">
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-[var(--nv-text-muted)]">当前项目 BGM 模式</span>
-            <select
+          <div className="space-y-1.5 text-xs">
+            <span className="block font-medium text-[var(--nv-text-muted)]">当前项目 BGM 模式</span>
+            <UiSelect
               value={activeProject.book.bgm_mode}
-              onChange={(e) => updateProjectBgm({ bgm_mode: e.target.value as BgmMode })}
-              className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-sm outline-none"
-            >
-              <option value="off">关闭（纯人声）</option>
-              <option value="fixed">整章固定铺底（推荐）</option>
-            </select>
-          </label>
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-[var(--nv-text-muted)]">默认铺底曲目</span>
-            <select
-              value={activeProject.book.default_bgm_id}
-              onChange={(e) => updateProjectBgm({ default_bgm_id: e.target.value })}
-              className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-sm outline-none"
-            >
-              <option value="">未选择曲目</option>
-              {bgmTracks.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name} ({Math.round(t.duration_sec)}s)
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1.5 text-xs">
-            <span className="font-medium text-[var(--nv-text-muted)]">
-              铺底基准音量：{activeProject.book.bgm_volume_db.toFixed(1)} dB
-            </span>
-            <input
-              type="range"
-              min={-30}
-              max={-6}
-              step={0.5}
-              value={activeProject.book.bgm_volume_db}
-              onChange={(e) => updateProjectBgm({ bgm_volume_db: Number(e.target.value) })}
-              className="mt-2 w-full accent-[var(--nv-primary)]"
+              onValueChange={(v) => updateProjectBgm({ bgm_mode: v as BgmMode })}
+              surface="surface"
+              className="w-full"
+              options={[
+                { value: "off", label: "关闭（纯人声）", description: "不混入背景音乐" },
+                {
+                  value: "fixed",
+                  label: "整章固定铺底（推荐）",
+                  description: "循环铺底并启用人声侧链闪避",
+                },
+              ]}
             />
-          </label>
+          </div>
+          <div className="space-y-1.5 text-xs">
+            <span className="block font-medium text-[var(--nv-text-muted)]">默认铺底曲目</span>
+            <UiSelect
+              value={activeProject.book.default_bgm_id}
+              onValueChange={(v) => updateProjectBgm({ default_bgm_id: v })}
+              surface="surface"
+              className="w-full"
+              placeholder="未选择曲目"
+              options={[
+                { value: "", label: "未选择曲目" },
+                ...bgmTracks.map((t) => ({
+                  value: t.id,
+                  label: t.name,
+                  badge: `${Math.round(t.duration_sec)}s`,
+                })),
+              ]}
+            />
+          </div>
+          <div className="space-y-1.5 text-xs">
+            <div className="flex items-center justify-between font-medium text-[var(--nv-text-muted)]">
+              <span>铺底基准音量</span>
+              <span className="rounded-md bg-[var(--nv-surface)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--nv-primary)]">
+                {bgmVolumeDraft.toFixed(1)} dB
+              </span>
+            </div>
+            <div className="pt-2">
+              <UiSlider
+                min={-30}
+                max={-6}
+                step={0.5}
+                value={bgmVolumeDraft}
+                onValueChange={setBgmVolumeDraft}
+                onValueCommit={(v) => updateProjectBgm({ bgm_volume_db: v })}
+              />
+            </div>
+          </div>
         </section>
       )}
 
