@@ -544,4 +544,37 @@ def build_stylesheet(t: M3Tokens, icons_dir: Path | None = None) -> str:
         border: 1px solid {t.outline};
         border-radius: 14px;
     }}
+
+    /* 可拖拽分屏手柄与胶囊分段切换条 */
+    QSplitter::handle {{
+        background-color: transparent;
+    }}
+    QSplitter::handle:vertical {{
+        height: 6px;
+        margin: 1px 220px;
+        border-radius: 3px;
+        background-color: {t.outline};
+    }}
+    QSplitter::handle:vertical:hover {{
+        background-color: {t.primary};
+    }}
+    QPushButton#SegmentTab {{
+        background-color: transparent;
+        color: {t.text_secondary};
+        border: 1px solid transparent;
+        border-radius: 15px;
+        padding: 4px 14px;
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    QPushButton#SegmentTab:hover {{
+        background-color: {t.nav_hover_pill};
+        color: {t.text_primary};
+    }}
+    QPushButton#SegmentTab[active="true"] {{
+        background-color: {t.nav_active_pill};
+        color: {t.nav_active_text};
+        border: 1px solid transparent;
+        font-weight: 600;
+    }}
     """

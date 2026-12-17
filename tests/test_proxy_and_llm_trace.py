@@ -281,6 +281,27 @@ def test_settings_and_queue_ui_proxy_and_llm_timeline(tmp_path: Path) -> None:
     assert "✓" in win.queue_page._llm_route_chip.text()
     assert "LLM:代理✓" in win._proxy_pill_btn.text()
 
+    # 验证队列页多视角切换（双栏同看 / 章节进度 / LLM 请求耗时 / 执行日志）
+    win.queue_page.set_active_view("chapters")
+    assert not win.queue_page._chapter_panel.isHidden()
+    assert win.queue_page._trace_panel.isHidden()
+    assert win.queue_page._log_panel.isHidden()
+
+    win.queue_page.set_active_view("llm")
+    assert win.queue_page._chapter_panel.isHidden()
+    assert not win.queue_page._trace_panel.isHidden()
+    assert win.queue_page._log_panel.isHidden()
+
+    win.queue_page.set_active_view("logs")
+    assert win.queue_page._chapter_panel.isHidden()
+    assert win.queue_page._trace_panel.isHidden()
+    assert not win.queue_page._log_panel.isHidden()
+
+    win.queue_page.set_active_view("split")
+    assert not win.queue_page._chapter_panel.isHidden()
+    assert not win.queue_page._trace_panel.isHidden()
+    assert win.queue_page._log_panel.isHidden()
+
     # 主题切换不应报错
     win.apply_theme("dark")
     win.apply_theme("light")

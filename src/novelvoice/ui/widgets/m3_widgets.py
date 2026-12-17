@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -95,6 +96,8 @@ class M3Chip(QLabel):
         self._kind: ChipKind = kind
         self._tokens: M3Tokens = LIGHT_TOKENS
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(24)
         self._refresh_style()
 
     def set_chip(self, text: str, kind: ChipKind) -> None:
