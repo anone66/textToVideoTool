@@ -872,24 +872,96 @@ class PipelineOrchestrator:
         finally:
             self.control_gate.set_on_state_change(None)
 
+    def reset_chapters_for_reprocess(
+        self,
+        chapter_ids: list[str],
+        *,
+        remove_export_files: bool = True,
+    ) -> dict[str, int]:
+        """彻底清理指定章节的旧分句、LLM 标注、独占音频缓存与旧导出文件，使其回退至 RAW 状态。"""
+        cache_root = self.clip_cache.cache_root.resolve()
+        chapters_reset = 0
+        cache_files_removed = 0
+        exports_removed = 0
+
+        for cid in chapter_ids:
+            unreferenced_clips, old_export_path = self.repo.reset_chapter_for_reprocess(cid)
+            chapters_reset += 1
+
+            seen_paths: set[Path] = set()
+            for cache_key, file_path in unreferenced_clips:
+                if file_path:
+                    try:
+                        p = Path(file_path).resolve()
+                        if cache_root in p.parents and p not in seen_paths and p.is_file():
+                            p.unlink(missing_ok=True)
+                            seen_paths.add(p)
+                            cache_files_removed += 1
+                    except OSError as exc:
+                        logger.warning("删除旧音频缓存失败 %s: %s", file_path, exc)
+
+                if len(cache_key) >= 2:
+                    for ext in (self.config.fish.format, "mp3", "wav", "pcm", "opus"):
+                        try:
+                            cand = self.clip_cache.path_for(cache_key, ext).resolve()
+                            if cand not in seen_paths and cand.is_file():
+                                cand.unlink(missing_ok=True)
+                                seen_paths.add(cand)
+                                cache_files_removed += 1
+                        except OSError as exc:
+                            logger.warning("删除旧缓存键 %s.%s 失败: %s", cache_key[:12], ext, exc)
+
+            if remove_export_files and old_export_path:
+                try:
+                    exp_p = Path(old_export_path)
+                    if exp_p.is_file():
+                        exp_p.unlink(missing_ok=True)
+                        exports_removed += 1
+                except OSError as exc:
+                    logger.warning("删除旧导出文件失败 %s: %s", old_export_path, exc)
+
+        return {
+            "chapters_reset": chapters_reset,
+            "cache_files_removed": cache_files_removed,
+            "exports_removed": exports_removed,
+        }
+
     async def run_chapters(
         self,
         book: Book,
         chapter_ids: list[str],
         *,
+        force_reprocess: bool = False,
         on_progress: Callable[[str], None] | None = None,
         on_clip_progress: Callable[[int, int, str], None] | None = None,
         on_rate_limit: Callable[[str], None] | None = None,
         on_chapter_done: Callable[[ChapterRunOutcome], None] | None = None,
         on_pipeline_progress: Callable[[PipelineProgressSnapshot], None] | None = None,
     ) -> list[ChapterRunOutcome]:
-        """三阶段流式并发流水线：多章多块并发批注 -> 已完结章节受限并发语音合成 -> 多核多线程音频合并导出。"""
+        """三阶段流式并发流水线：多章多块并发批注 -> 已完结章节受限并发语音合成 -> 多核多线程音频合并导出。
+
+        当 force_reprocess=True 时，会先清空目标章节的旧分句、LLM 标注、独占音频缓存与旧导出文件，
+        并跳过 Fish 音频缓存，从切分与批注阶段完全重新执行。
+        """
         all_chapters = self.repo.list_chapters()
         by_id = {c.id: c for c in all_chapters}
-        by_index = {c.chapter_index: c for c in all_chapters}
-        ordered_targets = [by_id[cid] for cid in chapter_ids if cid in by_id]
+        unique_ids = list(dict.fromkeys(chapter_ids))
+        ordered_targets = [by_id[cid] for cid in unique_ids if cid in by_id]
         if not ordered_targets:
             return []
+
+        if force_reprocess:
+            stats = self.reset_chapters_for_reprocess([c.id for c in ordered_targets])
+            if on_progress:
+                on_progress(
+                    f"已清空 {stats['chapters_reset']} 章旧记录"
+                    f"（清理音频缓存 {stats['cache_files_removed']} 项、旧导出 {stats['exports_removed']} 项），准备完全重新处理..."
+                )
+            all_chapters = self.repo.list_chapters()
+            by_id = {c.id: c for c in all_chapters}
+            ordered_targets = [by_id[cid] for cid in unique_ids if cid in by_id]
+
+        by_index = {c.chapter_index: c for c in all_chapters}
 
         outcome_by_idx: dict[int, ChapterRunOutcome] = {}
 
@@ -1174,6 +1246,7 @@ class PipelineOrchestrator:
                     rate_limiter=shared_fish_limiter,
                     on_clip_active_delta=tracker.on_clip_active_delta,
                     control_gate=self.control_gate,
+                    bypass_cache=force_reprocess,
                 )
                 if synth.halted_kind:
                     halt_out = ChapterRunOutcome(

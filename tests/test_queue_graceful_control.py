@@ -331,9 +331,11 @@ def test_queue_page_single_state_machine_and_row_actions_ui(tmp_path: Path) -> N
 
     # 验证各行独立按钮
     assert qp._chapter_table.columnCount() == 6
-    # c1 done -> 无操作按钮，仅显示 —
-    assert qp._row_actions[0][0].isHidden()
-    assert not qp._row_actions[0][2].isHidden()
+    # c1 done -> 显示「完全重做」（队列运行中暂禁用）
+    assert qp._row_actions[0][0].text() == "完全重做"
+    assert not qp._row_actions[0][0].isHidden()
+    assert not qp._row_actions[0][0].isEnabled()
+    assert qp._row_actions[0][1].isHidden()
     # c2 synthesizing -> 暂停 / 中止
     assert qp._row_actions[1][0].text() == "暂停"
     assert qp._row_actions[1][1].text() == "中止"
@@ -368,10 +370,12 @@ def test_queue_page_single_state_machine_and_row_actions_ui(tmp_path: Path) -> N
     qp.apply_pipeline_snapshot(_make_snap("cancelling", 1, rows))
     assert qp._cancel_btn.text() == "强制立即中断"
 
-    # 6. 队列完成后 -> 隐藏全局控制按钮，已中止章的「重试」变为可点击
+    # 6. 队列完成后 -> 隐藏全局控制按钮，已完成章的「完全重做」与已中止章的「重试」变为可点击
     qp.apply_pipeline_snapshot(_make_snap("done", 0, rows))
     assert qp._pause_resume_btn.isHidden()
     assert qp._cancel_btn.isHidden()
+    assert qp._row_actions[0][0].isEnabled()
     assert qp._row_actions[3][0].isEnabled()
 
     win.close()
+    ctx.shutdown()

@@ -206,6 +206,7 @@ class ReviewItemDelegate(QStyledItemDelegate):
 class ReviewPage(QWidget):
     preview_segment_requested = Signal(object, bool)  # Segment, bypass_cache
     synthesize_chapter_requested = Signal(str)  # chapter_id
+    reprocess_chapter_requested = Signal(str)  # chapter_id
     notify_requested = Signal(str)
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
@@ -237,11 +238,16 @@ class ReviewPage(QWidget):
         self._filter_combo.addItem("仅看对白", "dialogue")
         self._filter_combo.currentIndexChanged.connect(self._apply_filter)
 
+        self._reprocess_chapter_btn = M3Button("完全重处理本章", variant="outlined", icon_name="refresh")
+        self._reprocess_chapter_btn.setToolTip("清空本章旧分句、LLM 标注、音频缓存与导出文件，从头重新处理")
+        self._reprocess_chapter_btn.clicked.connect(self._reprocess_current_chapter)
+
         self._mark_reviewed_btn = M3Button("确认审校并合成导出", variant="filled", icon_name="check")
         self._mark_reviewed_btn.clicked.connect(self._mark_reviewed_and_synth)
 
         head.addWidget(self._chapter_combo, 1)
         head.addWidget(self._filter_combo)
+        head.addWidget(self._reprocess_chapter_btn)
         head.addWidget(self._mark_reviewed_btn)
         root.addLayout(head)
 
@@ -302,7 +308,7 @@ class ReviewPage(QWidget):
 
     def apply_theme(self, tokens: M3Tokens) -> None:
         self._tokens = tokens
-        for w in (self._mark_reviewed_btn, self._bytes_chip, self._listen_btn, self._redo_btn):
+        for w in (self._reprocess_chapter_btn, self._mark_reviewed_btn, self._bytes_chip, self._listen_btn, self._redo_btn):
             w.apply_theme(tokens)
 
     def open_chapter(self, chapter_id: str) -> None:
@@ -421,3 +427,8 @@ class ReviewPage(QWidget):
             return
         repo.update_chapter_status(self._current_chapter_id, ChapterStatus.REVIEWED, error_message="")
         self.synthesize_chapter_requested.emit(self._current_chapter_id)
+
+    def _reprocess_current_chapter(self) -> None:
+        if not self.ctx.current_repo or not self._current_chapter_id:
+            return
+        self.reprocess_chapter_requested.emit(self._current_chapter_id)

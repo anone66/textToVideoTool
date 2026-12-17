@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from novelvoice.app.orchestrator import ChapterRunOutcome, PipelineProgressSnapshot
 from novelvoice.core.llm_client import LlmRequestEvent
-from novelvoice.core.models import Segment, WorkflowMode
+from novelvoice.core.models import ChapterStatus, Segment, WorkflowMode
 from novelvoice.infra.proxy import RouteStatusReport, resolve_proxy_for_target
 from novelvoice.ui.context import AppContext
 from novelvoice.ui.pages.bgm_page import BgmPage
@@ -232,6 +232,7 @@ class MainWindow(QMainWindow):
         self.home_page.go_settings_requested.connect(lambda: self.navigate_to("settings"))
 
         self.chapters_page.run_chapters_requested.connect(self._run_chapters)
+        self.chapters_page.reprocess_chapters_requested.connect(self._reprocess_chapters)
         self.chapters_page.open_review_requested.connect(self._open_chapter_review)
         self.chapters_page.play_audio_requested.connect(self.audio_player.play_file)
         self.chapters_page.enqueue_playlist_requested.connect(self._enqueue_playlist)
@@ -244,6 +245,7 @@ class MainWindow(QMainWindow):
 
         self.review_page.preview_segment_requested.connect(self._preview_segment)
         self.review_page.synthesize_chapter_requested.connect(self._synthesize_single_chapter)
+        self.review_page.reprocess_chapter_requested.connect(lambda cid: self._reprocess_chapters([cid]))
         self.review_page.notify_requested.connect(self.show_toast)
 
         self.bgm_page.play_audio_requested.connect(self.audio_player.play_file)
@@ -257,6 +259,7 @@ class MainWindow(QMainWindow):
         self.queue_page.chapter_resume_requested.connect(self._resume_chapter)
         self.queue_page.chapter_cancel_requested.connect(self._cancel_chapter)
         self.queue_page.chapter_retry_requested.connect(self._retry_chapter)
+        self.queue_page.chapter_reprocess_requested.connect(lambda cid: self._reprocess_chapters([cid]))
 
         self.settings_page.theme_changed.connect(self.apply_theme)
         self.settings_page.settings_saved.connect(self._refresh_all_pages)
@@ -443,9 +446,12 @@ class MainWindow(QMainWindow):
         else:
             self.show_toast(f"该章节已在播放列表中（共 {total} 首）")
 
-    def _run_chapters(self, chapter_ids: list[str]) -> None:
+    def _run_chapters(self, chapter_ids: list[str], *, force_reprocess: bool = False) -> None:
         book = self.ctx.current_book
         if not book:
+            return
+        if self.queue_page._is_queue_live:
+            self.show_toast("当前队列正在运行中，请先等待结束或中止后再启动新任务")
             return
         need_fish = book.workflow_mode == WorkflowMode.AUTO
         if not self._ensure_keys_ready(need_llm=True, need_fish=need_fish):
@@ -453,20 +459,21 @@ class MainWindow(QMainWindow):
         # 释放可能正在播放的 MP3 文件句柄，避免 Windows 重新导出时文件占用报错
         self.audio_player.stop_and_hide()
 
-        # 付费模型批量合成前给出费用预估确认
-        model_info = self.ctx.catalog.get_fish_model_info(book.fish_model)
-        if need_fish and not model_info.get("is_free", False) and self.ctx.current_repo:
-            chs = [c for c in self.ctx.current_repo.list_chapters() if c.id in set(chapter_ids)]
-            est_bytes = sum(c.char_count * 3 for c in chs)
-            est_usd = (est_bytes / 1_000_000.0) * float(model_info.get("price_per_m_bytes_usd", 0.0))
-            if est_usd >= self.ctx.config.fish.budget_confirm_usd or len(chs) >= 10:
-                ans = QMessageBox.question(
-                    self,
-                    "付费模型费用确认",
-                    f"即将使用付费模型 {book.fish_model} 处理 {len(chs)} 章，估算约 {est_bytes:,} UTF-8 字节（约 ${est_usd:.2f} USD）。\n确认继续吗？",
-                )
-                if ans != QMessageBox.StandardButton.Yes:
-                    return
+        # 付费模型批量合成前给出费用预估确认（完全重新处理已在前置确认弹窗中说明费用）
+        if not force_reprocess:
+            model_info = self.ctx.catalog.get_fish_model_info(book.fish_model)
+            if need_fish and not model_info.get("is_free", False) and self.ctx.current_repo:
+                chs = [c for c in self.ctx.current_repo.list_chapters() if c.id in set(chapter_ids)]
+                est_bytes = sum(c.char_count * 3 for c in chs)
+                est_usd = (est_bytes / 1_000_000.0) * float(model_info.get("price_per_m_bytes_usd", 0.0))
+                if est_usd >= self.ctx.config.fish.budget_confirm_usd or len(chs) >= 10:
+                    ans = QMessageBox.question(
+                        self,
+                        "付费模型费用确认",
+                        f"即将使用付费模型 {book.fish_model} 处理 {len(chs)} 章，估算约 {est_bytes:,} UTF-8 字节（约 ${est_usd:.2f} USD）。\n确认继续吗？",
+                    )
+                    if ans != QMessageBox.StandardButton.Yes:
+                        return
 
         self.navigate_to("queue")
 
@@ -476,6 +483,7 @@ class MainWindow(QMainWindow):
                 return await orch.run_chapters(
                     book,
                     chapter_ids,
+                    force_reprocess=force_reprocess,
                     on_progress=lambda m: self.ctx.runtime.status_message.emit(m),
                     on_clip_progress=lambda d, t, desc: self.ctx.runtime.clip_progress.emit(d, t, desc),
                     on_rate_limit=lambda m: self.ctx.runtime.rate_limit_notice.emit(m),
@@ -487,7 +495,74 @@ class MainWindow(QMainWindow):
                 if orch.fish_client:
                     await orch.fish_client.aclose()
 
-        self.ctx.runtime.submit("run_chapters", _job, f"批量处理 {len(chapter_ids)} 个章节")
+        if force_reprocess:
+            label = (
+                f"完全重新处理 {self._chapter_display_name(chapter_ids[0])}"
+                if len(chapter_ids) == 1
+                else f"完全重新处理 {len(chapter_ids)} 个章节"
+            )
+        else:
+            label = f"批量处理 {len(chapter_ids)} 个章节"
+        self.ctx.runtime.submit("run_chapters", _job, label)
+
+    def _reprocess_chapters(self, chapter_ids: list[str]) -> None:
+        book = self.ctx.current_book
+        repo = self.ctx.current_repo
+        if not book or not repo:
+            return
+        if self.queue_page._is_queue_live:
+            self.show_toast("当前队列正在运行中，请先等待结束或中止后再重新处理")
+            return
+        unique_ids = list(dict.fromkeys(chapter_ids))
+        id_set = set(unique_ids)
+        targets = [c for c in repo.list_chapters() if c.id in id_set]
+        if not targets:
+            return
+
+        need_fish = book.workflow_mode == WorkflowMode.AUTO
+        if not self._ensure_keys_ready(need_llm=True, need_fish=need_fish):
+            return
+
+        done_cnt = sum(1 for c in targets if c.status == ChapterStatus.DONE)
+        if len(targets) == 1:
+            ch = targets[0]
+            target_desc = f"章节「{ch.chapter_index:03d} {ch.title}」"
+        else:
+            target_desc = f"选中的 {len(targets)} 个章节（其中已完成 {done_cnt} 章）"
+
+        mode_hint = (
+            "按当前最新参数从头执行：重新切分 → 重新 LLM 批注 → 重新合成语音 → 重新混音导出"
+            if need_fish
+            else "按当前最新参数重新切分并执行 LLM 批注，完成后等待人工审校"
+        )
+        lines = [
+            f"确认要对{target_desc}执行「完全重新处理」吗？",
+            "",
+            "将会执行以下操作：",
+            "1. 清空所选章节已有的分句、LLM 情感标注与章节摘要（保留项目角色表与音色选角）；",
+            "2. 清理这些章节独占的旧音频片段缓存及旧导出音频文件；",
+            f"3. {mode_hint}。",
+        ]
+        model_info = self.ctx.catalog.get_fish_model_info(book.fish_model)
+        if need_fish and not model_info.get("is_free", False):
+            est_bytes = sum(c.char_count * 3 for c in targets)
+            est_usd = (est_bytes / 1_000_000.0) * float(model_info.get("price_per_m_bytes_usd", 0.0))
+            lines.append(
+                f"\n费用提示：当前为付费模型 {book.fish_model}，完全重跑将重新计费（约 {est_bytes:,} 字节，估算 ${est_usd:.2f} USD）。"
+            )
+
+        ans = QMessageBox.question(
+            self,
+            "确认完全重新处理",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.queue_page.append_log(f"用户确认完全重新处理：{target_desc}（清空旧标注与音频缓存，从头生成）")
+        self._run_chapters([c.id for c in targets], force_reprocess=True)
 
     def _extract_roles(self) -> None:
         if not self.ctx.current_book or not self._ensure_keys_ready(need_llm=True, need_fish=False):

@@ -299,6 +299,58 @@ class ProjectRepository:
         with self.db.write_conn() as conn:
             conn.execute("DELETE FROM chapters WHERE id = ?", (chapter_id,))
 
+    def reset_chapter_for_reprocess(self, chapter_id: str) -> tuple[list[tuple[str, str]], str]:
+        """重置单个章节用于完全重新处理：清空该章片段、音频片段记录与导出路径，并回退至 RAW 状态。
+
+        保留小说原文、章节 BGM 覆盖、项目角色表、音色分配与历史用量日志。
+        返回：(仅被本章节引用的 (cache_key, file_path) 列表, 旧导出文件路径)。
+        """
+        now = utc_now_iso()
+        with self.db.write_conn() as conn:
+            ch_row = conn.execute(
+                "SELECT export_path FROM chapters WHERE id = ?",
+                (chapter_id,),
+            ).fetchone()
+            old_export_path = str(ch_row["export_path"] or "") if ch_row else ""
+
+            clip_rows = conn.execute(
+                """
+                SELECT cache_key, file_path
+                FROM clips
+                WHERE chapter_id = ? AND cache_key != '' AND cache_key NOT LIKE 'merged:%'
+                """,
+                (chapter_id,),
+            ).fetchall()
+            candidates: list[tuple[str, str]] = [
+                (str(r["cache_key"]), str(r["file_path"] or "")) for r in clip_rows
+            ]
+
+            conn.execute("DELETE FROM clips WHERE chapter_id = ?", (chapter_id,))
+            conn.execute("DELETE FROM segments WHERE chapter_id = ?", (chapter_id,))
+            conn.execute(
+                """
+                UPDATE chapters
+                SET status = ?, summary = '', export_path = '', error_message = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (str(ChapterStatus.RAW), now, chapter_id),
+            )
+
+            still_used: set[str] = set()
+            unique_keys = sorted({k for k, _ in candidates if k})
+            # 分批查询，避免 SQLite 变量上限（999）
+            for start in range(0, len(unique_keys), 400):
+                batch = unique_keys[start : start + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT DISTINCT cache_key FROM clips WHERE cache_key IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                still_used.update(str(r["cache_key"]) for r in rows)
+
+            unreferenced = [(k, p) for k, p in candidates if k not in still_used]
+            return unreferenced, old_export_path
+
     # ---------- Characters ----------
 
     def upsert_character(self, character: Character, preserve_existing: bool = False) -> None:

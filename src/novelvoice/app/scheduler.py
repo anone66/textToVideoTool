@@ -115,8 +115,10 @@ class SynthesisScheduler:
         book: Book,
         chapter: Chapter,
         segments: list[Segment],
+        *,
+        bypass_cache: bool = False,
     ) -> tuple[list[Clip], dict[str, list[dict[str, object]]], dict[str, tuple[float, float]]]:
-        """为章节生成/更新单句或连续合句 Clip 计划，保留命中缓存的已完成结果。"""
+        """为章节生成/更新单句或连续合句 Clip 计划；bypass_cache=True 时跳过缓存强制重新合成。"""
         chars_by_id = {c.id: c for c in self.repo.list_characters()}
         assignments = self.repo.list_voice_assignments()
         dict_entries = self.repo.list_dict_entries()
@@ -275,7 +277,7 @@ class SynthesisScheduler:
             )
             dict_items_by_clip[leader_clip_id] = rendered.inline_dict_items
 
-            cached_path = self.clip_cache.get(cache_key, ext=fish_cfg.format)
+            cached_path = None if bypass_cache else self.clip_cache.get(cache_key, ext=fish_cfg.format)
             if cached_path is not None:
                 prev = existing_by_seg.get(leader.id)
                 dur = (
@@ -353,9 +355,12 @@ class SynthesisScheduler:
         rate_limiter: AdaptiveRateLimiter | None = None,
         on_clip_active_delta: Callable[[int], None] | None = None,
         control_gate: TaskControlGate | None = None,
+        bypass_cache: bool = False,
     ) -> SynthesisSummary:
         """并发合成整章未缓存的片段（支持跨章节共享全局限流器），并落盘进度以支持断点续传。"""
-        clips, dict_items_by_clip, prosody_by_clip = self.prepare_chapter_clips(book, chapter, segments)
+        clips, dict_items_by_clip, prosody_by_clip = self.prepare_chapter_clips(
+            book, chapter, segments, bypass_cache=bypass_cache
+        )
         model_id = book.fish_model or self.config.fish.model
         model_info = self.catalog.get_fish_model_info(model_id)
         price_per_m = float(model_info.get("price_per_m_bytes_usd", 0.0))

@@ -118,6 +118,7 @@ class QueuePage(QWidget):
     chapter_resume_requested = Signal(str)
     chapter_cancel_requested = Signal(str)
     chapter_retry_requested = Signal(str)
+    chapter_reprocess_requested = Signal(str)
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -954,6 +955,8 @@ class QueuePage(QWidget):
                 self.chapter_retry_requested.emit(chapter_id)
         elif st in ("cancelled", "failed"):
             self.chapter_retry_requested.emit(chapter_id)
+        elif st == "done" and not self._is_queue_live:
+            self.chapter_reprocess_requested.emit(chapter_id)
 
     def _on_row_secondary_clicked(self, row: int, chapter_id: str) -> None:
         if row >= len(self._row_stages):
@@ -968,7 +971,20 @@ class QueuePage(QWidget):
         _ = chapter_id
         btn1, btn2, done_lbl = self._row_actions[row]
 
-        if stage in ("done", "annotated"):
+        if stage == "done":
+            done_lbl.setVisible(False)
+            self._set_button_style(btn1, "完全重做", "outlined")
+            btn1.setEnabled(not self._is_queue_live)
+            btn1.setToolTip(
+                "等当前队列结束后可完全重新处理该章"
+                if self._is_queue_live
+                else "清空该章旧分句、LLM 标注、音频缓存及导出文件，从头完全重新处理"
+            )
+            btn1.setVisible(True)
+            btn2.setVisible(False)
+            return
+
+        if stage == "annotated":
             btn1.setVisible(False)
             btn2.setVisible(False)
             done_lbl.setVisible(True)

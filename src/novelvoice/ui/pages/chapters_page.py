@@ -43,6 +43,7 @@ _STATUS_DISPLAY: dict[ChapterStatus, tuple[str, ChipKind]] = {
 
 class ChaptersPage(QWidget):
     run_chapters_requested = Signal(list)  # list[chapter_id]
+    reprocess_chapters_requested = Signal(list)  # list[chapter_id]
     open_review_requested = Signal(str)  # chapter_id
     play_audio_requested = Signal(str, str)  # file_path, title
     enqueue_playlist_requested = Signal(list, bool)  # list[PlaylistItem], replace
@@ -76,6 +77,10 @@ class ChaptersPage(QWidget):
         self._auto_switch = M3Switch(True)
         self._auto_switch.toggled.connect(self._on_auto_toggled)
 
+        self._reprocess_btn = M3Button("完全重新处理", variant="outlined", icon_name="refresh")
+        self._reprocess_btn.setToolTip("清空所选章节的旧分句、LLM 标注、音频缓存及导出文件，从头完全重新处理")
+        self._reprocess_btn.clicked.connect(self._on_reprocess_clicked)
+
         self._run_btn = M3Button("一键全自动有声化", variant="filled", icon_name="auto_awesome")
         self._run_btn.clicked.connect(self._on_run_clicked)
 
@@ -93,6 +98,7 @@ class ChaptersPage(QWidget):
         head.addWidget(self._auto_lbl)
         head.addWidget(self._auto_switch)
         head.addSpacing(8)
+        head.addWidget(self._reprocess_btn)
         head.addWidget(self._run_btn)
         root.addLayout(head)
 
@@ -105,11 +111,14 @@ class ChaptersPage(QWidget):
         self._sel_none_btn.clicked.connect(lambda: self._set_all_checked(False))
         self._sel_unfinished_btn = M3Button("仅选未完成", variant="text")
         self._sel_unfinished_btn.clicked.connect(self._select_unfinished)
+        self._sel_done_btn = M3Button("仅选已完成", variant="text")
+        self._sel_done_btn.clicked.connect(self._select_done)
         self._count_lbl = QLabel("")
         self._count_lbl.setObjectName("MutedText")
         sel_bar.addWidget(self._sel_all_btn)
         sel_bar.addWidget(self._sel_none_btn)
         sel_bar.addWidget(self._sel_unfinished_btn)
+        sel_bar.addWidget(self._sel_done_btn)
         sel_bar.addSpacing(12)
         sel_bar.addWidget(self._play_all_btn)
         sel_bar.addWidget(self._batch_export_btn)
@@ -136,7 +145,7 @@ class ChaptersPage(QWidget):
         self._table.setColumnWidth(1, 64)
         self._table.setColumnWidth(3, 84)
         self._table.setColumnWidth(4, 118)
-        self._table.setColumnWidth(5, 255)
+        self._table.setColumnWidth(5, 336)
         card.body_layout.addWidget(self._table)
         root.addWidget(card, 1)
 
@@ -144,6 +153,7 @@ class ChaptersPage(QWidget):
         self._tokens = tokens
         for w in (
             self._auto_switch,
+            self._reprocess_btn,
             self._run_btn,
             self._open_dir_btn,
             self._batch_export_btn,
@@ -151,6 +161,7 @@ class ChaptersPage(QWidget):
             self._sel_all_btn,
             self._sel_none_btn,
             self._sel_unfinished_btn,
+            self._sel_done_btn,
         ):
             w.apply_theme(tokens)
         self.refresh()
@@ -167,9 +178,11 @@ class ChaptersPage(QWidget):
             self._meta_lbl.setText("当前未打开项目，请先在首页创建或打开项目。")
             self._table.setRowCount(0)
             self._run_btn.setEnabled(False)
+            self._reprocess_btn.setEnabled(False)
             return
 
         self._run_btn.setEnabled(True)
+        self._reprocess_btn.setEnabled(True)
         self._title_lbl.setText(f"章节管理 · {book.title}")
         self._auto_switch.blockSignals(True)
         is_auto = book.workflow_mode == WorkflowMode.AUTO
@@ -191,6 +204,7 @@ class ChaptersPage(QWidget):
         )
         self._count_lbl.setText(f"显示 {len(visible)} / {len(self._chapters)} 章")
 
+        self._table.setRowCount(0)
         self._table.setRowCount(len(visible))
         for row, ch in enumerate(visible):
             self._table.setRowHeight(row, 50)
@@ -240,7 +254,8 @@ class ChaptersPage(QWidget):
             rev_btn.clicked.connect(lambda _=False, cid=ch.id: self.open_review_requested.emit(cid))
             act_lay.addWidget(rev_btn)
 
-            if ch.export_path and Path(ch.export_path).is_file():
+            has_audio = bool(ch.export_path and Path(ch.export_path).is_file())
+            if has_audio:
                 play_btn = M3Button("播放", variant="tonal", compact=True)
                 play_btn.apply_theme(self._tokens)
                 play_btn.clicked.connect(
@@ -255,6 +270,15 @@ class ChaptersPage(QWidget):
                     lambda _=False, c=ch: self._enqueue_single_done(c)
                 )
                 act_lay.addWidget(add_q_btn)
+
+            if ch.status == ChapterStatus.DONE or has_audio:
+                reproc_btn = M3Button("重处理", variant="outlined", compact=True)
+                reproc_btn.setToolTip("完全重新处理本章：清空旧分句、LLM 标注、音频缓存及导出文件后从头生成")
+                reproc_btn.apply_theme(self._tokens)
+                reproc_btn.clicked.connect(
+                    lambda _=False, cid=ch.id: self.reprocess_chapters_requested.emit([cid])
+                )
+                act_lay.addWidget(reproc_btn)
 
             act_lay.addStretch()
             self._table.setCellWidget(row, 5, act_wrap)
@@ -305,12 +329,32 @@ class ChaptersPage(QWidget):
                 if cb:
                     cb.setChecked(str(cb.property("chapter_id")) not in done_ids)
 
+    def _select_done(self) -> None:
+        done_ids = {c.id for c in self._chapters if c.status == ChapterStatus.DONE}
+        for row in range(self._table.rowCount()):
+            w = self._table.cellWidget(row, 0)
+            if w:
+                cb = w.findChild(QCheckBox)
+                if cb:
+                    cb.setChecked(str(cb.property("chapter_id")) in done_ids)
+
     def _on_run_clicked(self) -> None:
         ids = self._selected_chapter_ids()
         if not ids:
             QMessageBox.information(self, "未选择章节", "请先勾选至少一个章节。")
             return
         self.run_chapters_requested.emit(ids)
+
+    def _on_reprocess_clicked(self) -> None:
+        ids = self._selected_chapter_ids()
+        if not ids:
+            QMessageBox.information(
+                self,
+                "未选择章节",
+                "请先勾选需要完全重新处理的章节（可点击「仅选已完成」快速勾选全部已完成音频）。",
+            )
+            return
+        self.reprocess_chapters_requested.emit(ids)
 
     def _done_chapters_with_files(self) -> list[Chapter]:
         return [
