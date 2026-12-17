@@ -1,21 +1,23 @@
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-dist/
-build/nuitka_build/
+# 便携用户数据目录（绝对禁止提交）
 data/
-tools/ffmpeg.exe
+dist/
+tools/
+.venv/
+.pytest_cache/
 *.db
 *.db-wal
 *.db-shm
-.DS_Store
 
-# Rust / Cargo / Tauri / Web v2
+# Rust / Cargo / Tauri
 target/
 src-tauri/target/
 src-tauri/gen/
+
+# Web 前端
 web/node_modules/
 web/dist/
 *.tsbuildinfo
+
+# 系统与日志
+.DS_Store
 *.log

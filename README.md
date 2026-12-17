@@ -1,51 +1,60 @@
-# NovelVoice Studio（有声书工坊）
+# NovelVoice Studio（有声书工坊）v2.0
 
-简体中文小说章节有声化 Windows 11 免安装桌面工具（Google Material Design 3 风格界面）。
+简体中文小说章节有声化 Windows 11 免安装桌面工具（**Rust + Tauri v2 + 现代 Studio Web UI + 纯 Rust 广播级音频引擎**）。
 
-## 核心功能（v1.0.10）
+> **v2.0.0 重构亮点**：从 Python + PySide6 + 外置 106 MB FFmpeg 全量重构为纯 Rust 后端与 Tauri v2 桌面端，便携安装包体积从 **110 MB 缩减至 ~6.3 MB（-94%）**，秒级冷启动，全内存 32-bit 浮点双遍母带音质升级，并对 v1.x 全部 `data/` 用户数据 **100% 无损兼容**。
 
-- **简体中文小说导入与智能分章**：自动识别 UTF-8 / GB18030 / GBK / UTF-16 编码，内置简体中文网文卷/章正则并支持自定义预览；自动过滤常见网文广告并转义 `[`、`<`、Markdown 等会干扰 Fish Audio 语法的字符。
-- **DeepSeek 优先的 LLM 精细化标注**：
-  - 默认预置 DeepSeek（`deepseek-chat` / `deepseek-reasoner`），兼顾 Context Caching 固定前缀优化与 JSON Mode 容错修复；同时兼容通义千问、Kimi、智谱 GLM、硅基流动、OpenAI、Ollama 等所有 OpenAI 兼容服务商。
-  - **原文零改动保真校验**：程序先按段落、中文引号和长句完成预切分，LLM 只负责说话人识别与控制标签标注；剥离合法标签后必须与原文 100% 逐字一致，否则自动定向重试或安全降级。
-- **全自动 / 审校双模式可配置**：
-  - **全自动模式**：导入分章 → 角色抽取 → 批标注 → 兜底自动选角 → Fish 单句合成 → BGM 混音 → MP3 导出，一键无人值守。
-  - **审校模式**：标注完成后停在虚拟滚动剧本审校页，支持修改说话人/情绪/演绎指令、查看最终 Fish 渲染文本与单句试听，确认后再合成。
-- **Fish Audio 深度适配（默认 `s3-pro-free`）**：
-  - 严格枚举 `model` 请求头（杜绝拼写错误导致的静默付费回退），支持 `s3-pro-free`（默认免费）、`s3-pro`、`drama-3`、`s2.1-pro`、`s2-pro`。
-  - 针对 `s3-pro-free` 默认低并发（2）+ 请求间隔节流（300ms）+ 429 指数退避 + 自动禁用不支持的 `latency=low`；401/402 自动暂停队列保护。
-  - 单句 SHA-256 内容缓存，中断强退后天然断点续传，修改某一句仅重合成该句。
-- **背景音乐混音、循环播放列表与结构化批量导出**：支持本地 `data/bgm/` 曲目导入试听、整章固定 BGM 循环铺底（默认 -18 dB、片头淡入 2s、片尾淡出 3s）；已合并完成的章节可一键加入底部播放器进行**列表循环 / 单曲循环**播放，并支持按 **`项目 / 章节目录 / 音频文件`** 三级结构批量导出 MP3。
-- **无损数据程序更新**：在「设置 → 程序更新」中支持在线清单/GitHub Releases 检查更新，或直接导入新版便携 `.zip` 更新包，严格排除 `data/` 目录，完整保留全部小说项目、DPAPI 密钥、音频缓存与本地背景音乐。
-- **内置最新 Windows FFmpeg & 便携安全**：仓库 `tools/ffmpeg.exe` 已内置最新版 Windows x64 FFmpeg（静默无黑框执行）；Google Material Design 3 浅/深双主题，Windows 11 直接通过 `crypt32.dll`（DPAPI）加密 API Key，免安装、不写注册表。
+## 核心特性（v2.0.0）
 
-## 本地运行（开发态）
+- **极致轻量便携（~6.3 MB）**：Windows 11 复用系统自带 WebView2，零 Python、零 Qt6、零外置 FFmpeg；不写注册表，解压即用，直接复用原有 `data/` 目录。
+- **纯 Rust 32-bit 浮点广播级音频引擎（`novelvoice-audio`）**：
+  - `symphonia` 多格式解码（MP3 / WAV / FLAC / OGG / AAC / M4A）+ `rubato` FFT Sinc 高精度重采样；
+  - 气口保护首尾静音裁剪 + 12ms 余弦防咔哒淡入淡出 + 片段级有效语音 RMS 温和均衡；
+  - **真双遍 EBU R128 广播级响度归一（`-16.0 LUFS`）+ 4x 过采样真峰值限幅（`-1.5 dBTP`）**，杜绝单遍动态压限的底噪抽吸感；
+  - **BGM 立体声无缝循环 + Lookahead 侧链自动闪避（Sidechain Ducking）**；
+  - 静态链接权威 **LAME** MP3 编码器（192k / 320k）与 TPDF 抖动 WAV，内置 ID3v2.3 标签写入与三级结构化批量导出。
+- **DeepSeek 优先的 LLM 精细化标注与原文零改动校验**：
+  - 支持 DeepSeek 及所有 OpenAI 兼容服务商，兼顾 Context Caching 固定前缀、JSON 截断修复与推理模型兼容；
+  - 简中编码自动识别（UTF-8 / GB18030 / GBK / UTF-16）与网文分章清洗，剥离合法控制标签后与原文 **100% 逐字一致**。
+- **Fish Audio 深度适配与双实时请求追踪**：
+  - 严格枚举 `model` 请求头（默认免费 `s3-pro-free`），内置自适应并发限流与 429 指数退避、401/402 自动保护；
+  - 单句 SHA-256 内容缓存天然断点续传；断网或代理中断自动优雅暂停，恢复后自动刷新系统代理并一键续传；
+  - 合成队列页内置 **Fish 语音请求 / LLM 批注请求双实时追踪列表** 与清晰单一状态机控制栏。
+- **角色圣经、全局兜底音色池与虚拟滚动剧本审校**：
+  - 支持 Fish 中文音色市场检索与即时试听，以及按性别/年龄划分的全局兜底音色池；
+  - 万句级虚拟滚动审校流，支持内联调整说话人/情绪/中文演绎指令/停顿、Fish 渲染文本预览与单句即点即听；
+  - 底部悬浮音频播放器 Dock 支持单句试听、整章列表循环/单曲循环与 0.8x~2.0x 倍速播放。
+- **Windows 原生安全与无损更新**：
+  - 自动读取 Windows 注册表与环境变量系统代理（支持 HTTP / HTTPS / SOCKS5）；
+  - 原生调用 Windows DPAPI（`CryptProtectData`）本地加密 API Key，与 v1.x `data/secrets.bin` 字节级兼容；
+  - 内置 GitHub Releases 在线检查与本地 `.zip` 无损热更新（严格保护并排除 `data/` 目录）。
 
-需要 Python 3.12+ 与 `ffmpeg`：
+## 本地开发与构建
+
+环境要求：Rust stable（1.85+）与 Node.js 22+。
 
 ```bash
-uv sync --extra dev
-uv run novelvoice
+# 运行全部 6 个核心 Rust Crate 单元测试
+cargo test
+
+# 构建现代 Web 前端
+cd web && npm install && npm run build && cd ..
+
+# 构建 Windows 11 便携可执行文件（需在 Windows 11 环境）
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin NovelVoice --features custom-protocol
 ```
 
-运行单元测试：
+## 架构目录
 
-```bash
-QT_QPA_PLATFORM=offscreen uv run pytest tests/ -v
+```text
+├── crates/
+│   ├── novelvoice-domain/     # 领域模型与全局配置（v1.x 兼容）
+│   ├── novelvoice-infra/      # 便携路径、Windows DPAPI、注册表系统代理、日志与无损更新器
+│   ├── novelvoice-storage/    # SQLite WAL 8 表仓储与 SHA-256 片段缓存
+│   ├── novelvoice-core/       # 简中分章清洗、规则切分、LLM 标注校验、Fish 渲染与客户端
+│   ├── novelvoice-audio/      # 纯 Rust 32-bit 浮点广播级音频引擎
+│   └── novelvoice-pipeline/   # 三阶段并发编排器、限流器与优雅任务门控
+├── src-tauri/                 # Tauri v2 桌面宿主层（IPC Commands / Events）
+├── web/                       # React 19 + TypeScript + Vite 6 + Tailwind CSS v4 前端
+└── resources/                 # 模型/标签白名单配置、提示词模板与图标
 ```
-
-## 构建 Windows 11 免安装便携版（双击 `NovelVoice.exe` 运行）
-
-在 Windows 11 机器上执行：
-
-```powershell
-uv sync --extra build
-uv run python build/build_win.py --ffmpeg C:\path\to\ffmpeg.exe
-```
-
-产物位于 `dist/NovelVoice-win64-portable.zip`，解压后双击 `NovelVoice\NovelVoice.exe` 即可直接运行（无需安装 Python 或 FFmpeg）。也可以直接通过仓库内置的 `.github/workflows/build-windows.yml` 在 GitHub Actions 上自动产出 Windows 11 便携包。
-
-## 相关文档
-
-- [软件需求说明书（V1.1 需求确认版）](docs/需求说明书.md)
-- [总体设计方案](docs/总体设计方案.md)
