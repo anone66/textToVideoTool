@@ -479,7 +479,13 @@ async def test_free_fish_model_respects_user_configured_concurrency(tmp_path: Pa
         finally:
             in_flight -= 1
 
-    fish_cfg = FishSettings(model="s3-pro-free", format="wav", concurrency=6, min_interval_ms=0)
+    fish_cfg = FishSettings(
+        model="s3-pro-free",
+        format="wav",
+        concurrency=6,
+        min_interval_ms=0,
+        merge_short_narration=False,
+    )
     cfg = AppConfig(fish=fish_cfg, audio=AudioExportSettings(format="mp3", mp3_bitrate_kbps=128))
     fish = FishAudioClient("fish-key", fish_cfg, catalog, transport=httpx.MockTransport(fish_handler))
     cache = ClipCache(paths.project_dir(book.id) / "cache" / "clips")

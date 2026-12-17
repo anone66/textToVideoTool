@@ -8,9 +8,12 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from novelvoice.core.llm_client import LlmClient, LlmError
+
+if TYPE_CHECKING:
+    from novelvoice.app.control import TaskControlGate
 from novelvoice.core.models import (
     AgeGroup,
     AnnotationSettings,
@@ -229,6 +232,7 @@ class AnnotationResult:
     new_characters: list[Character]
     summary: str
     usage_logs: list[UsageLog]
+    cancelled: bool = False
 
 
 class NovelAnnotator:
@@ -391,6 +395,7 @@ class NovelAnnotator:
         prev_chapter_tail: str = "",
         auto_confirm_new_roles: bool = True,
         llm_semaphore: asyncio.Semaphore | None = None,
+        control_gate: TaskControlGate | None = None,
         on_progress: Callable[[int, int], None] | None = None,
         on_chunk_state: Callable[[int, int, str], None] | None = None,
     ) -> AnnotationResult:
@@ -429,7 +434,7 @@ class NovelAnnotator:
             batch: list[Segment],
             before_ctx: list[Segment],
             after_ctx: list[Segment],
-        ) -> tuple[int, dict[str, dict[str, Any]], list[UsageLog], str]:
+        ) -> tuple[int, dict[str, dict[str, Any]], list[UsageLog], str, bool]:
             nonlocal completed_batches
             batch_result_map: dict[str, dict[str, Any]] = {}
             batch_usage: list[UsageLog] = []
@@ -443,6 +448,10 @@ class NovelAnnotator:
             for attempt in range(3):
                 if not pending_segs:
                     break
+                if control_gate is not None:
+                    if not await control_gate.wait_if_paused(chapter.id):
+                        return b_idx, batch_result_map, batch_usage, batch_summary, True
+
                 input_payload = [
                     {"id": s.id, "type": str(s.seg_type), "text": s.raw_text}
                     for s in pending_segs
@@ -476,21 +485,46 @@ class NovelAnnotator:
                 step_label = f"{chapter.chapter_index:03d} {chapter.title} · 块 {b_idx}/{total_batches}{step_suffix}"
 
                 try:
-                    async with sem:
-                        if on_chunk_state:
-                            on_chunk_state(b_idx, total_batches, "running")
-                        try:
-                            data, resp = await llm_client.chat_json(
-                                messages,
-                                step_label=step_label,
-                                stage="annotate",
-                                chapter_id=chapter.id,
-                                chunk_index=b_idx,
-                                chunk_total=total_batches,
-                            )
-                        finally:
+                    data = None
+                    resp = None
+                    while True:
+                        if control_gate is not None:
+                            if not await control_gate.wait_if_paused(chapter.id):
+                                return b_idx, batch_result_map, batch_usage, batch_summary, True
+                        async with sem:
+                            if control_gate is not None:
+                                if control_gate.is_cancelled(chapter.id):
+                                    return b_idx, batch_result_map, batch_usage, batch_summary, True
+                                if control_gate.is_chapter_paused(chapter.id):
+                                    # 排队拿锁期间被暂停，先释放并发槽再挂起等待，不占其他章节名额
+                                    continue
                             if on_chunk_state:
-                                on_chunk_state(b_idx, total_batches, "idle")
+                                on_chunk_state(b_idx, total_batches, "running")
+                            try:
+                                if control_gate is not None:
+                                    with control_gate.inflight(chapter.id):
+                                        data, resp = await llm_client.chat_json(
+                                            messages,
+                                            step_label=step_label,
+                                            stage="annotate",
+                                            chapter_id=chapter.id,
+                                            chunk_index=b_idx,
+                                            chunk_total=total_batches,
+                                        )
+                                else:
+                                    data, resp = await llm_client.chat_json(
+                                        messages,
+                                        step_label=step_label,
+                                        stage="annotate",
+                                        chapter_id=chapter.id,
+                                        chunk_index=b_idx,
+                                        chunk_total=total_batches,
+                                    )
+                            finally:
+                                if on_chunk_state:
+                                    on_chunk_state(b_idx, total_batches, "idle")
+                            break
+                    assert data is not None and resp is not None
                     batch_usage.append(
                         UsageLog(
                             provider="llm",
@@ -558,7 +592,7 @@ class NovelAnnotator:
                 on_chunk_state(b_idx, total_batches, "done")
             if on_progress:
                 on_progress(completed_batches, total_batches)
-            return b_idx, batch_result_map, batch_usage, batch_summary
+            return b_idx, batch_result_map, batch_usage, batch_summary, False
 
         tasks = [
             asyncio.create_task(_annotate_single_batch(b_idx, batch, before_ctx, after_ctx))
@@ -575,7 +609,21 @@ class NovelAnnotator:
 
         # 按块序确定性合并结果与新角色，避免同章多块并发产生重复角色
         batch_outputs_sorted = sorted(batch_outputs, key=lambda x: x[0])
-        for (b_idx, batch_result_map, batch_usage, batch_summary), (batch, _, _) in zip(
+        any_cancelled = any(x[4] for x in batch_outputs_sorted) or (
+            control_gate is not None and control_gate.is_cancelled(chapter.id)
+        )
+        if any_cancelled:
+            for _, _, batch_usage, _, _ in batch_outputs_sorted:
+                usage_logs.extend(batch_usage)
+            return AnnotationResult(
+                segments=[],
+                new_characters=[],
+                summary="",
+                usage_logs=usage_logs,
+                cancelled=True,
+            )
+
+        for (b_idx, batch_result_map, batch_usage, batch_summary, _), (batch, _, _) in zip(
             batch_outputs_sorted, batch_specs
         ):
             usage_logs.extend(batch_usage)

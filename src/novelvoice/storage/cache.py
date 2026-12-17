@@ -20,17 +20,22 @@ def compute_clip_cache_key(
     mp3_bitrate: int,
     sample_rate: int,
     dict_hash: str = "",
+    temperature: float | None = None,
+    top_p: float | None = None,
 ) -> str:
-    raw = "|".join(
-        [
-            rendered_text,
-            reference_id,
-            fish_model,
-            f"{speed:.2f}:{volume_db:.1f}:{latency}:{int(normalize)}",
-            f"{audio_format}:{mp3_bitrate}:{sample_rate}",
-            dict_hash,
-        ]
-    )
+    parts = [
+        rendered_text,
+        reference_id,
+        fish_model,
+        f"{speed:.2f}:{volume_db:.1f}:{latency}:{int(normalize)}",
+        f"{audio_format}:{mp3_bitrate}:{sample_rate}",
+        dict_hash,
+    ]
+    if temperature is not None or top_p is not None:
+        t_val = 0.65 if temperature is None else float(temperature)
+        p_val = 0.70 if top_p is None else float(top_p)
+        parts.append(f"t={t_val:.2f}:p={p_val:.2f}")
+    raw = "|".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

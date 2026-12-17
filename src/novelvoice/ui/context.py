@@ -111,6 +111,8 @@ class AppContext:
         return orch
 
     def shutdown(self) -> None:
-        if self.active_orchestrator and self.active_orchestrator.scheduler:
-            self.active_orchestrator.scheduler.cancel()
+        if self.active_orchestrator:
+            self.active_orchestrator.cancel_all()
+            if self.active_orchestrator.scheduler:
+                self.active_orchestrator.scheduler.cancel()
         self.runtime.stop()

@@ -45,8 +45,21 @@ _STAGE_CHIP_KIND: dict[str, ChipKind] = {
     "waiting_export": "info",
     "exporting": "info",
     "done": "success",
+    "pausing": "warning",
     "paused": "warning",
+    "cancelling": "warning",
+    "cancelled": "neutral",
     "failed": "error",
+}
+
+_QUEUE_STATE_CHIP: dict[str, tuple[str, ChipKind]] = {
+    "idle": ("空闲", "neutral"),
+    "running": ("运行中", "info"),
+    "pausing": ("等待暂停", "warning"),
+    "paused": ("已暂停", "warning"),
+    "cancelling": ("等待中止", "warning"),
+    "cancelled": ("已中止", "neutral"),
+    "done": ("已完成", "success"),
 }
 
 
@@ -100,6 +113,11 @@ class QueuePage(QWidget):
     pause_requested = Signal()
     resume_requested = Signal()
     cancel_requested = Signal()
+    force_cancel_requested = Signal()
+    chapter_pause_requested = Signal(str)
+    chapter_resume_requested = Signal(str)
+    chapter_cancel_requested = Signal(str)
+    chapter_retry_requested = Signal(str)
 
     def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -109,9 +127,14 @@ class QueuePage(QWidget):
         self._row_chips: list[M3Chip] = []
         self._row_bars: list[QProgressBar] = []
         self._row_pct_labels: list[QLabel] = []
+        self._row_actions: list[tuple[M3Button, M3Button, QLabel]] = []
+        self._row_stages: list[str] = []
         self._last_done_count = -1
         self._log_line_count = 0
         self._active_view: str = "split"
+        self._queue_state: str = "idle"
+        self._inflight_requests: int = 0
+        self._is_queue_live: bool = False
 
         self._llm_trace_order: list[str] = []
         self._llm_trace_events: dict[str, LlmRequestEvent] = {}
@@ -136,14 +159,11 @@ class QueuePage(QWidget):
         head.addWidget(self._state_chip)
         head.addStretch()
 
-        self._pause_btn = M3Button("暂停", variant="outlined", icon_name="pause", compact=True)
-        self._pause_btn.clicked.connect(self.pause_requested.emit)
-        self._resume_btn = M3Button("继续", variant="tonal", icon_name="play", compact=True)
-        self._resume_btn.clicked.connect(self.resume_requested.emit)
+        self._pause_resume_btn = M3Button("暂停队列", variant="outlined", icon_name="pause", compact=True)
+        self._pause_resume_btn.clicked.connect(self._on_global_pause_resume_clicked)
         self._cancel_btn = M3Button("中止队列", variant="danger", icon_name="stop", compact=True)
-        self._cancel_btn.clicked.connect(self.cancel_requested.emit)
-        head.addWidget(self._pause_btn)
-        head.addWidget(self._resume_btn)
+        self._cancel_btn.clicked.connect(self._on_global_cancel_clicked)
+        head.addWidget(self._pause_resume_btn)
         head.addWidget(self._cancel_btn)
         root.addLayout(head)
 
@@ -261,8 +281,8 @@ class QueuePage(QWidget):
         ch_head.addWidget(self._ch_summary_lbl)
         ch_lay.addLayout(ch_head)
 
-        self._chapter_table = QTableWidget(0, 5)
-        self._chapter_table.setHorizontalHeaderLabels(["序号", "章节标题", "当前步骤", "阶段进度", "实时详情"])
+        self._chapter_table = QTableWidget(0, 6)
+        self._chapter_table.setHorizontalHeaderLabels(["序号", "章节标题", "当前步骤", "阶段进度", "实时详情", "操作"])
         self._chapter_table.verticalHeader().setVisible(False)
         self._chapter_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self._chapter_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -272,10 +292,12 @@ class QueuePage(QWidget):
         ch_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         ch_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         ch_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self._chapter_table.setColumnWidth(0, 54)
-        self._chapter_table.setColumnWidth(1, 210)
-        self._chapter_table.setColumnWidth(2, 118)
-        self._chapter_table.setColumnWidth(3, 152)
+        ch_header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self._chapter_table.setColumnWidth(0, 50)
+        self._chapter_table.setColumnWidth(1, 180)
+        self._chapter_table.setColumnWidth(2, 106)
+        self._chapter_table.setColumnWidth(3, 134)
+        self._chapter_table.setColumnWidth(5, 148)
         ch_lay.addWidget(self._chapter_table, 1)
 
         # 面板 B：每一步 LLM 请求与响应时间实时进度表
@@ -332,7 +354,81 @@ class QueuePage(QWidget):
         root.addWidget(detail_card, 1)
 
         self.set_active_view("split")
+        self._sync_global_controls("idle", 0)
         self.refresh_proxy_status()
+
+    def _on_global_pause_resume_clicked(self) -> None:
+        if self._queue_state == "paused":
+            self.resume_requested.emit()
+        elif self._queue_state == "running":
+            self.pause_requested.emit()
+
+    def _on_global_cancel_clicked(self) -> None:
+        if self._queue_state == "cancelling":
+            self.force_cancel_requested.emit()
+        elif self._queue_state in ("running", "pausing", "paused"):
+            self.cancel_requested.emit()
+
+    def _set_button_style(self, btn: M3Button, text: str, variant: str, icon_name: str = "") -> None:
+        btn.setText(text)
+        btn._variant = variant  # type: ignore[assignment]
+        btn._icon_name = icon_name
+        btn.setProperty("variant", variant)
+        btn.style().unpolish(btn)
+        btn.style().polish(btn)
+        if not icon_name:
+            from PySide6.QtGui import QIcon
+
+            btn.setIcon(QIcon())
+        btn.apply_theme(self._tokens)
+
+    def _sync_global_controls(self, state: str, inflight: int = 0) -> None:
+        """按队列单一状态机更新顶栏状态徽章与互斥按钮，不再同时并列显示无意义的暂停与继续。"""
+        self._queue_state = state
+        self._inflight_requests = inflight
+        self._is_queue_live = state in ("running", "pausing", "paused", "cancelling")
+
+        chip_text, chip_kind = _QUEUE_STATE_CHIP.get(state, ("空闲", "neutral"))
+        if state == "pausing" and inflight > 0:
+            chip_text = f"等待暂停 ({inflight})"
+        elif state == "cancelling" and inflight > 0:
+            chip_text = f"等待中止 ({inflight})"
+        self._state_chip.set_chip(chip_text, chip_kind)
+
+        if state in ("idle", "done", "cancelled"):
+            self._pause_resume_btn.setVisible(False)
+            self._cancel_btn.setVisible(False)
+            return
+
+        self._pause_resume_btn.setVisible(True)
+        self._cancel_btn.setVisible(True)
+
+        if state == "running":
+            self._set_button_style(self._pause_resume_btn, "暂停队列", "outlined", "pause")
+            self._pause_resume_btn.setEnabled(True)
+            self._pause_resume_btn.setToolTip("等待当前进行中的请求自然完成后立即暂停，不丢失已生成内容")
+            self._set_button_style(self._cancel_btn, "中止队列", "danger", "stop")
+            self._cancel_btn.setEnabled(True)
+            self._cancel_btn.setToolTip("不再发起新请求，等当前进行中的请求结束后立即中止并保留已缓存进度")
+        elif state == "pausing":
+            label = f"等待暂停 ({inflight})..." if inflight > 0 else "正在暂停..."
+            self._set_button_style(self._pause_resume_btn, label, "outlined", "pause")
+            self._pause_resume_btn.setEnabled(False)
+            self._pause_resume_btn.setToolTip("正在等待当前在途请求自然收尾，随后立即进入暂停状态")
+            self._set_button_style(self._cancel_btn, "中止队列", "danger", "stop")
+            self._cancel_btn.setEnabled(True)
+        elif state == "paused":
+            self._set_button_style(self._pause_resume_btn, "继续队列", "filled", "play")
+            self._pause_resume_btn.setEnabled(True)
+            self._pause_resume_btn.setToolTip("从当前断点继续执行剩余任务")
+            self._set_button_style(self._cancel_btn, "中止队列", "danger", "stop")
+            self._cancel_btn.setEnabled(True)
+        elif state == "cancelling":
+            self._set_button_style(self._pause_resume_btn, "正在收尾...", "outlined", "pause")
+            self._pause_resume_btn.setEnabled(False)
+            self._set_button_style(self._cancel_btn, "强制立即中断", "danger", "stop")
+            self._cancel_btn.setEnabled(True)
+            self._cancel_btn.setToolTip("当前正在等待在途请求自然完成；若网络卡死，可再次点击立即强制中断")
 
     def set_active_view(self, view_key: str) -> None:
         """在双栏同看 / 章节进度 / LLM 请求耗时 / 执行日志之间切换，释放完整阅读空间。"""
@@ -386,8 +482,7 @@ class QueuePage(QWidget):
     def apply_theme(self, tokens: M3Tokens) -> None:
         self._tokens = tokens
         for w in (
-            self._pause_btn,
-            self._resume_btn,
+            self._pause_resume_btn,
             self._cancel_btn,
             self._state_chip,
             self._clear_btn,
@@ -400,6 +495,9 @@ class QueuePage(QWidget):
             card.apply_theme(tokens)
         for chip in self._row_chips:
             chip.apply_theme(tokens)
+        for btn1, btn2, _ in self._row_actions:
+            btn1.apply_theme(tokens)
+            btn2.apply_theme(tokens)
         for chip in self._llm_trace_chips.values():
             chip.apply_theme(tokens)
 
@@ -648,7 +746,23 @@ class QueuePage(QWidget):
 
     def set_running_state(self, status_text: str, running: bool, chip_kind: str = "info") -> None:
         self._status_lbl.setText(status_text)
-        self._state_chip.set_chip("运行中" if running else "空闲", chip_kind)  # type: ignore[arg-type]
+        if running:
+            if self._queue_state not in ("running", "pausing", "paused", "cancelling"):
+                self._sync_global_controls("running", 0)
+        else:
+            if chip_kind == "error":
+                self._sync_global_controls("idle", 0)
+                self._state_chip.set_chip("异常中止", "error")
+            elif self._queue_state == "cancelled":
+                self._sync_global_controls("cancelled", 0)
+            elif chip_kind == "success":
+                self._sync_global_controls("done", 0)
+            else:
+                self._sync_global_controls("idle", 0)
+            # 队列结束后刷新单章操作按钮（让暂停/中止/失败章节露出「重试」按钮）
+            for row, cid in enumerate(self._row_chapter_ids):
+                if row < len(self._row_stages):
+                    self._update_chapter_row_actions(row, cid, self._row_stages[row])
 
     def set_clip_progress(self, done: int, total: int, desc: str) -> None:
         if not self._row_chapter_ids:
@@ -659,12 +773,13 @@ class QueuePage(QWidget):
             self._detail_lbl.setText(f"片段进度：{done} / {total} · {desc}")
 
     def apply_pipeline_snapshot(self, snap: PipelineProgressSnapshot) -> None:
-        """实时更新 4 步总览看板、整体进度条与逐章状态明细表（原地刷新无闪烁）。"""
+        """实时更新 4 步总览看板、整体进度条、单一队列状态机与逐章独立操作。"""
         self._bar.setRange(0, 100)
         self._bar.setValue(snap.overall_percent)
         self._pct_lbl.setText(f"{snap.overall_percent}%")
         self._detail_lbl.setText(snap.summary_text)
         self._detail_lbl.setToolTip(snap.summary_text)
+        self._sync_global_controls(snap.queue_state, snap.inflight_requests)
 
         role_map: dict[str, tuple[str, ChipKind, int, int]] = {
             "skipped": ("已就绪", "success", 1, 1),
@@ -734,7 +849,8 @@ class QueuePage(QWidget):
 
         self._ch_summary_lbl.setText(
             f"共 {snap.total_chapters} 章 · 完成 {snap.done_chapters} · "
-            f"待审校 {snap.review_waiting_chapters} · 暂停 {snap.paused_chapters} · 失败 {snap.failed_chapters}"
+            f"待审校 {snap.review_waiting_chapters} · 暂停 {snap.paused_chapters} · "
+            f"中止 {snap.cancelled_chapters} · 失败 {snap.failed_chapters}"
         )
         new_ids = [c.chapter_id for c in snap.chapters]
         if new_ids != self._row_chapter_ids:
@@ -753,10 +869,12 @@ class QueuePage(QWidget):
         self._row_chips = []
         self._row_bars = []
         self._row_pct_labels = []
+        self._row_actions = []
+        self._row_stages = [c.stage for c in snap.chapters]
         self._chapter_table.setRowCount(len(snap.chapters))
 
         for row, ch in enumerate(snap.chapters):
-            self._chapter_table.setRowHeight(row, 40)
+            self._chapter_table.setRowHeight(row, 42)
             idx_item = QTableWidgetItem(f"{ch.chapter_index:03d}")
             idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self._chapter_table.setItem(row, 0, idx_item)
@@ -779,7 +897,7 @@ class QueuePage(QWidget):
             bar.setTextVisible(False)
             pct_lbl = QLabel("0%")
             pct_lbl.setObjectName("MutedText")
-            pct_lbl.setFixedWidth(36)
+            pct_lbl.setFixedWidth(34)
             pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             bar_wrap = QWidget()
             bar_lay = QHBoxLayout(bar_wrap)
@@ -795,9 +913,114 @@ class QueuePage(QWidget):
             detail_item.setToolTip(ch.detail)
             self._chapter_table.setItem(row, 4, detail_item)
 
+            # 第 5 列：单章独立状态操作按钮（按该章当前状态互斥显示）
+            act_wrap = QWidget()
+            act_lay = QHBoxLayout(act_wrap)
+            act_lay.setContentsMargins(4, 4, 4, 4)
+            act_lay.setSpacing(4)
+            btn_primary = M3Button("暂停", variant="outlined", compact=True)
+            btn_primary.setFixedHeight(28)
+            btn_primary.apply_theme(self._tokens)
+            btn_secondary = M3Button("中止", variant="danger", compact=True)
+            btn_secondary.setFixedHeight(28)
+            btn_secondary.apply_theme(self._tokens)
+            done_lbl = QLabel("—")
+            done_lbl.setObjectName("MutedText")
+            done_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            cid = ch.chapter_id
+            btn_primary.clicked.connect(lambda _=False, r=row, c=cid: self._on_row_primary_clicked(r, c))
+            btn_secondary.clicked.connect(lambda _=False, r=row, c=cid: self._on_row_secondary_clicked(r, c))
+
+            act_lay.addWidget(btn_primary)
+            act_lay.addWidget(btn_secondary)
+            act_lay.addWidget(done_lbl)
+            act_lay.addStretch()
+            self._chapter_table.setCellWidget(row, 5, act_wrap)
+            self._row_actions.append((btn_primary, btn_secondary, done_lbl))
+
         self._update_chapter_rows_in_place(snap)
 
+    def _on_row_primary_clicked(self, row: int, chapter_id: str) -> None:
+        if row >= len(self._row_stages):
+            return
+        st = self._row_stages[row]
+        if st in ("queued", "annotating", "waiting_synth", "synthesizing", "waiting_export", "exporting"):
+            self.chapter_pause_requested.emit(chapter_id)
+        elif st == "paused":
+            if self._is_queue_live:
+                self.chapter_resume_requested.emit(chapter_id)
+            else:
+                self.chapter_retry_requested.emit(chapter_id)
+        elif st in ("cancelled", "failed"):
+            self.chapter_retry_requested.emit(chapter_id)
+
+    def _on_row_secondary_clicked(self, row: int, chapter_id: str) -> None:
+        if row >= len(self._row_stages):
+            return
+        st = self._row_stages[row]
+        if st in ("queued", "annotating", "waiting_synth", "synthesizing", "waiting_export", "exporting", "pausing", "paused"):
+            self.chapter_cancel_requested.emit(chapter_id)
+
+    def _update_chapter_row_actions(self, row: int, chapter_id: str, stage: str) -> None:
+        if row >= len(self._row_actions):
+            return
+        _ = chapter_id
+        btn1, btn2, done_lbl = self._row_actions[row]
+
+        if stage in ("done", "annotated"):
+            btn1.setVisible(False)
+            btn2.setVisible(False)
+            done_lbl.setVisible(True)
+            return
+
+        done_lbl.setVisible(False)
+
+        if stage in ("queued", "annotating", "waiting_synth", "synthesizing", "waiting_export", "exporting"):
+            self._set_button_style(btn1, "暂停", "outlined")
+            btn1.setEnabled(True)
+            btn1.setToolTip("等待该章当前请求结束后暂停，不影响其他章节")
+            btn1.setVisible(True)
+            self._set_button_style(btn2, "中止", "danger")
+            btn2.setEnabled(True)
+            btn2.setToolTip("等待该章当前请求结束后中止，保留已缓存进度")
+            btn2.setVisible(True)
+        elif stage == "pausing":
+            self._set_button_style(btn1, "待暂停", "outlined")
+            btn1.setEnabled(False)
+            btn1.setToolTip("正在等待该章在途请求完成...")
+            btn1.setVisible(True)
+            self._set_button_style(btn2, "中止", "danger")
+            btn2.setEnabled(True)
+            btn2.setVisible(True)
+        elif stage == "paused":
+            self._set_button_style(btn1, "继续", "tonal")
+            btn1.setEnabled(True)
+            btn1.setToolTip("继续执行该章节（已完成内容自动命中缓存）")
+            btn1.setVisible(True)
+            btn2.setVisible(self._is_queue_live)
+            if self._is_queue_live:
+                self._set_button_style(btn2, "中止", "danger")
+                btn2.setEnabled(True)
+        elif stage == "cancelling":
+            self._set_button_style(btn1, "中止中", "outlined")
+            btn1.setEnabled(False)
+            btn1.setToolTip("正在等待该章在途请求收尾...")
+            btn1.setVisible(True)
+            btn2.setVisible(False)
+        elif stage in ("cancelled", "failed"):
+            self._set_button_style(btn1, "重试", "tonal")
+            btn1.setEnabled(not self._is_queue_live)
+            btn1.setToolTip("等当前队列结束后可单独重试该章" if self._is_queue_live else "重新执行该章节（已缓存片段秒过）")
+            btn1.setVisible(True)
+            btn2.setVisible(False)
+        else:
+            btn1.setVisible(False)
+            btn2.setVisible(False)
+            done_lbl.setVisible(True)
+
     def _update_chapter_rows_in_place(self, snap: PipelineProgressSnapshot) -> None:
+        self._row_stages = [c.stage for c in snap.chapters]
         for row, ch in enumerate(snap.chapters):
             if row >= len(self._row_chips):
                 break
@@ -827,6 +1050,8 @@ class QueuePage(QWidget):
             if detail_item is not None:
                 detail_item.setText(ch.detail)
                 detail_item.setToolTip(ch.detail)
+
+            self._update_chapter_row_actions(row, ch.chapter_id, ch.stage)
 
     def refresh_usage(self) -> None:
         repo = self.ctx.current_repo

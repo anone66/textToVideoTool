@@ -269,7 +269,11 @@ class FishSettings(BaseModel):
     min_interval_ms: int = 300
     budget_confirm_usd: float = 5.0
     read_chapter_title: bool = True
-    merge_short_narration: bool = False
+    merge_short_narration: bool = True
+    merge_max_chars: int = 320
+    carry_scene_emotion: bool = True
+    temperature: float = 0.65
+    top_p: float = 0.7
 
 
 class AudioExportSettings(BaseModel):
@@ -283,6 +287,8 @@ class AudioExportSettings(BaseModel):
     pause_chapter_tail_ms: int = 1000
     filename_template: str = "{index:03d}_{title}.mp3"
     normalize_loudness: bool = False
+    trim_clip_silence: bool = True
+    smooth_fade_ms: int = 12
     bgm_default_volume_db: float = -18.0
     bgm_fade_in_sec: float = 2.0
     bgm_fade_out_sec: float = 3.0

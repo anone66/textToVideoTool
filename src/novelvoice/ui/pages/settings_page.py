@@ -210,6 +210,23 @@ class SettingsPage(QWidget):
         self._fish_interval_spin = QSpinBox()
         self._fish_interval_spin.setRange(0, 5000)
         self._fish_interval_spin.setSuffix(" ms")
+        self._fish_temp_spin = QDoubleSpinBox()
+        self._fish_temp_spin.setRange(0.10, 1.00)
+        self._fish_temp_spin.setSingleStep(0.05)
+        self._fish_temp_spin.setDecimals(2)
+        self._fish_temp_spin.setToolTip(
+            "控制 Fish Audio 语音生成的随机性；越低（如 0.55~0.65）句间音色、语调与情绪越稳定连贯，过高容易忽高忽低。"
+        )
+        self._merge_narration_cb = QCheckBox("合并相邻同角色连续语句一次合成（推荐，大幅提升情感连贯度）")
+        self._merge_narration_cb.setToolTip(
+            "将同一说话人相邻且情绪兼容的多个短句合并后由 Fish 一次性连续演绎，天然保持呼吸、语调起伏与情感递进。"
+        )
+        self._merge_max_chars_spin = QSpinBox()
+        self._merge_max_chars_spin.setRange(120, 600)
+        self._merge_max_chars_spin.setSingleStep(40)
+        self._merge_max_chars_spin.setSuffix(" 字")
+        self._merge_max_chars_spin.setToolTip("单次连续合并合成的最大字数上限，推荐 260~360 字。")
+        self._carry_emotion_cb = QCheckBox("启用场景情绪延续（旁白自动承接当前场景氛围，防止情绪断层）")
         self._read_title_cb = QCheckBox("每章开头用旁白朗读章节标题")
         self._qg_cb = QCheckBox("启用 quality-guard 质量守护（实验性）")
 
@@ -218,6 +235,10 @@ class SettingsPage(QWidget):
         fish_form.addRow("延迟模式：", self._fish_latency_combo)
         fish_form.addRow("并发请求数：", self._fish_conc_spin)
         fish_form.addRow("最小请求间隔：", self._fish_interval_spin)
+        fish_form.addRow("情感/声线稳定度：", self._fish_temp_spin)
+        fish_form.addRow("连续合句字数上限：", self._merge_max_chars_spin)
+        fish_form.addRow("", self._merge_narration_cb)
+        fish_form.addRow("", self._carry_emotion_cb)
         fish_form.addRow("", self._read_title_cb)
         fish_form.addRow("", self._qg_cb)
         fish_card.body_layout.addLayout(fish_form)
@@ -245,7 +266,8 @@ class SettingsPage(QWidget):
             "控制 FFmpeg 线程预算与多章并发导出进程上限；设为 0 时自动使用 CPU 总逻辑线程数的 3/4。"
         )
         self._ffmpeg_low_prio_cb = QCheckBox("FFmpeg 后台低优先级运行（满载导出时防前台应用卡顿）")
-        self._loudnorm_cb = QCheckBox("导出前对人声执行 EBU R128 响度归一（-16 LUFS，略增导出耗时）")
+        self._trim_silence_cb = QCheckBox("裁剪片段首尾多余空白并微淡入淡出平滑衔接（推荐，消除僵硬大停顿与拼贴感）")
+        self._loudnorm_cb = QCheckBox("导出前执行动态响度平滑与 EBU R128 归一（-16 LUFS，拉平句间音量起伏）")
 
         self._proxy_mode_combo = QComboBox()
         self._proxy_mode_combo.addItem("跟随系统代理", "system")
@@ -267,6 +289,7 @@ class SettingsPage(QWidget):
         net_form.addRow("导出音频格式：", self._export_fmt_combo)
         net_form.addRow("FFmpeg CPU 线程上限：", self._ffmpeg_threads_spin)
         net_form.addRow("", self._ffmpeg_low_prio_cb)
+        net_form.addRow("", self._trim_silence_cb)
         net_form.addRow("", self._loudnorm_cb)
         net_form.addRow("代理模式：", self._proxy_mode_combo)
         net_form.addRow("LLM 自定义代理：", self._llm_proxy_edit)
@@ -410,12 +433,17 @@ class SettingsPage(QWidget):
         self._refresh_latency_options(cfg.fish.model, cfg.fish.latency)
         self._fish_conc_spin.setValue(max(1, min(self._fish_conc_spin.maximum(), int(cfg.fish.concurrency))))
         self._fish_interval_spin.setValue(cfg.fish.min_interval_ms)
+        self._fish_temp_spin.setValue(max(0.10, min(1.00, float(cfg.fish.temperature))))
+        self._merge_max_chars_spin.setValue(max(120, min(600, int(cfg.fish.merge_max_chars))))
+        self._merge_narration_cb.setChecked(bool(cfg.fish.merge_short_narration))
+        self._carry_emotion_cb.setChecked(bool(cfg.fish.carry_scene_emotion))
         self._read_title_cb.setChecked(cfg.fish.read_chapter_title)
         self._qg_cb.setChecked(cfg.fish.quality_guard)
 
         self._export_fmt_combo.setCurrentText(cfg.audio.format)
         self._ffmpeg_threads_spin.setValue(max(0, min(self._ffmpeg_threads_spin.maximum(), cfg.audio.ffmpeg_max_threads)))
         self._ffmpeg_low_prio_cb.setChecked(cfg.audio.ffmpeg_low_priority)
+        self._trim_silence_cb.setChecked(bool(cfg.audio.trim_clip_silence))
         self._loudnorm_cb.setChecked(cfg.audio.normalize_loudness)
         self._proxy_mode_combo.blockSignals(True)
         self._proxy_mode_combo.setCurrentIndex(max(0, self._proxy_mode_combo.findData(cfg.proxy.mode)))
@@ -522,6 +550,10 @@ class SettingsPage(QWidget):
         cfg.fish.latency = str(self._fish_latency_combo.currentData() or "normal")  # type: ignore[assignment]
         cfg.fish.concurrency = int(self._fish_conc_spin.value())
         cfg.fish.min_interval_ms = int(self._fish_interval_spin.value())
+        cfg.fish.temperature = round(float(self._fish_temp_spin.value()), 2)
+        cfg.fish.merge_max_chars = int(self._merge_max_chars_spin.value())
+        cfg.fish.merge_short_narration = self._merge_narration_cb.isChecked()
+        cfg.fish.carry_scene_emotion = self._carry_emotion_cb.isChecked()
         cfg.fish.read_chapter_title = self._read_title_cb.isChecked()
         cfg.fish.quality_guard = self._qg_cb.isChecked()
         self.ctx.secrets.set(cfg.fish.secret_key_name, self._fish_key_edit.text())
@@ -534,6 +566,7 @@ class SettingsPage(QWidget):
         cfg.audio.format = self._export_fmt_combo.currentText()  # type: ignore[assignment]
         cfg.audio.ffmpeg_max_threads = int(self._ffmpeg_threads_spin.value())
         cfg.audio.ffmpeg_low_priority = self._ffmpeg_low_prio_cb.isChecked()
+        cfg.audio.trim_clip_silence = self._trim_silence_cb.isChecked()
         cfg.audio.normalize_loudness = self._loudnorm_cb.isChecked()
         cfg.proxy.mode = str(self._proxy_mode_combo.currentData() or "system")  # type: ignore[assignment]
         raw_llm_proxy = self._llm_proxy_edit.text().strip()

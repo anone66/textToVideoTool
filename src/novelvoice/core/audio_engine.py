@@ -310,8 +310,8 @@ def _build_bgm_filter_complex(
 
     voice_base = "aresample=44100,aformat=channel_layouts=stereo"
     if normalize_loudness:
-        # loudnorm 内部会升采样到 192kHz，立即重采回 44.1kHz 避免后续混音做 4 倍无效计算
-        voice_base += ",loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
+        # 先做温和动态响度平滑以消除片段间忽大忽小，再做 EBU R128 响度归一并重采回 44.1kHz
+        voice_base += ",dynaudnorm=f=150:g=15:p=0.9:m=6,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100"
     voice_pad = f"[0:a]{voice_base},apad=pad_dur={tail_hold:.3f}[vpad]"
 
     bgm_parts = [
@@ -415,12 +415,14 @@ class AudioEngine:
         self,
         ffmpeg: str,
         tmp_dir: Path,
-        jobs: list[tuple[Path, str]],
+        jobs: list[tuple[Path, str, float]],
         *,
         thread_budget: int,
         low_priority: bool = False,
+        trim_silence: bool = False,
+        fade_ms: int = 12,
     ) -> None:
-        """将异构片段按批合并为少量 FFmpeg 进程，按 thread_budget 并发转码为 44.1kHz 立体声 PCM WAV。"""
+        """将片段按批合并为少量 FFmpeg 进程，按 thread_budget 并发转码（可选裁剪首尾多余空白与微淡入淡出）。"""
         if not jobs:
             return
         batches = [jobs[i : i + _BATCH_CONVERT_SIZE] for i in range(0, len(jobs), _BATCH_CONVERT_SIZE)]
@@ -428,19 +430,39 @@ class AudioEngine:
         per_proc_threads = max(1, int(thread_budget) // max_workers)
         sem = asyncio.Semaphore(max_workers)
         t_str = str(per_proc_threads)
+        fade_in_sec = max(0.0, min(0.05, float(fade_ms) / 1000.0))
+        fade_out_sec = max(0.0, min(0.06, float(fade_ms + 3) / 1000.0))
 
-        async def _run_batch(batch: list[tuple[Path, str]]) -> None:
+        async def _run_batch(batch: list[tuple[Path, str, float]]) -> None:
             args: list[str] = [*_global_thread_args(per_proc_threads)]
-            for src, _ in batch:
+            for src, _, _ in batch:
                 args.extend(["-i", str(src)])
-            for idx, (_, dst_name) in enumerate(batch):
-                args.extend(
+            for idx, (_, dst_name, est_dur) in enumerate(batch):
+                out_args = [
+                    "-map",
+                    f"{idx}:a",
+                    "-vn",
+                    "-threads",
+                    t_str,
+                ]
+                if trim_silence:
+                    filters: list[str] = []
+                    # 仅对 >= 0.18s 的片段裁剪首尾多余死寂空白，并保留 35ms 呼吸余量防止切字
+                    if est_dur <= 0.0 or est_dur >= 0.18:
+                        filters.append(
+                            "silenceremove=start_periods=1:start_silence=0.035:start_threshold=-45dB:detection=peak,"
+                            "areverse,"
+                            "silenceremove=start_periods=1:start_silence=0.035:start_threshold=-45dB:detection=peak,"
+                            "areverse"
+                        )
+                    if fade_in_sec > 0.001:
+                        filters.append(
+                            f"afade=t=in:d={fade_in_sec:.3f},areverse,afade=t=in:d={fade_out_sec:.3f},areverse"
+                        )
+                    if filters:
+                        out_args.extend(["-af", ",".join(filters)])
+                out_args.extend(
                     [
-                        "-map",
-                        f"{idx}:a",
-                        "-vn",
-                        "-threads",
-                        t_str,
                         "-ar",
                         "44100",
                         "-ac",
@@ -450,6 +472,7 @@ class AudioEngine:
                         dst_name,
                     ]
                 )
+                args.extend(out_args)
             async with sem:
                 await _run_ffmpeg(ffmpeg, args, cwd=tmp_dir, low_priority=low_priority)
 
@@ -489,7 +512,8 @@ class AudioEngine:
         if export_settings.pause_chapter_head_ms > 0:
             ordered_items.append(("sil", max(50, int(export_settings.pause_chapter_head_ms))))
 
-        for seg in segments:
+        active_merged_leader = ""
+        for idx, seg in enumerate(segments):
             clip = clips_by_segment.get(seg.id)
             if clip and clip.status == ClipStatus.DONE and clip.file_path:
                 src_clip = Path(clip.file_path)
@@ -499,8 +523,28 @@ class AudioEngine:
                     if resolved not in seen_clips:
                         seen_clips.add(resolved)
                         unique_clips.append(resolved)
-            if seg.pause_after_ms > 0:
+                    active_merged_leader = clip.id
+            elif clip and clip.status == ClipStatus.SKIPPED and clip.cache_key.startswith("merged:"):
+                # 被合并进前一个连续合成片段的从属句子，不重复输出音频
+                pass
+            else:
+                active_merged_leader = ""
+
+            # 若下一句属于同一连续合并组（其停顿已由 Fish 内部 [break]/[long-break] 演绎），则跳过中间硬静音
+            next_is_same_group = False
+            if active_merged_leader and idx + 1 < len(segments):
+                next_clip = clips_by_segment.get(segments[idx + 1].id)
+                if (
+                    next_clip is not None
+                    and next_clip.status == ClipStatus.SKIPPED
+                    and next_clip.cache_key == f"merged:{active_merged_leader}"
+                ):
+                    next_is_same_group = True
+
+            if seg.pause_after_ms > 0 and not next_is_same_group:
                 ordered_items.append(("sil", max(50, int(seg.pause_after_ms))))
+            if not next_is_same_group:
+                active_merged_leader = ""
 
         if export_settings.pause_chapter_tail_ms > 0:
             ordered_items.append(("sil", max(50, int(export_settings.pause_chapter_tail_ms))))
@@ -511,7 +555,8 @@ class AudioEngine:
         # 2. 纯 Python 快速探测全部去重片段规格，判断是否满足同构快路径
         specs_by_path: dict[Path, _AudioSpec | None] = {p: _probe_audio_spec(p) for p in unique_clips}
         all_specs = [specs_by_path[p] for p in unique_clips]
-        is_homogeneous = bool(unique_clips) and all(s is not None for s in all_specs)
+        trim_silence = bool(export_settings.trim_clip_silence)
+        is_homogeneous = (not trim_silence) and bool(unique_clips) and all(s is not None for s in all_specs)
         homo_sig: tuple[Literal["mp3", "wav_s16le"], int, int] | None = None
         if is_homogeneous:
             sigs = {(s.codec, s.sample_rate, s.channels) for s in all_specs if s is not None}
@@ -558,17 +603,24 @@ class AudioEngine:
                         low_priority=low_priority,
                     )
             else:
-                # 异构/Opus/纯静音回退路径：已匹配 44.1kHz stereo WAV 的直接硬链接，其余按批转 WAV
-                convert_jobs: list[tuple[Path, str]] = []
+                # 异构/Opus/启用首尾静音裁剪路径：并发分批转为统一 44.1kHz stereo WAV（可选裁剪首尾多余空白+微淡入淡出）
+                convert_jobs: list[tuple[Path, str, float]] = []
                 converted_wavs: list[tuple[Path, Path]] = []
                 for idx, src in enumerate(unique_clips, start=1):
                     spec = specs_by_path[src]
-                    if spec is not None and spec.codec == "wav_s16le" and spec.sample_rate == 44100 and spec.channels == 2:
+                    est_dur = spec.duration_sec if spec is not None else 0.0
+                    if (
+                        not trim_silence
+                        and spec is not None
+                        and spec.codec == "wav_s16le"
+                        and spec.sample_rate == 44100
+                        and spec.channels == 2
+                    ):
                         clip_entries[src] = _stage_file_for_concat(src, tmp_dir, f"c_{idx:05d}.wav")
                         clip_durations[src] = spec.duration_sec
                     else:
                         dst_name = f"seg_{idx:05d}.wav"
-                        convert_jobs.append((src, dst_name))
+                        convert_jobs.append((src, dst_name, est_dur))
                         clip_entries[src] = dst_name
                         converted_wavs.append((src, tmp_dir / dst_name))
 
@@ -578,6 +630,8 @@ class AudioEngine:
                     convert_jobs,
                     thread_budget=effective_threads,
                     low_priority=low_priority,
+                    trim_silence=trim_silence,
+                    fade_ms=export_settings.smooth_fade_ms,
                 )
                 for src, wav_path in converted_wavs:
                     clip_durations[src] = probe_duration_fast(wav_path)
@@ -686,7 +740,7 @@ class AudioEngine:
                     args.extend(
                         [
                             "-af",
-                            "aresample=44100,aformat=channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
+                            "aresample=44100,aformat=channel_layouts=stereo,dynaudnorm=f=150:g=15:p=0.9:m=6,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=44100",
                         ]
                     )
                 args.extend([*_codec_output_args(export_settings, threads=effective_threads), tmp_out_name])

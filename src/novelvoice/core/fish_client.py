@@ -155,6 +155,8 @@ class FishAudioClient:
         language: str | None = None,
         inline_dict_items: list[dict[str, object]] | None = None,
         quality_guard: bool | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
     ) -> bytes:
         """调用 POST /v1/tts 合成单句音频，返回原始音频字节流。"""
         chosen_model = model_id or self.settings.model
@@ -162,12 +164,16 @@ class FishAudioClient:
         safe_latency = self.resolve_safe_latency(chosen_model, latency or self.settings.latency)
         fmt = audio_format or self.settings.format
 
+        eff_temp = max(0.1, min(1.0, float(self.settings.temperature if temperature is None else temperature)))
+        eff_top_p = max(0.1, min(1.0, float(self.settings.top_p if top_p is None else top_p)))
         payload: dict[str, Any] = {
             "text": text,
             "format": fmt,
             "latency": safe_latency,
             "normalize": self.settings.normalize if normalize is None else normalize,
             "language": language or self.settings.language or "zh",
+            "temperature": round(eff_temp, 2),
+            "top_p": round(eff_top_p, 2),
             "prosody": {
                 "speed": max(0.5, min(2.0, float(speed))),
                 "volume": float(volume_db),

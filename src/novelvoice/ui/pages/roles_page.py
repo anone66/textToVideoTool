@@ -327,9 +327,9 @@ class RolesPage(QWidget):
 
         # 角色表格卡
         role_card = M3Card(padding=14)
-        self._table = QTableWidget(0, 7)
+        self._table = QTableWidget(0, 8)
         self._table.setHorizontalHeaderLabels(
-            ["角色名", "性别 / 年龄", "台词数", "Fish Reference ID（支持粘贴链接）", "语速", "音量(dB)", "选角"]
+            ["角色名", "性别 / 年龄", "台词数", "Fish Reference ID（支持粘贴链接）", "默认表演基调", "语速", "音量(dB)", "选角"]
         )
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -338,15 +338,17 @@ class RolesPage(QWidget):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(0, 128)
-        self._table.setColumnWidth(1, 102)
-        self._table.setColumnWidth(2, 64)
-        self._table.setColumnWidth(4, 86)
-        self._table.setColumnWidth(5, 86)
-        self._table.setColumnWidth(6, 214)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(0, 120)
+        self._table.setColumnWidth(1, 96)
+        self._table.setColumnWidth(2, 56)
+        self._table.setColumnWidth(4, 150)
+        self._table.setColumnWidth(5, 80)
+        self._table.setColumnWidth(6, 80)
+        self._table.setColumnWidth(7, 206)
         role_card.body_layout.addWidget(self._table)
         root.addWidget(role_card, 3)
 
@@ -425,17 +427,21 @@ class RolesPage(QWidget):
             ref_edit.setPlaceholderText("留空则自动使用兜底音色池")
             self._table.setCellWidget(row, 3, ref_edit)
 
+            dir_edit = QLineEdit(va.default_direction if va else "")
+            dir_edit.setPlaceholderText("如：温和沉稳讲述" if ch.id == "narrator" else "可选固定语气基调")
+            self._table.setCellWidget(row, 4, dir_edit)
+
             spd = QDoubleSpinBox()
             spd.setRange(0.5, 2.0)
             spd.setSingleStep(0.05)
             spd.setValue(va.speed if va else 1.0)
-            self._table.setCellWidget(row, 4, spd)
+            self._table.setCellWidget(row, 5, spd)
 
             vol = QDoubleSpinBox()
             vol.setRange(-12.0, 12.0)
             vol.setSingleStep(1.0)
             vol.setValue(va.volume_db if va else 0.0)
-            self._table.setCellWidget(row, 5, vol)
+            self._table.setCellWidget(row, 6, vol)
 
             act_w = QWidget()
             act_l = QHBoxLayout(act_w)
@@ -460,12 +466,12 @@ class RolesPage(QWidget):
             act_l.addWidget(pick_btn)
             act_l.addWidget(save_btn)
             act_l.addStretch()
-            self._table.setCellWidget(row, 6, act_w)
+            self._table.setCellWidget(row, 7, act_w)
 
     def _audition_row(self, row: int, ch: Character) -> None:
         ref_edit = self._table.cellWidget(row, 3)
-        spd = self._table.cellWidget(row, 4)
-        vol = self._table.cellWidget(row, 5)
+        spd = self._table.cellWidget(row, 5)
+        vol = self._table.cellWidget(row, 6)
         if not isinstance(ref_edit, QLineEdit) or not isinstance(spd, QDoubleSpinBox) or not isinstance(vol, QDoubleSpinBox):
             return
         ref_id = extract_reference_id(ref_edit.text())
@@ -486,12 +492,14 @@ class RolesPage(QWidget):
         if not repo:
             return
         ref_edit = self._table.cellWidget(row, 3)
-        spd = self._table.cellWidget(row, 4)
-        vol = self._table.cellWidget(row, 5)
+        dir_edit = self._table.cellWidget(row, 4)
+        spd = self._table.cellWidget(row, 5)
+        vol = self._table.cellWidget(row, 6)
         if not isinstance(ref_edit, QLineEdit) or not isinstance(spd, QDoubleSpinBox) or not isinstance(vol, QDoubleSpinBox):
             return
         ref_id = extract_reference_id(ref_edit.text())
         ref_edit.setText(ref_id)
+        default_dir = dir_edit.text().strip() if isinstance(dir_edit, QLineEdit) else ""
         repo.save_voice_assignment(
             VoiceAssignment(
                 character_id=ch.id,
@@ -499,6 +507,7 @@ class RolesPage(QWidget):
                 voice_name=voice_name or ch.name,
                 speed=float(spd.value()),
                 volume_db=float(vol.value()),
+                default_direction=default_dir,
                 is_auto_assigned=False,
             )
         )

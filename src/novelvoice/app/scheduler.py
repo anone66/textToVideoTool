@@ -6,9 +6,12 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from novelvoice.app.rate_limiter import AdaptiveRateLimiter
+
+if TYPE_CHECKING:
+    from novelvoice.app.control import TaskControlGate
 from novelvoice.core.audio_engine import probe_duration_fast
 from novelvoice.core.fish_client import FishAudioClient, FishError
 from novelvoice.core.models import (
@@ -19,9 +22,14 @@ from novelvoice.core.models import (
     Clip,
     ClipStatus,
     Segment,
+    SegmentType,
     UsageLog,
 )
-from novelvoice.core.renderer import render_segment_for_fish
+from novelvoice.core.renderer import (
+    compute_scene_carry_emotions,
+    render_merged_segments_for_fish,
+    render_segment_for_fish,
+)
 from novelvoice.core.voice_resolver import resolve_voice_for_character
 from novelvoice.infra.config import ResourceCatalog
 from novelvoice.storage.cache import ClipCache, compute_clip_cache_key
@@ -104,7 +112,7 @@ class SynthesisScheduler:
         chapter: Chapter,
         segments: list[Segment],
     ) -> tuple[list[Clip], dict[str, list[dict[str, object]]], dict[str, tuple[float, float]]]:
-        """为章节生成/更新单句 Clip 计划，保留命中缓存的已完成结果。"""
+        """为章节生成/更新单句或连续合句 Clip 计划，保留命中缓存的已完成结果。"""
         chars_by_id = {c.id: c for c in self.repo.list_characters()}
         assignments = self.repo.list_voice_assignments()
         dict_entries = self.repo.list_dict_entries()
@@ -113,16 +121,21 @@ class SynthesisScheduler:
         fish_cfg = self.config.fish
         model_id = book.fish_model or fish_cfg.model
         safe_latency = self.fish_client.resolve_safe_latency(model_id, fish_cfg.latency)
+        carry_emotions = (
+            compute_scene_carry_emotions(segments, self.catalog)
+            if fish_cfg.carry_scene_emotion
+            else {}
+        )
+        merge_enabled = bool(fish_cfg.merge_short_narration)
+        merge_limit = max(120, int(fish_cfg.merge_max_chars or 320))
 
-        clips: list[Clip] = []
-        dict_items_by_clip: dict[str, list[dict[str, object]]] = {}
-        prosody_by_clip: dict[str, tuple[float, float]] = {}
-
+        # 1. 先解析每个片段的音色与可朗读性
+        seg_meta: list[tuple[Segment, object, bool]] = []
         for seg in segments:
             character = chars_by_id.get(seg.speaker_id) or chars_by_id.get("narrator")
             assert character is not None
             va = resolve_voice_for_character(character, assignments, self.config.voice_pool)
-            rendered = render_segment_for_fish(
+            single = render_segment_for_fish(
                 seg,
                 fish_model=model_id,
                 catalog=self.catalog,
@@ -130,19 +143,77 @@ class SynthesisScheduler:
                 dict_entries=dict_entries,
                 strip_dialogue_quotes=self.config.annotation.strip_dialogue_quotes,
                 max_tags=self.config.annotation.max_tags_per_segment,
+                carry_emotion=carry_emotions.get(seg.id, ""),
             )
+            seg_meta.append((seg, va, single.is_speakable))
 
-            clip_id = f"clip_{seg.id}"
-            prosody_by_clip[clip_id] = (va.speed, va.volume_db)
+        # 2. 按「同说话人 + 同音色/语速 + 情绪兼容 + 字数上限」将相邻可朗读片段合组连续合成
+        def _can_merge(
+            group_segs: list[Segment],
+            group_va: object,
+            group_chars: int,
+            next_seg: Segment,
+            next_va: object,
+        ) -> bool:
+            if not merge_enabled:
+                return False
+            prev_seg = group_segs[-1]
+            if prev_seg.seg_type in (SegmentType.TITLE, SegmentType.SCENE_BREAK):
+                return False
+            if next_seg.seg_type in (SegmentType.TITLE, SegmentType.SCENE_BREAK):
+                return False
+            if prev_seg.pause_after_ms >= 1000:
+                return False
+            if prev_seg.speaker_id != next_seg.speaker_id:
+                return False
+            if (
+                group_va.reference_id != next_va.reference_id  # type: ignore[attr-defined]
+                or abs(group_va.speed - next_va.speed) > 1e-3  # type: ignore[attr-defined]
+                or abs(group_va.volume_db - next_va.volume_db) > 1e-3  # type: ignore[attr-defined]
+                or group_va.default_direction.strip() != next_va.default_direction.strip()  # type: ignore[attr-defined]
+            ):
+                return False
+            if next_seg.sfx_before and next_seg.sfx_before in self.catalog.sfx:
+                return False
+            prev_em = (prev_seg.emotion or "").strip().lower()
+            next_em = (next_seg.emotion or "").strip().lower()
+            if prev_em and next_em and prev_em != next_em:
+                return False
+            next_len = len((next_seg.annotated_text or next_seg.raw_text).strip())
+            return (group_chars + next_len) <= merge_limit
 
-            if not rendered.is_speakable:
+        groups: list[tuple[list[Segment], object, bool]] = []
+        for seg, va, speakable in seg_meta:
+            if not speakable:
+                groups.append(([seg], va, False))
+                continue
+            seg_len = len((seg.annotated_text or seg.raw_text).strip())
+            if groups and groups[-1][2]:
+                prev_segs, prev_va, _ = groups[-1]
+                prev_chars = sum(len((s.annotated_text or s.raw_text).strip()) for s in prev_segs)
+                if _can_merge(prev_segs, prev_va, prev_chars, seg, va):
+                    prev_segs.append(seg)
+                    continue
+            groups.append(([seg], va, True))
+
+        # 3. 为每组生成 Leader Clip（实际合成）与 Follower SKIPPED Clip（标记 merged:<leader_id>）
+        clips: list[Clip] = []
+        dict_items_by_clip: dict[str, list[dict[str, object]]] = {}
+        prosody_by_clip: dict[str, tuple[float, float]] = {}
+
+        for group_segs, va, is_speakable in groups:
+            leader = group_segs[0]
+            leader_clip_id = f"clip_{leader.id}"
+            prosody_by_clip[leader_clip_id] = (va.speed, va.volume_db)  # type: ignore[attr-defined]
+
+            if not is_speakable:
                 clips.append(
                     Clip(
-                        id=clip_id,
+                        id=leader_clip_id,
                         chapter_id=chapter.id,
-                        segment_id=seg.id,
+                        segment_id=leader.id,
                         rendered_text="",
-                        reference_id=va.reference_id,
+                        reference_id=va.reference_id,  # type: ignore[attr-defined]
                         fish_model=model_id,
                         cache_key="",
                         status=ClipStatus.SKIPPED,
@@ -150,32 +221,49 @@ class SynthesisScheduler:
                 )
                 continue
 
+            rendered = render_merged_segments_for_fish(
+                group_segs,
+                fish_model=model_id,
+                catalog=self.catalog,
+                voice_assignment=va,  # type: ignore[arg-type]
+                dict_entries=dict_entries,
+                strip_dialogue_quotes=self.config.annotation.strip_dialogue_quotes,
+                max_tags=self.config.annotation.max_tags_per_segment,
+                carry_emotions=carry_emotions,
+            )
+
             cache_key = compute_clip_cache_key(
                 rendered_text=rendered.text,
-                reference_id=va.reference_id,
+                reference_id=va.reference_id,  # type: ignore[attr-defined]
                 fish_model=model_id,
-                speed=va.speed,
-                volume_db=va.volume_db,
+                speed=va.speed,  # type: ignore[attr-defined]
+                volume_db=va.volume_db,  # type: ignore[attr-defined]
                 latency=safe_latency,
                 normalize=fish_cfg.normalize,
                 audio_format=fish_cfg.format,
                 mp3_bitrate=fish_cfg.mp3_bitrate,
                 sample_rate=fish_cfg.sample_rate,
                 dict_hash=rendered.dict_hash,
+                temperature=fish_cfg.temperature,
+                top_p=fish_cfg.top_p,
             )
-            dict_items_by_clip[clip_id] = rendered.inline_dict_items
+            dict_items_by_clip[leader_clip_id] = rendered.inline_dict_items
 
             cached_path = self.clip_cache.get(cache_key, ext=fish_cfg.format)
             if cached_path is not None:
-                prev = existing_by_seg.get(seg.id)
-                dur = prev.duration_sec if (prev and prev.cache_key == cache_key and prev.duration_sec > 0) else probe_duration_fast(cached_path)
+                prev = existing_by_seg.get(leader.id)
+                dur = (
+                    prev.duration_sec
+                    if (prev and prev.cache_key == cache_key and prev.duration_sec > 0)
+                    else probe_duration_fast(cached_path)
+                )
                 clips.append(
                     Clip(
-                        id=clip_id,
+                        id=leader_clip_id,
                         chapter_id=chapter.id,
-                        segment_id=seg.id,
+                        segment_id=leader.id,
                         rendered_text=rendered.text,
-                        reference_id=va.reference_id,
+                        reference_id=va.reference_id,  # type: ignore[attr-defined]
                         fish_model=model_id,
                         cache_key=cache_key,
                         file_path=str(cached_path),
@@ -187,15 +275,31 @@ class SynthesisScheduler:
             else:
                 clips.append(
                     Clip(
-                        id=clip_id,
+                        id=leader_clip_id,
                         chapter_id=chapter.id,
-                        segment_id=seg.id,
+                        segment_id=leader.id,
                         rendered_text=rendered.text,
-                        reference_id=va.reference_id,
+                        reference_id=va.reference_id,  # type: ignore[attr-defined]
                         fish_model=model_id,
                         cache_key=cache_key,
                         utf8_bytes=rendered.utf8_bytes,
                         status=ClipStatus.PENDING,
+                    )
+                )
+
+            for follower in group_segs[1:]:
+                f_clip_id = f"clip_{follower.id}"
+                prosody_by_clip[f_clip_id] = (va.speed, va.volume_db)  # type: ignore[attr-defined]
+                clips.append(
+                    Clip(
+                        id=f_clip_id,
+                        chapter_id=chapter.id,
+                        segment_id=follower.id,
+                        rendered_text="",
+                        reference_id=va.reference_id,  # type: ignore[attr-defined]
+                        fish_model=model_id,
+                        cache_key=f"merged:{leader_clip_id}",
+                        status=ClipStatus.SKIPPED,
                     )
                 )
 
@@ -222,6 +326,7 @@ class SynthesisScheduler:
         on_rate_limit: Callable[[str], None] | None = None,
         rate_limiter: AdaptiveRateLimiter | None = None,
         on_clip_active_delta: Callable[[int], None] | None = None,
+        control_gate: TaskControlGate | None = None,
     ) -> SynthesisSummary:
         """并发合成整章未缓存的片段（支持跨章节共享全局限流器），并落盘进度以支持断点续传。"""
         clips, dict_items_by_clip, prosody_by_clip = self.prepare_chapter_clips(book, chapter, segments)
@@ -266,53 +371,92 @@ class SynthesisScheduler:
             max_attempts = 5
 
             for attempt in range(max_attempts):
-                await self._pause_event.wait()
-                if self._cancel_requested or self._global_halted_kind:
-                    return
+                while True:
+                    await self._pause_event.wait()
+                    if control_gate is not None:
+                        if not await control_gate.wait_if_paused(chapter.id):
+                            return
+                    if self._cancel_requested or self._global_halted_kind:
+                        return
 
-                await limiter.acquire()
+                    await limiter.acquire()
+                    # 排队等待限流器期间若触发了暂停，立即释放名额并重新等待，不阻塞其他章节
+                    if (
+                        not self._pause_event.is_set()
+                        or (control_gate is not None and control_gate.is_chapter_paused(chapter.id))
+                    ):
+                        await limiter.release()
+                        continue
+                    if (
+                        self._cancel_requested
+                        or self._global_halted_kind
+                        or (control_gate is not None and control_gate.is_cancelled(chapter.id))
+                    ):
+                        await limiter.release()
+                        return
+                    break
+
                 if on_clip_active_delta:
                     on_clip_active_delta(1)
                 try:
                     if self._cancel_requested or self._global_halted_kind:
                         return
+                    if control_gate is not None and control_gate.is_cancelled(chapter.id):
+                        return
                     self.repo.update_clip_result(clip.id, ClipStatus.RUNNING)
-                    audio_bytes = await self.fish_client.synthesize(
-                        text=clip.rendered_text,
-                        reference_id=clip.reference_id,
-                        model_id=model_id,
-                        speed=speed,
-                        volume_db=volume_db,
-                        inline_dict_items=dict_items_by_clip.get(clip.id) or None,
-                    )
-                    await limiter.report_success()
 
-                    saved_path = self.clip_cache.put_bytes(clip.cache_key, audio_bytes, ext=self.config.fish.format)
-                    dur = probe_duration_fast(saved_path)
-                    self.repo.update_clip_result(
-                        clip.id,
-                        ClipStatus.DONE,
-                        file_path=str(saved_path),
-                        duration_sec=dur,
-                        retry_count=attempt,
-                        error_message="",
-                    )
-                    clip_cost = (clip.utf8_bytes / 1_000_000.0) * price_per_m
-                    self.repo.add_usage_log(
-                        UsageLog(
-                            provider="fish",
-                            model=model_id,
-                            chapter_id=chapter.id,
-                            input_units=clip.utf8_bytes,
-                            estimated_cost=clip_cost,
+                    def _save_and_record(audio_bytes: bytes) -> None:
+                        nonlocal completed_counter
+                        saved_path = self.clip_cache.put_bytes(clip.cache_key, audio_bytes, ext=self.config.fish.format)
+                        dur = probe_duration_fast(saved_path)
+                        self.repo.update_clip_result(
+                            clip.id,
+                            ClipStatus.DONE,
+                            file_path=str(saved_path),
+                            duration_sec=dur,
+                            retry_count=attempt,
+                            error_message="",
                         )
-                    )
-                    summary.done_clips += 1
-                    summary.total_bytes += clip.utf8_bytes
-                    summary.estimated_cost_usd += clip_cost
-                    completed_counter += 1
-                    if on_clip_progress:
-                        on_clip_progress(completed_counter, summary.total_clips, f"完成片段 {clip.segment_id}")
+                        clip_cost = (clip.utf8_bytes / 1_000_000.0) * price_per_m
+                        self.repo.add_usage_log(
+                            UsageLog(
+                                provider="fish",
+                                model=model_id,
+                                chapter_id=chapter.id,
+                                input_units=clip.utf8_bytes,
+                                estimated_cost=clip_cost,
+                            )
+                        )
+                        summary.done_clips += 1
+                        summary.total_bytes += clip.utf8_bytes
+                        summary.estimated_cost_usd += clip_cost
+                        completed_counter += 1
+                        if on_clip_progress:
+                            on_clip_progress(completed_counter, summary.total_clips, f"完成片段 {clip.segment_id}")
+
+                    if control_gate is not None:
+                        with control_gate.inflight(chapter.id):
+                            audio_bytes = await self.fish_client.synthesize(
+                                text=clip.rendered_text,
+                                reference_id=clip.reference_id,
+                                model_id=model_id,
+                                speed=speed,
+                                volume_db=volume_db,
+                                inline_dict_items=dict_items_by_clip.get(clip.id) or None,
+                            )
+                            await limiter.report_success()
+                            _save_and_record(audio_bytes)
+                    else:
+                        audio_bytes = await self.fish_client.synthesize(
+                            text=clip.rendered_text,
+                            reference_id=clip.reference_id,
+                            model_id=model_id,
+                            speed=speed,
+                            volume_db=volume_db,
+                            inline_dict_items=dict_items_by_clip.get(clip.id) or None,
+                        )
+                        await limiter.report_success()
+                        _save_and_record(audio_bytes)
                     return
 
                 except FishError as exc:
@@ -368,10 +512,13 @@ class SynthesisScheduler:
             summary.halted_kind = self._global_halted_kind
             summary.halted_reason = self._global_halted_reason
             self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message=self._global_halted_reason)
-        elif self._cancel_requested:
+        elif self._cancel_requested or (control_gate is not None and control_gate.is_cancelled(chapter.id)):
             summary.halted_kind = "cancelled"
-            summary.halted_reason = "任务已由用户取消"
-            self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message="已取消")
+            if control_gate is not None and control_gate.is_chapter_cancelled(chapter.id) and not control_gate.is_global_cancelled():
+                summary.halted_reason = "该章节已中止（已完成片段已缓存）"
+            else:
+                summary.halted_reason = "任务已中止（已完成片段已缓存）"
+            self.repo.update_chapter_status(chapter.id, ChapterStatus.PAUSED, error_message=summary.halted_reason)
         elif summary.failed_clips > 0:
             self.repo.update_chapter_status(
                 chapter.id,
@@ -425,6 +572,8 @@ class SynthesisScheduler:
             mp3_bitrate=fish_cfg.mp3_bitrate,
             sample_rate=fish_cfg.sample_rate,
             dict_hash=rendered.dict_hash,
+            temperature=fish_cfg.temperature,
+            top_p=fish_cfg.top_p,
         )
 
         if not bypass_cache:

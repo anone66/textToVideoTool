@@ -252,6 +252,11 @@ class MainWindow(QMainWindow):
         self.queue_page.pause_requested.connect(self._pause_queue)
         self.queue_page.resume_requested.connect(self._resume_queue)
         self.queue_page.cancel_requested.connect(self._cancel_queue)
+        self.queue_page.force_cancel_requested.connect(self._force_cancel_queue)
+        self.queue_page.chapter_pause_requested.connect(self._pause_chapter)
+        self.queue_page.chapter_resume_requested.connect(self._resume_chapter)
+        self.queue_page.chapter_cancel_requested.connect(self._cancel_chapter)
+        self.queue_page.chapter_retry_requested.connect(self._retry_chapter)
 
         self.settings_page.theme_changed.connect(self.apply_theme)
         self.settings_page.settings_saved.connect(self._refresh_all_pages)
@@ -576,25 +581,79 @@ class MainWindow(QMainWindow):
 
         self.ctx.runtime.submit("synth_one", _job, f"合成导出 {ch.title}")
 
+    def _chapter_display_name(self, chapter_id: str) -> str:
+        repo = self.ctx.current_repo
+        if repo is not None:
+            ch = repo.get_chapter(chapter_id)
+            if ch is not None:
+                return f"{ch.chapter_index:03d} {ch.title}"
+        return chapter_id
+
     def _pause_queue(self) -> None:
-        if self.ctx.active_orchestrator and self.ctx.active_orchestrator.scheduler:
-            self.ctx.active_orchestrator.scheduler.pause()
-            self.queue_page.append_log("已请求暂停当前合成队列")
-            self.show_toast("已暂停队列")
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.pause_all()
+            self.queue_page.append_log("已请求暂停队列（等待当前在途请求结束后立即暂停）")
+            self.show_toast("将在当前请求结束后暂停队列")
 
     def _resume_queue(self) -> None:
-        if self.ctx.active_orchestrator and self.ctx.active_orchestrator.scheduler:
-            self.ctx.active_orchestrator.scheduler.resume()
-            self.queue_page.append_log("已恢复合成队列")
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.resume_all()
+            self.queue_page.append_log("已恢复队列继续执行")
             self.show_toast("已恢复队列")
 
     def _cancel_queue(self) -> None:
-        if self.ctx.active_orchestrator and self.ctx.active_orchestrator.scheduler:
-            self.ctx.active_orchestrator.scheduler.cancel()
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.cancel_all()
+            self.queue_page.append_log("已请求中止队列（当前在途请求完成后立即停止，已生成内容自动保留缓存）")
+            self.show_toast("正在等待当前请求结束后中止队列")
+        else:
+            self._force_cancel_queue()
+
+    def _force_cancel_queue(self) -> None:
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.cancel_all()
+            if orch.scheduler:
+                orch.scheduler.cancel()
         self.ctx.runtime.cancel_task("run_chapters")
         self.ctx.runtime.cancel_task("synth_one")
-        self.queue_page.append_log("已请求中止后台队列")
-        self.show_toast("已中止任务")
+        self.queue_page.append_log("已强制中断后台队列任务")
+        self.show_toast("已强制中断任务")
+
+    def _pause_chapter(self, chapter_id: str) -> None:
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.pause_chapter(chapter_id)
+            name = self._chapter_display_name(chapter_id)
+            self.queue_page.append_log(f"已请求暂停章节「{name}」（当前在途请求结束后立即暂停）")
+            self.show_toast(f"将在当前请求结束后暂停：{name}")
+
+    def _resume_chapter(self, chapter_id: str) -> None:
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.resume_chapter(chapter_id)
+            name = self._chapter_display_name(chapter_id)
+            self.queue_page.append_log(f"已恢复章节「{name}」继续执行")
+            self.show_toast(f"已恢复章节：{name}")
+
+    def _cancel_chapter(self, chapter_id: str) -> None:
+        orch = self.ctx.active_orchestrator
+        if orch is not None:
+            orch.cancel_chapter(chapter_id)
+            name = self._chapter_display_name(chapter_id)
+            self.queue_page.append_log(f"已请求中止章节「{name}」（当前在途请求完成后停止，其他章节不受影响）")
+            self.show_toast(f"将在当前请求结束后中止：{name}")
+
+    def _retry_chapter(self, chapter_id: str) -> None:
+        if self.queue_page._is_queue_live:
+            self.show_toast("请先等待当前队列结束后再单独重试该章节")
+            return
+        name = self._chapter_display_name(chapter_id)
+        self.queue_page.append_log(f"开始重新执行章节「{name}」（已缓存片段自动跳过）")
+        self._run_chapters([chapter_id])
 
     # ---------- 后台任务信号回调 ----------
 
@@ -636,21 +695,45 @@ class MainWindow(QMainWindow):
             self.show_toast(f"角色抽取完成，新增 {count} 个角色")
             return
         if task_id in ("run_chapters", "synth_one"):
-            self.queue_page.set_running_state("任务已完成", False, "success")
-            self._mini_q_lbl.setText("队列完成")
-            self._refresh_all_pages()
+            self.ctx.active_orchestrator = None
             if task_id == "synth_one" and isinstance(result, ChapterRunOutcome):
-                self.queue_page.append_log(f"完成：{result.message}")
+                is_cancelled = result.status.value == "paused"
+                self.queue_page.set_running_state(
+                    "任务已中止" if is_cancelled else "任务已完成",
+                    False,
+                    "neutral" if is_cancelled else "success",
+                )
+                self._mini_q_lbl.setText("已中止" if is_cancelled else "队列完成")
+                self._refresh_all_pages()
+                self.queue_page.append_log(f"结束：{result.message}")
                 self.show_toast(result.message)
             elif isinstance(result, list):
                 done_n = sum(1 for r in result if r.status.value == "done")
                 ann_n = sum(1 for r in result if r.status.value == "annotated")
-                self.queue_page.append_log(f"批量执行结束：导出完成 {done_n} 章，待审校 {ann_n} 章")
-                self.show_toast(f"处理完成（导出 {done_n} 章 / 待审校 {ann_n} 章）")
+                paused_n = sum(1 for r in result if r.status.value == "paused")
+                fail_n = sum(1 for r in result if r.status.value == "failed")
+                all_stopped = done_n == 0 and ann_n == 0 and paused_n > 0
+                self.queue_page.set_running_state(
+                    "队列已中止" if all_stopped else "任务已完成",
+                    False,
+                    "neutral" if all_stopped else "success",
+                )
+                self._mini_q_lbl.setText("已中止" if all_stopped else "队列完成")
+                self._refresh_all_pages()
+                self.queue_page.append_log(
+                    f"批量执行结束：完成 {done_n} 章 · 待审校 {ann_n} 章 · 已中止 {paused_n} 章 · 失败 {fail_n} 章"
+                )
+                self.show_toast(f"处理结束（完成 {done_n} / 待审校 {ann_n} / 中止 {paused_n}）")
+            else:
+                self.queue_page.set_running_state("任务已完成", False, "success")
+                self._mini_q_lbl.setText("队列完成")
+                self._refresh_all_pages()
 
     def _on_task_failed(self, task_id: str, err: str) -> None:
         if task_id in ("test_llm", "test_fish", "diagnose_proxy", "voice_search", "voice_audition", "check_update", "download_update"):
             return
+        if task_id in ("run_chapters", "synth_one"):
+            self.ctx.active_orchestrator = None
         self.queue_page.set_running_state("任务异常中止", False, "error")
         self.queue_page.append_log(f"[错误] {err}")
         self._mini_q_lbl.setText("发生异常")
