@@ -1,0 +1,436 @@
+//! 章节音频拼装、多核并行片段预处理、BGM 混音、广播级双遍母带与结构化批量导出引擎。
+
+use novelvoice_domain::{
+    AudioExportSettings, BgmMode, Chapter, Clip, ClipStatus, MasteringPreset, Segment, SegmentType,
+};
+use rayon::prelude::*;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo};
+use crate::dsp::{
+    TARGET_SAMPLE_RATE, level_clip_rms_in_place, master_ebu_r128_two_pass, mix_bgm_with_ducking,
+    resample_stereo, trim_silence_and_fade,
+};
+use crate::encode::{AudioMetadata, encode_mp3, encode_wav};
+
+fn invalid_win_filename_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"[\\/:*?"<>|\r\n\t]+"#).unwrap())
+}
+
+fn para_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"-(p\d+)-").unwrap())
+}
+
+fn leadin_colon_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[：:]$").unwrap())
+}
+
+fn strong_end_punct_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[。！？!?…；;][”’」』》）\]】]*$").unwrap())
+}
+
+pub fn sanitize_filename(name: &str, max_len: usize) -> String {
+    let cleaned = invalid_win_filename_re()
+        .replace_all(name, "_")
+        .trim_matches([' ', '.'])
+        .to_string();
+    let base = if cleaned.is_empty() {
+        "chapter".to_string()
+    } else {
+        cleaned
+    };
+    base.chars().take(max_len).collect()
+}
+
+pub fn default_worker_threads() -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    ((total * 3) / 4).max(1)
+}
+
+pub fn resolve_worker_threads(configured: i32) -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if configured <= 0 {
+        default_worker_threads()
+    } else {
+        (configured as usize).clamp(1, total)
+    }
+}
+
+fn extract_paragraph_key(segment_id: &str) -> Option<&str> {
+    para_key_re()
+        .captures(segment_id)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+}
+
+fn resolve_effective_pause_ms(
+    seg: &Segment,
+    next_seg: Option<&Segment>,
+    export_settings: &AudioExportSettings,
+) -> i32 {
+    let base = seg.pause_after_ms.max(0);
+    if seg.seg_type == SegmentType::SceneBreak {
+        return base.max(export_settings.pause_scene_break_ms);
+    }
+    if seg.seg_type == SegmentType::Title {
+        return base.max(export_settings.pause_paragraph_ms);
+    }
+    let Some(next) = next_seg else {
+        return base;
+    };
+
+    let cur_pk = extract_paragraph_key(&seg.id);
+    let next_pk = extract_paragraph_key(&next.id);
+    let has_para_meta = cur_pk.is_some() && next_pk.is_some();
+
+    if has_para_meta && cur_pk != next_pk {
+        return base.max(export_settings.pause_paragraph_ms);
+    }
+
+    let speaker_changed = seg.speaker_id != next.speaker_id || seg.seg_type != next.seg_type;
+    if speaker_changed {
+        let raw_stripped = seg.raw_text.trim();
+        if seg.seg_type == SegmentType::Narration && leadin_colon_re().is_match(raw_stripped) {
+            let leadin_floor = 240.max((export_settings.pause_speaker_switch_ms as f64 * 0.65) as i32);
+            return base.max(leadin_floor);
+        }
+        return base.max(export_settings.pause_speaker_switch_ms);
+    }
+
+    if has_para_meta && strong_end_punct_re().is_match(seg.raw_text.trim()) {
+        return base.max(export_settings.pause_sentence_ms);
+    }
+
+    base
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioMixPlan {
+    pub bgm_mode: BgmMode,
+    pub fixed_bgm_path: Option<PathBuf>,
+    pub bgm_volume_db: f64,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
+    pub tail_hold_sec: f64,
+    pub enable_auto_ducking: bool,
+}
+
+impl Default for AudioMixPlan {
+    fn default() -> Self {
+        Self {
+            bgm_mode: BgmMode::Off,
+            fixed_bgm_path: None,
+            bgm_volume_db: -18.0,
+            fade_in_sec: 2.0,
+            fade_out_sec: 3.0,
+            tail_hold_sec: 1.5,
+            enable_auto_ducking: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AssembleResult {
+    pub output_path: PathBuf,
+    pub duration_sec: f64,
+    pub integrated_lufs: f64,
+    pub true_peak_dbtp: f64,
+}
+
+enum TimelineItem {
+    Clip(PathBuf),
+    SilenceMs(u32),
+}
+
+pub struct AudioEngine;
+
+impl AudioEngine {
+    /// 纯 Rust 多核浮点管线：解码 → 重采样 → 气口静音裁剪与微淡入淡出 → 片段 RMS 均衡
+    /// → 语义停顿拼装 → BGM 混音与侧链闪避 → 真双遍 EBU R128 母带 → 高品质编码 & ID3 标签。
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_chapter(
+        segments: &[Segment],
+        clips_by_segment: &HashMap<String, Clip>,
+        output_path: &Path,
+        export_settings: &AudioExportSettings,
+        mix_plan: Option<&AudioMixPlan>,
+        meta: &AudioMetadata,
+        thread_budget: Option<usize>,
+    ) -> Result<AssembleResult, AudioError> {
+        let default_plan = AudioMixPlan {
+            bgm_volume_db: export_settings.bgm_default_volume_db,
+            fade_in_sec: export_settings.bgm_fade_in_sec,
+            fade_out_sec: export_settings.bgm_fade_out_sec,
+            tail_hold_sec: export_settings.bgm_tail_hold_sec,
+            enable_auto_ducking: export_settings.bgm_enable_ducking,
+            ..Default::default()
+        };
+        let plan = mix_plan.unwrap_or(&default_plan);
+
+        // 1. 构建章节时间轴（片段 + 停顿）
+        let mut timeline: Vec<TimelineItem> = Vec::new();
+        let mut unique_clips: Vec<PathBuf> = Vec::new();
+        let mut seen_clips: HashSet<PathBuf> = HashSet::new();
+
+        if export_settings.pause_chapter_head_ms > 0 {
+            timeline.push(TimelineItem::SilenceMs(
+                export_settings.pause_chapter_head_ms.max(50) as u32,
+            ));
+        }
+
+        let mut active_merged_leader = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            if let Some(clip) = clips_by_segment.get(&seg.id) {
+                if clip.status == ClipStatus::Done && !clip.file_path.is_empty() {
+                    let src = PathBuf::from(&clip.file_path);
+                    if src.is_file() && fs::metadata(&src).map(|m| m.len() > 0).unwrap_or(false) {
+                        timeline.push(TimelineItem::Clip(src.clone()));
+                        if seen_clips.insert(src.clone()) {
+                            unique_clips.push(src);
+                        }
+                        active_merged_leader = clip.id.clone();
+                    }
+                } else if clip.status == ClipStatus::Skipped
+                    && clip.cache_key.starts_with("merged:")
+                {
+                    // 连续合并从属句，不重复追加音频
+                } else {
+                    active_merged_leader.clear();
+                }
+            } else {
+                active_merged_leader.clear();
+            }
+
+            let mut next_is_same_group = false;
+            if !active_merged_leader.is_empty() && idx + 1 < segments.len() {
+                if let Some(next_clip) = clips_by_segment.get(&segments[idx + 1].id) {
+                    if next_clip.status == ClipStatus::Skipped
+                        && next_clip.cache_key == format!("merged:{active_merged_leader}")
+                    {
+                        next_is_same_group = true;
+                    }
+                }
+            }
+
+            let next_seg = segments.get(idx + 1);
+            let eff_pause = resolve_effective_pause_ms(seg, next_seg, export_settings);
+            if eff_pause > 0 && !next_is_same_group {
+                timeline.push(TimelineItem::SilenceMs(eff_pause.max(50) as u32));
+            }
+            if !next_is_same_group {
+                active_merged_leader.clear();
+            }
+        }
+
+        if export_settings.pause_chapter_tail_ms > 0 {
+            timeline.push(TimelineItem::SilenceMs(
+                export_settings.pause_chapter_tail_ms.max(50) as u32,
+            ));
+        }
+
+        if unique_clips.is_empty() {
+            return Err(AudioError::Message("本章没有任何可拼接的音频片段。".to_string()));
+        }
+
+        // 按母带预设解析生效开关
+        let (trim_silence, level_loudness, apply_r128, eff_bitrate) =
+            match export_settings.mastering_preset {
+                MasteringPreset::Broadcast => (
+                    export_settings.trim_clip_silence,
+                    export_settings.level_clip_loudness,
+                    export_settings.normalize_loudness,
+                    export_settings.mp3_bitrate_kbps.max(192),
+                ),
+                MasteringPreset::Audiophile => (
+                    export_settings.trim_clip_silence,
+                    export_settings.level_clip_loudness,
+                    true,
+                    export_settings.mp3_bitrate_kbps.max(320),
+                ),
+                MasteringPreset::FastPassThrough => (
+                    false,
+                    false,
+                    false,
+                    export_settings.mp3_bitrate_kbps.max(128),
+                ),
+            };
+        let fade_ms = export_settings.smooth_fade_ms;
+
+        // 2. 多核并发解码、高精度重采样、气口裁剪与片段级 RMS 温和均衡
+        let workers = thread_budget
+            .unwrap_or_else(|| resolve_worker_threads(export_settings.ffmpeg_max_threads))
+            .max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .map_err(|e| AudioError::Message(format!("构建音频并发线程池失败：{e}")))?;
+
+        let decoded_pairs: Vec<Result<(PathBuf, AudioBufferF32), AudioError>> = pool.install(|| {
+            unique_clips
+                .par_iter()
+                .map(|path| {
+                    let raw = decode_audio_to_f32_stereo(path)?;
+                    let mut buf = resample_stereo(raw, TARGET_SAMPLE_RATE)?;
+                    trim_silence_and_fade(&mut buf, trim_silence, fade_ms);
+                    if level_loudness {
+                        level_clip_rms_in_place(&mut buf);
+                    }
+                    Ok((path.clone(), buf))
+                })
+                .collect()
+        });
+
+        let mut clip_buffers: HashMap<PathBuf, AudioBufferF32> = HashMap::new();
+        for res in decoded_pairs {
+            let (path, buf) = res?;
+            clip_buffers.insert(path, buf);
+        }
+
+        // 3. 精确样本级拼接人声轨
+        let mut total_samples_est = 0usize;
+        for item in &timeline {
+            match item {
+                TimelineItem::Clip(p) => {
+                    if let Some(b) = clip_buffers.get(p) {
+                        total_samples_est += b.samples.len();
+                    }
+                }
+                TimelineItem::SilenceMs(ms) => {
+                    let frames = ((TARGET_SAMPLE_RATE as f64 * (*ms as f64)) / 1000.0).round() as usize;
+                    total_samples_est += frames * 2;
+                }
+            }
+        }
+
+        let mut voice_samples = Vec::with_capacity(total_samples_est);
+        for item in &timeline {
+            match item {
+                TimelineItem::Clip(p) => {
+                    if let Some(b) = clip_buffers.get(p) {
+                        voice_samples.extend_from_slice(&b.samples);
+                    }
+                }
+                TimelineItem::SilenceMs(ms) => {
+                    let sil = AudioBufferF32::silence(TARGET_SAMPLE_RATE, *ms);
+                    voice_samples.extend_from_slice(&sil.samples);
+                }
+            }
+        }
+        clip_buffers.clear();
+
+        let mut master_buf = AudioBufferF32 {
+            sample_rate: TARGET_SAMPLE_RATE,
+            channels: 2,
+            samples: voice_samples,
+        };
+
+        // 4. 可选 BGM 混音（含自动闪避 Sidechain Ducking）
+        let use_bgm = plan.bgm_mode == BgmMode::Fixed
+            && plan
+                .fixed_bgm_path
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+
+        if use_bgm {
+            let bgm_path = plan.fixed_bgm_path.as_ref().unwrap();
+            let raw_bgm = decode_audio_to_f32_stereo(bgm_path)?;
+            let resampled_bgm = resample_stereo(raw_bgm, TARGET_SAMPLE_RATE)?;
+            master_buf = mix_bgm_with_ducking(
+                &master_buf,
+                &resampled_bgm,
+                plan.bgm_volume_db,
+                plan.fade_in_sec,
+                plan.fade_out_sec,
+                plan.tail_hold_sec,
+                plan.enable_auto_ducking,
+            );
+        }
+
+        // 5. 广播级真双遍 EBU R128 母带归一（-16.0 LUFS / -1.5 dBTP 真峰值限幅）
+        let (final_lufs, final_tp_db) =
+            master_ebu_r128_two_pass(&mut master_buf, -16.0, -1.5, apply_r128)?;
+
+        // 6. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV）
+        let duration_sec = master_buf.duration_sec();
+        let fmt = export_settings.format.to_ascii_lowercase();
+        match fmt.as_str() {
+            "wav" => encode_wav(&master_buf, output_path)?,
+            _ => encode_mp3(&master_buf, output_path, eff_bitrate, Some(meta))?,
+        }
+
+        Ok(AssembleResult {
+            output_path: output_path.to_path_buf(),
+            duration_sec,
+            integrated_lufs: final_lufs,
+            true_peak_dbtp: final_tp_db,
+        })
+    }
+}
+
+/// 将已合并完成的章节音频批量导出到目标目录，默认形成「项目 / 章节 / 音频」三级结构。
+pub fn batch_export_chapters_structured(
+    book_title: &str,
+    chapters: &[Chapter],
+    destination_root: &Path,
+    nested_chapter_dirs: bool,
+    include_text_file: bool,
+) -> Result<(PathBuf, Vec<PathBuf>), AudioError> {
+    let project_dir = destination_root.join(sanitize_filename(book_title, 80));
+    fs::create_dir_all(&project_dir)?;
+    let mut exported = Vec::new();
+
+    for ch in chapters {
+        if ch.export_path.is_empty() {
+            continue;
+        }
+        let src = Path::new(&ch.export_path);
+        if !src.is_file() {
+            continue;
+        }
+        let folder_name = sanitize_filename(&format!("{:03}_{}", ch.chapter_index, ch.title), 80);
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_else(|| ".mp3".to_string());
+        let audio_filename = format!("{folder_name}{ext}");
+
+        let target_dir = if nested_chapter_dirs {
+            let d = project_dir.join(&folder_name);
+            fs::create_dir_all(&d)?;
+            d
+        } else {
+            project_dir.clone()
+        };
+
+        let dst = target_dir.join(&audio_filename);
+        fs::copy(src, &dst)?;
+        exported.push(dst);
+
+        if include_text_file {
+            let text_body = if !ch.clean_text.is_empty() {
+                &ch.clean_text
+            } else {
+                &ch.raw_text
+            };
+            if !text_body.is_empty() {
+                let txt_dst = target_dir.join(format!("{folder_name}.txt"));
+                fs::write(txt_dst, format!("{}\n\n{text_body}", ch.title))?;
+            }
+        }
+    }
+
+    Ok((project_dir, exported))
+}

@@ -1,0 +1,258 @@
+import { create } from "zustand";
+import { api, isTauriRuntime } from "@/lib/tauri";
+import type {
+  AppConfig,
+  BgmTrack,
+  BootstrapInfo,
+  LlmRequestEvent,
+  PipelineProgressSnapshot,
+  ProjectDetail,
+  ProjectSummary,
+  ResolvedProxy,
+  VoiceBookmark,
+} from "@/types/models";
+
+export type NavKey = "home" | "chapters" | "roles" | "review" | "bgm" | "queue" | "settings";
+
+export interface PlaylistItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  path: string;
+}
+
+export interface ToastItem {
+  id: number;
+  kind: "info" | "success" | "warning" | "error";
+  message: string;
+}
+
+interface AppStoreState {
+  nav: NavKey;
+  sidebarCollapsed: boolean;
+  searchQuery: string;
+  showNewProjectDialog: boolean;
+  reviewChapterId: string | null;
+
+  loading: boolean;
+  bootstrap: BootstrapInfo | null;
+  config: AppConfig | null;
+  projects: ProjectSummary[];
+  activeProject: ProjectDetail | null;
+  bgmTracks: BgmTrack[];
+  voiceBookmarks: VoiceBookmark[];
+  proxyRoutes: [ResolvedProxy, ResolvedProxy] | null;
+
+  pipelineSnapshot: PipelineProgressSnapshot | null;
+  llmTraces: LlmRequestEvent[];
+  pipelineRunning: boolean;
+
+  playlist: PlaylistItem[];
+  currentTrackIndex: number;
+  loopMode: "list" | "single";
+  playbackRate: number;
+
+  toasts: ToastItem[];
+
+  setNav: (nav: NavKey) => void;
+  toggleSidebar: () => void;
+  setSearchQuery: (q: string) => void;
+  setShowNewProjectDialog: (open: boolean) => void;
+  openReviewChapter: (chapterId: string) => void;
+
+  init: () => Promise<void>;
+  refreshProjects: () => Promise<void>;
+  openProject: (projectId: string) => Promise<void>;
+  refreshActiveProject: () => Promise<void>;
+  saveConfig: (next: AppConfig) => Promise<void>;
+  toggleTheme: () => Promise<void>;
+  setBgmTracks: (tracks: BgmTrack[]) => void;
+  setVoiceBookmarks: (bookmarks: VoiceBookmark[]) => void;
+
+  setPipelineSnapshot: (snap: PipelineProgressSnapshot | null) => void;
+  pushLlmTrace: (ev: LlmRequestEvent) => void;
+  setPipelineRunning: (running: boolean) => void;
+
+  playSingle: (item: PlaylistItem) => void;
+  playPlaylist: (items: PlaylistItem[], startIndex?: number) => void;
+  setCurrentTrackIndex: (idx: number) => void;
+  toggleLoopMode: () => void;
+  setPlaybackRate: (rate: number) => void;
+  closePlayer: () => void;
+
+  notify: (kind: ToastItem["kind"], message: string) => void;
+  dismissToast: (id: number) => void;
+}
+
+function applyThemeToDom(theme: string) {
+  const prefersDark =
+    typeof window !== "undefined" &&
+    window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+  const effective = theme === "system" ? (prefersDark ? "dark" : "light") : theme;
+  document.documentElement.setAttribute("data-theme", effective);
+}
+
+let toastSeq = 1;
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  nav: "home",
+  sidebarCollapsed: false,
+  searchQuery: "",
+  showNewProjectDialog: false,
+  reviewChapterId: null,
+
+  loading: true,
+  bootstrap: null,
+  config: null,
+  projects: [],
+  activeProject: null,
+  bgmTracks: [],
+  voiceBookmarks: [],
+  proxyRoutes: null,
+
+  pipelineSnapshot: null,
+  llmTraces: [],
+  pipelineRunning: false,
+
+  playlist: [],
+  currentTrackIndex: -1,
+  loopMode: "list",
+  playbackRate: 1.0,
+
+  toasts: [],
+
+  setNav: (nav) => set({ nav }),
+  toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setShowNewProjectDialog: (showNewProjectDialog) => set({ showNewProjectDialog }),
+  openReviewChapter: (chapterId) => set({ reviewChapterId: chapterId, nav: "review" }),
+
+  init: async () => {
+    set({ loading: true });
+    if (!isTauriRuntime()) {
+      applyThemeToDom("light");
+      set({ loading: false });
+      return;
+    }
+    try {
+      const info = await api.getBootstrapInfo();
+      applyThemeToDom(info.config.theme);
+      const routes = await api.inspectProxyRoutes().catch(() => null);
+      const [snap, traces] = await api
+        .getPipelineState()
+        .catch((): [PipelineProgressSnapshot | null, LlmRequestEvent[]] => [null, []]);
+
+      set({
+        bootstrap: info,
+        config: info.config,
+        projects: info.projects,
+        bgmTracks: info.bgm_tracks,
+        voiceBookmarks: info.voice_bookmarks,
+        proxyRoutes: routes,
+        pipelineSnapshot: snap,
+        llmTraces: traces,
+        loading: false,
+      });
+
+      if (info.secrets_decryption_failed) {
+        get().notify("warning", "检测到更换设备或系统账户，密钥文件无法解密，请到设置页重新填写 API Key。");
+      }
+
+      if (info.projects.length > 0) {
+        const recent = info.config.recent_project_ids[0];
+        const target = info.projects.find((p) => p.id === recent) ?? info.projects[0];
+        await get().openProject(target.id);
+      }
+    } catch (err) {
+      set({ loading: false });
+      get().notify("error", `初始化应用失败：${String(err)}`);
+    }
+  },
+
+  refreshProjects: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const projects = await api.listProjects();
+      set({ projects });
+    } catch (err) {
+      get().notify("error", `刷新项目列表失败：${String(err)}`);
+    }
+  },
+
+  openProject: async (projectId) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const detail = await api.openProject(projectId);
+      set({ activeProject: detail });
+      if (detail.chapters.length > 0 && !get().reviewChapterId) {
+        set({ reviewChapterId: detail.chapters[0].id });
+      }
+    } catch (err) {
+      get().notify("error", `打开项目失败：${String(err)}`);
+    }
+  },
+
+  refreshActiveProject: async () => {
+    const pid = get().activeProject?.book.id;
+    if (pid) {
+      await get().openProject(pid);
+    }
+    await get().refreshProjects();
+  },
+
+  saveConfig: async (next) => {
+    applyThemeToDom(next.theme);
+    set({ config: next });
+    if (!isTauriRuntime()) return;
+    try {
+      const saved = await api.saveConfig(next);
+      const routes = await api.inspectProxyRoutes().catch(() => null);
+      set({ config: saved, proxyRoutes: routes });
+    } catch (err) {
+      get().notify("error", `保存配置失败：${String(err)}`);
+    }
+  },
+
+  toggleTheme: async () => {
+    const cfg = get().config;
+    if (!cfg) {
+      const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyThemeToDom(cur);
+      return;
+    }
+    const nextTheme = cfg.theme === "dark" ? "light" : "dark";
+    await get().saveConfig({ ...cfg, theme: nextTheme });
+  },
+
+  setBgmTracks: (bgmTracks) => set({ bgmTracks }),
+  setVoiceBookmarks: (voiceBookmarks) => set({ voiceBookmarks }),
+
+  setPipelineSnapshot: (pipelineSnapshot) => set({ pipelineSnapshot }),
+  pushLlmTrace: (ev) =>
+    set((s) => {
+      const next = [...s.llmTraces.filter((x) => x.request_id !== ev.request_id || x.attempt !== ev.attempt), ev];
+      return { llmTraces: next.slice(-120) };
+    }),
+  setPipelineRunning: (pipelineRunning) => set({ pipelineRunning }),
+
+  playSingle: (item) => set({ playlist: [item], currentTrackIndex: 0 }),
+  playPlaylist: (items, startIndex = 0) => {
+    if (items.length === 0) return;
+    set({ playlist: items, currentTrackIndex: Math.max(0, Math.min(startIndex, items.length - 1)) });
+  },
+  setCurrentTrackIndex: (idx) => set({ currentTrackIndex: idx }),
+  toggleLoopMode: () =>
+    set((s) => ({ loopMode: s.loopMode === "list" ? "single" : "list" })),
+  setPlaybackRate: (playbackRate) => set({ playbackRate }),
+  closePlayer: () => set({ playlist: [], currentTrackIndex: -1 }),
+
+  notify: (kind, message) => {
+    const id = toastSeq++;
+    set((s) => ({ toasts: [...s.toasts.slice(-3), { id, kind, message }] }));
+    setTimeout(() => {
+      get().dismissToast(id);
+    }, 4500);
+  },
+  dismissToast: (id) =>
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+}));

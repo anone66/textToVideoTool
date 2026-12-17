@@ -1,0 +1,989 @@
+//! 角色抽取、LLM 单句批标注与 100% 原文零改动保真校验。
+
+use novelvoice_domain::{
+    AgeGroup, AnnotationSettings, Chapter, Character, Gender, Segment, SegmentType, UsageLog,
+    ValidationState,
+};
+use novelvoice_infra::ResourceCatalog;
+use regex::Regex;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::llm_client::{ChatMessage, LlmCallMeta, LlmClient, LlmError};
+
+fn bracket_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[([^\]\n]{1,60})\]").unwrap())
+}
+
+fn scoped_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"</?([a-zA-Z_][a-zA-Z0-9_-]*)>").unwrap())
+}
+
+fn whitespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+}
+
+fn density_hint(density: &str) -> &'static str {
+    match density {
+        "low" => "低（仅在极端情绪或关键转折时加标签，旁白几乎不加）",
+        "high" => "高（台词与关键旁白均精细刻画语气、停顿与重音，但仍不超过每句上限）",
+        _ => "中（旁白保持平稳讲述，台词按情境适度标注情绪或简短中文指令）",
+    }
+}
+
+const ROLE_PALETTE: &[&str] = &[
+    "#1967D2", "#188038", "#D93025", "#E37400", "#8430CE",
+    "#007B83", "#C2185B", "#3949AB", "#558B2F", "#6D4C41",
+];
+
+fn pick_color(name: &str) -> String {
+    let sum: usize = name.chars().map(|ch| ch as usize).sum();
+    ROLE_PALETTE[sum % ROLE_PALETTE.len()].to_string()
+}
+
+pub fn strip_allowed_inline_tags(text: &str, catalog: &ResourceCatalog) -> String {
+    let mut allowed_brackets = catalog.pauses();
+    allowed_brackets.extend(catalog.emotions());
+    allowed_brackets.extend(catalog.tones());
+    allowed_brackets.extend(catalog.sfx());
+    let allowed_scoped = catalog.scoped_tags();
+
+    let s = bracket_tag_re()
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let inner = caps[1].trim().to_ascii_lowercase();
+            if allowed_brackets.contains(&inner) {
+                String::new()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+
+    scoped_tag_re()
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let tag = caps[1].trim().to_ascii_lowercase();
+            if allowed_scoped.contains(&tag) {
+                String::new()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned()
+}
+
+pub fn sanitize_inline_tags(
+    text: &str,
+    catalog: &ResourceCatalog,
+    max_tags: usize,
+) -> (String, bool) {
+    let mut allowed_brackets = catalog.pauses();
+    allowed_brackets.extend(catalog.emotions());
+    allowed_brackets.extend(catalog.tones());
+    allowed_brackets.extend(catalog.sfx());
+    let allowed_scoped = catalog.scoped_tags();
+
+    let mut repaired = false;
+    let mut tag_count = 0usize;
+
+    let mut s = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for caps in bracket_tag_re().captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        s.push_str(&text[last..m.start()]);
+        let inner = caps[1].trim().to_ascii_lowercase();
+        if !allowed_brackets.contains(&inner) || tag_count >= max_tags {
+            repaired = true;
+        } else {
+            tag_count += 1;
+            s.push('[');
+            s.push_str(&inner);
+            s.push(']');
+        }
+        last = m.end();
+    }
+    s.push_str(&text[last..]);
+
+    let tokens: Vec<(usize, usize, String, bool)> = scoped_tag_re()
+        .captures_iter(&s)
+        .map(|caps| {
+            let m = caps.get(0).unwrap();
+            let tag = caps[1].trim().to_ascii_lowercase();
+            let is_close = m.as_str().starts_with("</");
+            (m.start(), m.end(), tag, is_close)
+        })
+        .collect();
+
+    if !tokens.is_empty() {
+        let mut keep_spans: HashSet<(usize, usize)> = HashSet::new();
+        let mut open_stack: Vec<(usize, usize, String)> = Vec::new();
+        for &(start, end, ref tag, is_close) in &tokens {
+            if !allowed_scoped.contains(tag) {
+                repaired = true;
+                continue;
+            }
+            if !is_close {
+                open_stack.push((start, end, tag.clone()));
+            } else {
+                let matched_idx = open_stack.iter().rposition(|(_, _, t)| t == tag);
+                if let Some(idx) = matched_idx {
+                    if tag_count < max_tags {
+                        let (o_start, o_end, _) = open_stack.remove(idx);
+                        keep_spans.insert((o_start, o_end));
+                        keep_spans.insert((start, end));
+                        tag_count += 1;
+                    } else {
+                        repaired = true;
+                    }
+                } else {
+                    repaired = true;
+                }
+            }
+        }
+        if !open_stack.is_empty() {
+            repaired = true;
+        }
+
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        for &(start, end, _, _) in &tokens {
+            out.push_str(&s[cursor..start]);
+            if keep_spans.contains(&(start, end)) {
+                out.push_str(&s[start..end].to_ascii_lowercase());
+            } else {
+                repaired = true;
+            }
+            cursor = end;
+        }
+        out.push_str(&s[cursor..]);
+        s = out;
+    }
+
+    (s, repaired)
+}
+
+/// 100% 原文零改动保真校验。
+pub fn validate_verbatim(
+    raw_text: &str,
+    annotated_text: &str,
+    catalog: &ResourceCatalog,
+    max_tags: usize,
+) -> (String, ValidationState, String) {
+    if annotated_text.trim().is_empty() {
+        return (
+            raw_text.to_string(),
+            ValidationState::Repaired,
+            "annotated 为空，回填原文".to_string(),
+        );
+    }
+    let (cleaned, repaired) = sanitize_inline_tags(annotated_text, catalog, max_tags);
+    let plain = strip_allowed_inline_tags(&cleaned, catalog);
+
+    let norm_raw = whitespace_re().replace_all(raw_text, "");
+    let norm_plain = whitespace_re().replace_all(&plain, "");
+    if norm_raw == norm_plain {
+        let state = if repaired {
+            ValidationState::Repaired
+        } else {
+            ValidationState::Ok
+        };
+        return (cleaned, state, String::new());
+    }
+
+    let raw_prev: String = raw_text.chars().take(40).collect();
+    let plain_prev: String = plain.chars().take(40).collect();
+    (
+        raw_text.to_string(),
+        ValidationState::Error,
+        format!("原文不一致：期望「{raw_prev}」，实际剥离标签后为「{plain_prev}」"),
+    )
+}
+
+fn parse_gender(val: &str) -> Gender {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "male" | "男" => Gender::Male,
+        "female" | "女" => Gender::Female,
+        _ => Gender::Unknown,
+    }
+}
+
+fn parse_age_group(val: &str) -> AgeGroup {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "child" | "儿童" => AgeGroup::Child,
+        "teen" | "少年" => AgeGroup::Teen,
+        "middle" | "中年" => AgeGroup::Middle,
+        "elder" | "老年" => AgeGroup::Elder,
+        _ => AgeGroup::Young,
+    }
+}
+
+fn format_role_bible(characters: &[Character]) -> String {
+    let mut sorted = characters.to_vec();
+    sorted.sort_by(|a, b| (!a.is_special, &a.id).cmp(&(!b.is_special, &b.id)));
+    let rows: Vec<Value> = sorted
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "name": c.name,
+                "aliases": c.aliases,
+                "gender": c.gender.as_str(),
+                "age_group": c.age_group.as_str(),
+                "speech_style": c.speech_style,
+            })
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn resolve_speaker_id(
+    raw_speaker: &str,
+    characters: &[Character],
+    default_type: SegmentType,
+) -> (String, Option<String>) {
+    let mut label = raw_speaker.trim();
+    if let Some(stripped) = label.strip_prefix("NEW:") {
+        label = stripped.trim();
+    }
+    if label.is_empty() {
+        let fb = if default_type == SegmentType::Narration {
+            "narrator"
+        } else {
+            "unknown"
+        };
+        return (fb.to_string(), None);
+    }
+
+    let lower = label.to_ascii_lowercase();
+    for ch in characters {
+        if ch.id.eq_ignore_ascii_case(&lower)
+            || ch.name == label
+            || ch.aliases.iter().any(|a| a == label)
+        {
+            return (ch.id.clone(), None);
+        }
+    }
+
+    match label {
+        "旁白" | "叙述" | "叙述者" | "narrator" => ("narrator".to_string(), None),
+        "系统" | "系统提示" | "system" => ("system".to_string(), None),
+        "群众" | "众人" | "crowd" => ("crowd".to_string(), None),
+        _ => (String::new(), Some(label.to_string())),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AnnotationResult {
+    pub segments: Vec<Segment>,
+    pub new_characters: Vec<Character>,
+    pub summary: String,
+    pub usage_logs: Vec<UsageLog>,
+}
+
+pub struct NovelAnnotator {
+    catalog: ResourceCatalog,
+    settings: AnnotationSettings,
+}
+
+impl NovelAnnotator {
+    pub fn new(catalog: ResourceCatalog, settings: AnnotationSettings) -> Self {
+        Self { catalog, settings }
+    }
+
+    pub async fn extract_characters(
+        &self,
+        chapters: &[Chapter],
+        existing_characters: &[Character],
+        llm_client: &LlmClient,
+        max_chars_input: usize,
+    ) -> Result<(Vec<Character>, Vec<UsageLog>), LlmError> {
+        let mut excerpt_parts = Vec::new();
+        let mut used = 0usize;
+        for ch in chapters {
+            let body = if ch.clean_text.is_empty() {
+                &ch.raw_text
+            } else {
+                &ch.clean_text
+            };
+            let remain = max_chars_input.saturating_sub(used);
+            if remain == 0 {
+                break;
+            }
+            let slice: String = body.chars().take(remain).collect();
+            let took = slice.chars().count();
+            excerpt_parts.push(format!("【{}】\n{slice}", ch.title));
+            used += took;
+        }
+        if excerpt_parts.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let system_prompt = self
+            .catalog
+            .load_prompt("role_extract")
+            .map_err(|e| LlmError::new(format!("加载角色抽取提示词失败：{e}"), None, false))?;
+        let user_prompt = format!(
+            "【已有角色表】\n{}\n\n【小说正文节选】\n{}",
+            format_role_bible(existing_characters),
+            excerpt_parts.join("\n\n")
+        );
+
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: system_prompt,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: user_prompt,
+            },
+        ];
+
+        let (data, resp) = llm_client
+            .chat_json(
+                &messages,
+                None,
+                LlmCallMeta {
+                    step_label: format!("角色圣经抽取（{} 章节选）", excerpt_parts.len()),
+                    stage: "role_extract".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let usage = UsageLog {
+            provider: "llm".to_string(),
+            model: resp.model,
+            chapter_id: chapters.first().map(|c| c.id.clone()).unwrap_or_default(),
+            input_units: resp.prompt_tokens,
+            cached_units: resp.cached_tokens,
+            output_units: resp.completion_tokens,
+            ..Default::default()
+        };
+
+        let mut existing_names: HashSet<String> = existing_characters
+            .iter()
+            .flat_map(|c| std::iter::once(c.name.clone()).chain(c.aliases.clone()))
+            .collect();
+
+        let mut new_chars = Vec::new();
+        if let Some(items) = data.get("characters").and_then(Value::as_array) {
+            for item in items {
+                let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if existing_names.contains(name) {
+                    continue;
+                }
+                let aliases: Vec<String> = item
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty() && *a != name)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let imp_raw = item
+                    .get("importance")
+                    .and_then(Value::as_str)
+                    .unwrap_or("minor")
+                    .trim()
+                    .to_ascii_lowercase();
+                let importance = match imp_raw.as_str() {
+                    "main" | "supporting" | "minor" => imp_raw,
+                    _ => "minor".to_string(),
+                };
+                let ch = Character {
+                    id: format!("char_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    name: name.to_string(),
+                    aliases,
+                    gender: parse_gender(item.get("gender").and_then(Value::as_str).unwrap_or("")),
+                    age_group: parse_age_group(
+                        item.get("age_group").and_then(Value::as_str).unwrap_or(""),
+                    ),
+                    personality: item
+                        .get("personality")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect(),
+                    speech_style: item
+                        .get("speech_style")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect(),
+                    importance,
+                    is_special: false,
+                    is_confirmed: true,
+                    color_hex: pick_color(name),
+                };
+                existing_names.insert(name.to_string());
+                new_chars.push(ch);
+            }
+        }
+
+        Ok((new_chars, vec![usage]))
+    }
+
+    pub fn batch_segments_with_spans(
+        &self,
+        segments: &[Segment],
+    ) -> Vec<(Vec<Segment>, Vec<Segment>, Vec<Segment>)> {
+        let speakable: Vec<Segment> = segments
+            .iter()
+            .filter(|s| !matches!(s.seg_type, SegmentType::SceneBreak | SegmentType::Title))
+            .cloned()
+            .collect();
+        if speakable.is_empty() {
+            return Vec::new();
+        }
+
+        let limit = self.settings.batch_char_limit.max(600);
+        let mut spans = Vec::new();
+        let mut start = 0usize;
+        let mut cur_chars = 0usize;
+        for (idx, seg) in speakable.iter().enumerate() {
+            let slen = seg.raw_text.chars().count();
+            if idx > start && cur_chars + slen > limit {
+                spans.push((start, idx));
+                start = idx;
+                cur_chars = 0;
+            }
+            cur_chars += slen;
+        }
+        spans.push((start, speakable.len()));
+
+        let take_before = |pos: usize| -> Vec<Segment> {
+            let mut picked = Vec::new();
+            let mut total = 0usize;
+            let lo = pos.saturating_sub(8);
+            for i in (lo..pos).rev() {
+                let s = &speakable[i];
+                let sl = s.raw_text.chars().count();
+                if !picked.is_empty() && total + sl > 650 {
+                    break;
+                }
+                picked.push(s.clone());
+                total += sl;
+            }
+            picked.reverse();
+            picked
+        };
+
+        let take_after = |pos: usize| -> Vec<Segment> {
+            let mut picked = Vec::new();
+            let mut total = 0usize;
+            let hi = (pos + 5).min(speakable.len());
+            for s in &speakable[pos..hi] {
+                let sl = s.raw_text.chars().count();
+                if !picked.is_empty() && total + sl > 400 {
+                    break;
+                }
+                picked.push(s.clone());
+                total += sl;
+            }
+            picked
+        };
+
+        spans
+            .into_iter()
+            .map(|(s, e)| (speakable[s..e].to_vec(), take_before(s), take_after(e)))
+            .collect()
+    }
+
+    fn build_annotate_system_prompt(&self) -> Result<String, LlmError> {
+        let template = self
+            .catalog
+            .load_prompt("segment_annotate")
+            .map_err(|e| LlmError::new(format!("加载标注提示词失败：{e}"), None, false))?;
+        let mut emotions: Vec<_> = self.catalog.emotions().into_iter().collect();
+        emotions.sort();
+        let mut sfx: Vec<_> = self.catalog.sfx().into_iter().collect();
+        sfx.sort();
+        let mut scoped: Vec<_> = self.catalog.scoped_tags().into_iter().collect();
+        scoped.sort();
+        let scoped_str = scoped
+            .into_iter()
+            .map(|t| format!("<{t}>...</{t}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut moods: Vec<_> = self.catalog.bgm_moods().into_iter().collect();
+        moods.sort();
+
+        Ok(template
+            .replace("{DENSITY_HINT}", density_hint(&self.settings.density))
+            .replace("{EMOTIONS}", &emotions.join(", "))
+            .replace("{SFX}", &sfx.join(", "))
+            .replace("{SCOPED_TAGS}", &scoped_str)
+            .replace("{BGM_MOODS}", &moods.join(", ")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn annotate_chapter(
+        &self,
+        chapter: &Chapter,
+        segments: &[Segment],
+        characters: &[Character],
+        llm_client: Arc<LlmClient>,
+        prev_summary: &str,
+        prev_chapter_tail: &str,
+        auto_confirm_new_roles: bool,
+        llm_semaphore: Arc<Semaphore>,
+    ) -> Result<AnnotationResult, LlmError> {
+        let batch_specs = self.batch_segments_with_spans(segments);
+        let total_batches = batch_specs.len();
+        if total_batches == 0 {
+            return Ok(AnnotationResult {
+                segments: segments.to_vec(),
+                new_characters: Vec::new(),
+                summary: String::new(),
+                usage_logs: Vec::new(),
+            });
+        }
+
+        let system_prompt = Arc::new(self.build_annotate_system_prompt()?);
+        let role_bible = Arc::new(format_role_bible(characters));
+        let mut prev_lines = Vec::new();
+        if !prev_summary.trim().is_empty() {
+            prev_lines.push(format!("前章剧情摘要：{}", prev_summary.trim()));
+        }
+        if !prev_chapter_tail.trim().is_empty() {
+            let tail: String = prev_chapter_tail
+                .trim()
+                .chars()
+                .rev()
+                .take(480)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            prev_lines.push(format!("上一章结尾节选：\n{tail}"));
+        }
+        let prev_context = Arc::new(if prev_lines.is_empty() {
+            "（本章为开篇或无前章信息）".to_string()
+        } else {
+            prev_lines.join("\n")
+        });
+
+        let mut handles = Vec::with_capacity(total_batches);
+        for (idx0, (batch, before_ctx, after_ctx)) in batch_specs.iter().cloned().enumerate() {
+            let b_idx = idx0 + 1;
+            let client = Arc::clone(&llm_client);
+            let sem = Arc::clone(&llm_semaphore);
+            let sys_p = Arc::clone(&system_prompt);
+            let rb = Arc::clone(&role_bible);
+            let prev_ctx = Arc::clone(&prev_context);
+            let catalog = self.catalog.clone();
+            let max_tags = self.settings.max_tags_per_segment;
+            let ch_id = chapter.id.clone();
+            let ch_idx = chapter.chapter_index;
+            let ch_title = chapter.title.clone();
+
+            handles.push(tokio::spawn(async move {
+                let mut batch_results: HashMap<String, (Value, String, ValidationState, HashMap<String, Value>)> =
+                    HashMap::new();
+                let mut batch_usage = Vec::new();
+                let mut batch_summary = String::new();
+                let mut pending = batch;
+                let mut error_feedback = String::new();
+
+                let before_payload: Vec<Value> = before_ctx
+                    .iter()
+                    .map(|s| json!({"type": s.seg_type.as_str(), "text": s.raw_text}))
+                    .collect();
+                let after_payload: Vec<Value> = after_ctx
+                    .iter()
+                    .map(|s| json!({"type": s.seg_type.as_str(), "text": s.raw_text}))
+                    .collect();
+
+                for attempt in 0..3u32 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let input_payload: Vec<Value> = pending
+                        .iter()
+                        .map(|s| json!({"id": s.id, "type": s.seg_type.as_str(), "text": s.raw_text}))
+                        .collect();
+
+                    let mut user_parts = vec![
+                        format!("【角色表】\n{rb}"),
+                        format!("【章节位置】\n章节：《{ch_title}》 · 第 {b_idx}/{total_batches} 块"),
+                        format!("【前情摘要】\n{prev_ctx}"),
+                    ];
+                    if !before_payload.is_empty() {
+                        user_parts.push(format!(
+                            "【上文语境（仅供理解说话人与剧情，请勿输出到 segments）】\n{}",
+                            serde_json::to_string(&before_payload).unwrap_or_default()
+                        ));
+                    }
+                    if !after_payload.is_empty() {
+                        user_parts.push(format!(
+                            "【下文语境（仅供判断对白归属与情绪转折，请勿输出到 segments）】\n{}",
+                            serde_json::to_string(&after_payload).unwrap_or_default()
+                        ));
+                    }
+                    if !error_feedback.is_empty() {
+                        user_parts.push(format!("【上次输出校验失败，请严格修正】\n{error_feedback}"));
+                    }
+                    user_parts.push(format!(
+                        "【待标注片段】\n{}",
+                        serde_json::to_string(&input_payload).unwrap_or_default()
+                    ));
+
+                    let messages = vec![
+                        ChatMessage {
+                            role: "system".to_string(),
+                            content: (*sys_p).clone(),
+                        },
+                        ChatMessage {
+                            role: "user".to_string(),
+                            content: user_parts.join("\n\n"),
+                        },
+                    ];
+
+                    let step_suffix = if attempt > 0 {
+                        format!("（校验重试 {}/3）", attempt + 1)
+                    } else {
+                        String::new()
+                    };
+                    let meta = LlmCallMeta {
+                        step_label: format!("{ch_idx:03} {ch_title} · 块 {b_idx}/{total_batches}{step_suffix}"),
+                        stage: "annotate".to_string(),
+                        chapter_id: ch_id.clone(),
+                        chunk_index: b_idx,
+                        chunk_total: total_batches,
+                    };
+
+                    let _permit = sem.acquire().await.expect("semaphore closed");
+                    let call_res = client.chat_json(&messages, None, meta).await;
+                    drop(_permit);
+
+                    let (data, resp) = match call_res {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if matches!(e.status_code, Some(401 | 402)) {
+                                return Err(e);
+                            }
+                            error_feedback = format!("上次响应格式错误：{e}。请只输出合法 JSON。");
+                            continue;
+                        }
+                    };
+
+                    batch_usage.push(UsageLog {
+                        provider: "llm".to_string(),
+                        model: resp.model,
+                        chapter_id: ch_id.clone(),
+                        input_units: resp.prompt_tokens,
+                        cached_units: resp.cached_tokens,
+                        output_units: resp.completion_tokens,
+                        ..Default::default()
+                    });
+
+                    let mut new_char_meta = HashMap::new();
+                    if let Some(arr) = data.get("new_characters").and_then(Value::as_array) {
+                        for nc in arr {
+                            if let Some(name) = nc.get("name").and_then(Value::as_str).map(str::trim) {
+                                if !name.is_empty() {
+                                    new_char_meta.insert(name.to_string(), nc.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    if attempt == 0 {
+                        if let Some(sum) = data.get("summary").and_then(Value::as_str) {
+                            if !sum.trim().is_empty() {
+                                batch_summary = sum.trim().to_string();
+                            }
+                        }
+                    }
+
+                    let mut returned_by_id = HashMap::new();
+                    if let Some(arr) = data.get("segments").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) {
+                                if !id.is_empty() {
+                                    returned_by_id.insert(id.to_string(), item.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    let mut retry_segs = Vec::new();
+                    let mut retry_reasons = Vec::new();
+                    for seg in pending {
+                        let Some(item) = returned_by_id.get(&seg.id) else {
+                            retry_reasons.push(format!("遗漏片段 id={}", seg.id));
+                            retry_segs.push(seg);
+                            continue;
+                        };
+                        let annot_raw = item
+                            .get("annotated")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&seg.raw_text);
+                        let (cleaned, state, reason) =
+                            validate_verbatim(&seg.raw_text, annot_raw, &catalog, max_tags);
+                        if state == ValidationState::Error {
+                            retry_reasons.push(format!("片段 {} {reason}", seg.id));
+                            retry_segs.push(seg);
+                            continue;
+                        }
+                        batch_results.insert(
+                            seg.id.clone(),
+                            (item.clone(), cleaned, state, new_char_meta.clone()),
+                        );
+                    }
+                    pending = retry_segs;
+                    error_feedback = retry_reasons.into_iter().take(10).collect::<Vec<_>>().join("\n");
+                }
+
+                Ok((b_idx, batch_results, batch_usage, batch_summary))
+            }));
+        }
+
+        let mut outputs = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let res = handle
+                .await
+                .map_err(|e| LlmError::new(format!("并发标注任务异常：{e}"), None, false))??;
+            outputs.push(res);
+        }
+        outputs.sort_by_key(|o| o.0);
+
+        let mut seg_map: HashMap<String, Segment> =
+            segments.iter().cloned().map(|s| (s.id.clone(), s)).collect();
+        let mut working_chars = characters.to_vec();
+        let mut new_characters = Vec::new();
+        let mut usage_logs = Vec::new();
+        let mut summary_parts = Vec::new();
+
+        let valid_emotions = self.catalog.emotions();
+        let valid_sfx = self.catalog.sfx();
+        let valid_moods = self.catalog.bgm_moods();
+
+        for ((_, result_map, b_usage, b_sum), (batch, _, _)) in outputs.into_iter().zip(batch_specs) {
+            usage_logs.extend(b_usage);
+            if !b_sum.is_empty() {
+                summary_parts.push(b_sum);
+            }
+            for seg in batch {
+                let Some(target) = seg_map.get_mut(&seg.id) else {
+                    continue;
+                };
+                let Some((item, cleaned_annotated, state, new_char_meta)) = result_map.get(&seg.id)
+                else {
+                    target.annotated_text = target.raw_text.clone();
+                    target.validation_state = ValidationState::Fallback;
+                    target.confidence = target.confidence.min(0.4);
+                    continue;
+                };
+
+                let raw_speaker = item.get("speaker").and_then(Value::as_str).unwrap_or("");
+                let (mut speaker_id, new_name) =
+                    resolve_speaker_id(raw_speaker, &working_chars, target.seg_type);
+                if speaker_id.is_empty() {
+                    if let Some(name) = new_name {
+                        let meta = new_char_meta.get(&name);
+                        let new_char = Character {
+                            id: format!("char_{}", &Uuid::new_v4().simple().to_string()[..8]),
+                            name: name.clone(),
+                            aliases: meta
+                                .and_then(|m| m.get("aliases"))
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(String::from)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            gender: parse_gender(
+                                meta.and_then(|m| m.get("gender"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            ),
+                            age_group: parse_age_group(
+                                meta.and_then(|m| m.get("age_group"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            ),
+                            personality: meta
+                                .and_then(|m| m.get("personality"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .chars()
+                                .take(40)
+                                .collect(),
+                            speech_style: meta
+                                .and_then(|m| m.get("speech_style"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .chars()
+                                .take(40)
+                                .collect(),
+                            importance: "minor".to_string(),
+                            is_special: false,
+                            is_confirmed: auto_confirm_new_roles,
+                            color_hex: pick_color(&name),
+                        };
+                        speaker_id = new_char.id.clone();
+                        working_chars.push(new_char.clone());
+                        new_characters.push(new_char);
+                    }
+                }
+
+                target.speaker_id = if speaker_id.is_empty() {
+                    if target.seg_type == SegmentType::Narration {
+                        "narrator".to_string()
+                    } else {
+                        "unknown".to_string()
+                    }
+                } else {
+                    speaker_id
+                };
+                target.annotated_text = cleaned_annotated.clone();
+                target.validation_state = *state;
+
+                let em = item
+                    .get("emotion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                target.emotion = if valid_emotions.contains(&em) {
+                    em
+                } else {
+                    String::new()
+                };
+
+                target.direction = item
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace(['[', ']'], "")
+                    .trim()
+                    .chars()
+                    .take(30)
+                    .collect();
+
+                let sfx = item
+                    .get("sfx_before")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                target.sfx_before = if valid_sfx.contains(&sfx) {
+                    sfx
+                } else {
+                    String::new()
+                };
+
+                let mood = item
+                    .get("bgm_mood")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                target.bgm_mood = if valid_moods.contains(&mood) {
+                    mood
+                } else {
+                    String::new()
+                };
+
+                target.confidence = item
+                    .get("confidence")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.9)
+                    .clamp(0.0, 1.0);
+
+                if let Some(raw_pause) = item.get("pause_after_ms").and_then(Value::as_i64) {
+                    if raw_pause > 0 {
+                        let floor = target.pause_after_ms.max(0);
+                        let min_allowed = if floor >= 550 {
+                            floor
+                        } else if floor >= 320 {
+                            320.max((floor as f64 * 0.9) as i32)
+                        } else {
+                            180.max((floor as f64 * 0.85) as i32)
+                        };
+                        target.pause_after_ms = (raw_pause as i32).clamp(min_allowed, 3000);
+                    }
+                }
+            }
+        }
+
+        let ordered_segments: Vec<Segment> = segments
+            .iter()
+            .filter_map(|s| seg_map.remove(&s.id))
+            .collect();
+        let chapter_summary: String = summary_parts.join(" ").chars().take(160).collect();
+
+        Ok(AnnotationResult {
+            segments: ordered_segments,
+            new_characters,
+            summary: chapter_summary,
+            usage_logs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use novelvoice_infra::PortablePaths;
+    use std::path::PathBuf;
+
+    fn load_catalog() -> ResourceCatalog {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        ResourceCatalog::load(paths).unwrap()
+    }
+
+    #[test]
+    fn validates_verbatim_and_rejects_mutated_text() {
+        let cat = load_catalog();
+        let (cleaned, st, _) = validate_verbatim(
+            "你别过来！",
+            "[angry] <emphasis>你别过来！</emphasis>",
+            &cat,
+            3,
+        );
+        assert_eq!(st, ValidationState::Ok);
+        assert!(cleaned.contains("[angry]"));
+
+        // 篡改原文必须被识别为 Error
+        let (_, st2, reason) = validate_verbatim("你别过来！", "[angry] 你不要过来！", &cat, 3);
+        assert_eq!(st2, ValidationState::Error);
+        assert!(reason.contains("原文不一致"));
+
+        // 非白名单标签自动剥离并标记 Repaired
+        let (cleaned3, st3, _) =
+            validate_verbatim("轻声说道", "[unknown_tag] 轻声说道", &cat, 3);
+        assert_eq!(st3, ValidationState::Repaired);
+        assert_eq!(cleaned3.trim(), "轻声说道");
+    }
+}

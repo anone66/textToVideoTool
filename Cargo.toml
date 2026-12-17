@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/novelvoice-domain",
+    "crates/novelvoice-infra",
+    "crates/novelvoice-storage",
+    "crates/novelvoice-core",
+    "crates/novelvoice-audio",
+    "crates/novelvoice-pipeline",
+    "src-tauri",
+]
+# 默认构建与测试核心纯 Rust crates（无 GUI 系统库依赖）；桌面壳通过 `-p novelvoice-desktop` 或 `tauri build` 构建
+default-members = [
+    "crates/novelvoice-domain",
+    "crates/novelvoice-infra",
+    "crates/novelvoice-storage",
+    "crates/novelvoice-core",
+    "crates/novelvoice-audio",
+    "crates/novelvoice-pipeline",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# 序列化与模型
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+
+# 异步与并发
+tokio = { version = "1.43", features = ["full"] }
+rayon = "1.10"
+parking_lot = "0.12"
+
+# 网络与 HTTP / 代理
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks", "gzip", "deflate"] }
+url = "2.5"
+
+# 存储与安全
+rusqlite = { version = "0.33", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tempfile = "3.15"
+
+# 文本与简中编码
+regex = "1.11"
+encoding_rs = "0.8"
+chardetng = "0.1"
+
+# 日志与诊断
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "local-time"] }
+tracing-appender = "0.2"
+
+# 音频引擎（纯 Rust 32-bit 浮点广播级 DSP）
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "pcm", "wav", "flac", "ogg", "vorbis", "aac", "isomp4", "opt-simd"] }
+rubato = "0.16"
+ebur128 = "0.1"
+hound = "3.5"
+id3 = "1.16"
+mp3lame-encoder = "0.2"
+
+# 内部 Workspace Crates
+novelvoice-domain = { path = "crates/novelvoice-domain" }
+novelvoice-infra = { path = "crates/novelvoice-infra" }
+novelvoice-storage = { path = "crates/novelvoice-storage" }
+novelvoice-core = { path = "crates/novelvoice-core" }
+novelvoice-audio = { path = "crates/novelvoice-audio" }
+novelvoice-pipeline = { path = "crates/novelvoice-pipeline" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

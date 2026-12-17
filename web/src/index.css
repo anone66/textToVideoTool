@@ -1,0 +1,43 @@
+@import "tailwindcss";
+
+:root {
+  --nv-canvas: #f6f7fb;
+  --nv-surface: #ffffff;
+  --nv-surface-elevated: #fafbff;
+  --nv-border: #e5e8f0;
+  --nv-text: #111827;
+  --nv-text-muted: #5f6b7d;
+  --nv-primary: #3b5bdb;
+  --nv-primary-hover: #314ec4;
+  --nv-primary-soft: #eef2ff;
+  --nv-success: #16a34a;
+  --nv-warning: #d97706;
+  --nv-danger: #dc2626;
+}
+
+:root[data-theme="dark"] {
+  --nv-canvas: #0f1117;
+  --nv-surface: #161922;
+  --nv-surface-elevated: #1d212e;
+  --nv-border: #282e3f;
+  --nv-text: #eef1f7;
+  --nv-text-muted: #98a2b3;
+  --nv-primary: #6382ff;
+  --nv-primary-hover: #7b96ff;
+  --nv-primary-soft: rgba(99, 130, 255, 0.16);
+  --nv-success: #22c55e;
+  --nv-warning: #f59e0b;
+  --nv-danger: #ef4444;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: "Inter", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+}

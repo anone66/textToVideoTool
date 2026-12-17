@@ -1,0 +1,20 @@
+[package]
+name = "novelvoice-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+novelvoice-domain.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+symphonia.workspace = true
+rubato.workspace = true
+ebur128.workspace = true
+hound.workspace = true
+id3.workspace = true
+mp3lame-encoder.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

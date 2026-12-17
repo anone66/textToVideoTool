@@ -10,3 +10,12 @@ tools/ffmpeg.exe
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Rust / Cargo / Tauri / Web v2
+target/
+src-tauri/target/
+src-tauri/gen/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+*.log

@@ -1,0 +1,191 @@
+//! 两级优雅任务控制门控：支持全局队列与单章节级「等待在途请求结束后立刻暂停 / 继续 / 软中止」。
+
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+struct GateInner {
+    global_pause: bool,
+    global_cancel: bool,
+    ch_pause: HashSet<String>,
+    ch_cancel: HashSet<String>,
+    global_inflight: usize,
+    ch_inflight: HashMap<String, usize>,
+}
+
+pub struct TaskControlGate {
+    inner: Mutex<GateInner>,
+    notify: Notify,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl TaskControlGate {
+    pub fn new(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(GateInner {
+                global_pause: false,
+                global_cancel: false,
+                ch_pause: HashSet::new(),
+                ch_cancel: HashSet::new(),
+                global_inflight: 0,
+                ch_inflight: HashMap::new(),
+            }),
+            notify: Notify::new(),
+            on_change,
+        })
+    }
+
+    fn fire_change(&self) {
+        if let Some(cb) = &self.on_change {
+            cb();
+        }
+    }
+
+    pub fn request_pause_all(&self) {
+        self.inner.lock().global_pause = true;
+        self.fire_change();
+    }
+
+    pub fn request_resume_all(&self) {
+        {
+            let mut g = self.inner.lock();
+            g.global_pause = false;
+            g.ch_pause.clear();
+        }
+        self.notify.notify_waiters();
+        self.fire_change();
+    }
+
+    pub fn request_cancel_all(&self) {
+        {
+            let mut g = self.inner.lock();
+            g.global_cancel = true;
+            g.global_pause = false;
+            g.ch_pause.clear();
+        }
+        self.notify.notify_waiters();
+        self.fire_change();
+    }
+
+    pub fn request_pause_chapter(&self, chapter_id: &str) {
+        self.inner.lock().ch_pause.insert(chapter_id.to_string());
+        self.fire_change();
+    }
+
+    pub fn request_resume_chapter(&self, chapter_id: &str) {
+        self.inner.lock().ch_pause.remove(chapter_id);
+        self.notify.notify_waiters();
+        self.fire_change();
+    }
+
+    pub fn request_cancel_chapter(&self, chapter_id: &str) {
+        {
+            let mut g = self.inner.lock();
+            g.ch_cancel.insert(chapter_id.to_string());
+            g.ch_pause.remove(chapter_id);
+        }
+        self.notify.notify_waiters();
+        self.fire_change();
+    }
+
+    pub fn is_cancelled(&self, chapter_id: &str) -> bool {
+        let g = self.inner.lock();
+        g.global_cancel || g.ch_cancel.contains(chapter_id)
+    }
+
+    pub fn is_paused(&self, chapter_id: &str) -> bool {
+        let g = self.inner.lock();
+        if g.global_cancel || g.ch_cancel.contains(chapter_id) {
+            return false;
+        }
+        g.global_pause || g.ch_pause.contains(chapter_id)
+    }
+
+    pub fn global_inflight(&self) -> usize {
+        self.inner.lock().global_inflight
+    }
+
+    pub fn chapter_inflight(&self, chapter_id: &str) -> usize {
+        *self.inner.lock().ch_inflight.get(chapter_id).unwrap_or(&0)
+    }
+
+    pub fn queue_control_state(&self) -> &'static str {
+        let g = self.inner.lock();
+        if g.global_cancel {
+            if g.global_inflight > 0 {
+                "cancelling"
+            } else {
+                "cancelled"
+            }
+        } else if g.global_pause {
+            if g.global_inflight > 0 {
+                "pausing"
+            } else {
+                "paused"
+            }
+        } else {
+            "running"
+        }
+    }
+
+    pub fn chapter_control_state(&self, chapter_id: &str) -> &'static str {
+        let g = self.inner.lock();
+        let inflight = *g.ch_inflight.get(chapter_id).unwrap_or(&0);
+        if g.global_cancel || g.ch_cancel.contains(chapter_id) {
+            if inflight > 0 {
+                "cancelling"
+            } else {
+                "cancelled"
+            }
+        } else if g.global_pause || g.ch_pause.contains(chapter_id) {
+            if inflight > 0 { "pausing" } else { "paused" }
+        } else {
+            "running"
+        }
+    }
+
+    /// 若当前处于暂停态则挂起等待；返回 `false` 表示已触发软中止。
+    pub async fn wait_if_paused(&self, chapter_id: &str) -> bool {
+        loop {
+            if self.is_cancelled(chapter_id) {
+                return false;
+            }
+            if !self.is_paused(chapter_id) {
+                return true;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    pub fn track_inflight(self: &Arc<Self>, chapter_id: &str) -> InflightGuard {
+        {
+            let mut g = self.inner.lock();
+            g.global_inflight += 1;
+            *g.ch_inflight.entry(chapter_id.to_string()).or_insert(0) += 1;
+        }
+        self.fire_change();
+        InflightGuard {
+            gate: Arc::clone(self),
+            chapter_id: chapter_id.to_string(),
+        }
+    }
+}
+
+pub struct InflightGuard {
+    gate: Arc<TaskControlGate>,
+    chapter_id: String,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        {
+            let mut g = self.gate.inner.lock();
+            g.global_inflight = g.global_inflight.saturating_sub(1);
+            if let Some(cnt) = g.ch_inflight.get_mut(&self.chapter_id) {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
+        self.gate.fire_change();
+    }
+}

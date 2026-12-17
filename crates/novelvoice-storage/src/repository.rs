@@ -1,0 +1,1146 @@
+//! 项目级 SQLite 仓储（全部 8 表 CRUD）与全局项目管理器。
+
+use novelvoice_domain::{
+    AgeGroup, BgmMode, Book, Chapter, ChapterStatus, Character, Clip, ClipStatus, DictEntry,
+    Gender, PolyphoneItem, ProjectSummary, Segment, SegmentType, UsageLog, ValidationState,
+    VoiceAssignment, WorkflowMode, utc_now_iso,
+};
+use novelvoice_infra::PortablePaths;
+use rusqlite::{OptionalExtension, Row, params};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::str::FromStr;
+
+use crate::database::{ProjectDatabase, StorageError};
+
+pub const ROLE_PALETTE: &[&str] = &[
+    "#1967D2", "#188038", "#D93025", "#E37400", "#8430CE",
+    "#007B83", "#C2185B", "#3949AB", "#558B2F", "#6D4C41",
+];
+
+pub fn pick_role_color(name: &str) -> String {
+    let sum: usize = name.chars().map(|ch| ch as usize).sum();
+    ROLE_PALETTE[sum % ROLE_PALETTE.len()].to_string()
+}
+
+pub fn builtin_special_characters() -> Vec<Character> {
+    vec![
+        Character {
+            id: "narrator".to_string(),
+            name: "旁白".to_string(),
+            aliases: vec!["narrator".to_string(), "叙述者".to_string()],
+            gender: Gender::Unknown,
+            age_group: AgeGroup::Young,
+            personality: "沉稳客观".to_string(),
+            speech_style: "流畅自然的故事讲述者".to_string(),
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#1A73E8".to_string(),
+        },
+        Character {
+            id: "unknown_male".to_string(),
+            name: "未知男声".to_string(),
+            aliases: vec!["unknown_male".to_string(), "男路人".to_string()],
+            gender: Gender::Male,
+            age_group: AgeGroup::Young,
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#00897B".to_string(),
+            ..Default::default()
+        },
+        Character {
+            id: "unknown_female".to_string(),
+            name: "未知女声".to_string(),
+            aliases: vec!["unknown_female".to_string(), "女路人".to_string()],
+            gender: Gender::Female,
+            age_group: AgeGroup::Young,
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#E91E63".to_string(),
+            ..Default::default()
+        },
+        Character {
+            id: "unknown".to_string(),
+            name: "未知角色".to_string(),
+            aliases: vec!["unknown".to_string(), "未知".to_string()],
+            gender: Gender::Unknown,
+            age_group: AgeGroup::Young,
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#5F6368".to_string(),
+            ..Default::default()
+        },
+        Character {
+            id: "crowd".to_string(),
+            name: "群众/众人".to_string(),
+            aliases: vec!["crowd".to_string(), "众人".to_string(), "群众".to_string()],
+            gender: Gender::Unknown,
+            age_group: AgeGroup::Young,
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#795548".to_string(),
+            ..Default::default()
+        },
+        Character {
+            id: "system".to_string(),
+            name: "系统提示音".to_string(),
+            aliases: vec!["system".to_string(), "系统".to_string(), "机械音".to_string()],
+            gender: Gender::Unknown,
+            age_group: AgeGroup::Young,
+            speech_style: "平稳冷淡的提示音".to_string(),
+            importance: "special".to_string(),
+            is_special: true,
+            is_confirmed: true,
+            color_hex: "#7B1FA2".to_string(),
+            ..Default::default()
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UsageSummary {
+    pub input_units: f64,
+    pub cached_units: f64,
+    pub output_units: f64,
+    pub estimated_cost: f64,
+}
+
+pub struct ProjectRepository {
+    pub db: ProjectDatabase,
+}
+
+impl ProjectRepository {
+    pub fn new(db: ProjectDatabase) -> Self {
+        Self { db }
+    }
+
+    // ---------- Book ----------
+
+    pub fn save_book(&self, book: &mut Book) -> Result<(), StorageError> {
+        book.updated_at = utc_now_iso();
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO book (
+                    id, title, author, workflow_mode, llm_profile_id, fish_model,
+                    bgm_mode, default_bgm_id, bgm_volume_db, export_dir,
+                    schema_version, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title,
+                    author=excluded.author,
+                    workflow_mode=excluded.workflow_mode,
+                    llm_profile_id=excluded.llm_profile_id,
+                    fish_model=excluded.fish_model,
+                    bgm_mode=excluded.bgm_mode,
+                    default_bgm_id=excluded.default_bgm_id,
+                    bgm_volume_db=excluded.bgm_volume_db,
+                    export_dir=excluded.export_dir,
+                    updated_at=excluded.updated_at
+                "#,
+                params![
+                    book.id,
+                    book.title,
+                    book.author,
+                    book.workflow_mode.as_str(),
+                    book.llm_profile_id,
+                    book.fish_model,
+                    book.bgm_mode.as_str(),
+                    book.default_bgm_id,
+                    book.bgm_volume_db,
+                    book.export_dir,
+                    book.schema_version,
+                    book.created_at,
+                    book.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_book(&self) -> Result<Option<Book>, StorageError> {
+        self.db.with_read(|conn| {
+            conn.query_row("SELECT * FROM book LIMIT 1", [], |row| {
+                let wf_str: String = row.get("workflow_mode")?;
+                let bgm_str: String = row.get("bgm_mode")?;
+                Ok(Book {
+                    id: row.get("id")?,
+                    title: row.get("title")?,
+                    author: row.get::<_, Option<String>>("author")?.unwrap_or_default(),
+                    workflow_mode: WorkflowMode::from_str(&wf_str).unwrap_or_default(),
+                    llm_profile_id: row.get("llm_profile_id")?,
+                    fish_model: row.get("fish_model")?,
+                    bgm_mode: BgmMode::from_str(&bgm_str).unwrap_or_default(),
+                    default_bgm_id: row.get::<_, Option<String>>("default_bgm_id")?.unwrap_or_default(),
+                    bgm_volume_db: row.get("bgm_volume_db")?,
+                    export_dir: row.get::<_, Option<String>>("export_dir")?.unwrap_or_default(),
+                    schema_version: row.get("schema_version")?,
+                    created_at: row.get("created_at")?,
+                    updated_at: row.get("updated_at")?,
+                })
+            })
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    pub fn ensure_special_characters(&self) -> Result<(), StorageError> {
+        for ch in builtin_special_characters() {
+            self.upsert_character(&ch, true)?;
+        }
+        Ok(())
+    }
+
+    // ---------- Chapters ----------
+
+    fn row_to_chapter(row: &Row<'_>) -> rusqlite::Result<Chapter> {
+        let status_str: String = row.get("status")?;
+        Ok(Chapter {
+            id: row.get("id")?,
+            volume_name: row.get::<_, Option<String>>("volume_name")?.unwrap_or_default(),
+            chapter_index: row.get("chapter_index")?,
+            title: row.get("title")?,
+            raw_text: row.get("raw_text")?,
+            clean_text: row.get("clean_text")?,
+            char_count: row.get("char_count")?,
+            status: ChapterStatus::from_str(&status_str).unwrap_or_default(),
+            summary: row.get::<_, Option<String>>("summary")?.unwrap_or_default(),
+            bgm_mode_override: row
+                .get::<_, Option<String>>("bgm_mode_override")?
+                .unwrap_or_default(),
+            bgm_track_override: row
+                .get::<_, Option<String>>("bgm_track_override")?
+                .unwrap_or_default(),
+            export_path: row.get::<_, Option<String>>("export_path")?.unwrap_or_default(),
+            error_message: row.get::<_, Option<String>>("error_message")?.unwrap_or_default(),
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
+    pub fn upsert_chapters(&self, chapters: &[Chapter]) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO chapters (
+                        id, volume_name, chapter_index, title, raw_text, clean_text,
+                        char_count, status, summary, bgm_mode_override, bgm_track_override,
+                        export_path, error_message, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    ON CONFLICT(id) DO UPDATE SET
+                        volume_name=excluded.volume_name,
+                        chapter_index=excluded.chapter_index,
+                        title=excluded.title,
+                        raw_text=excluded.raw_text,
+                        clean_text=excluded.clean_text,
+                        char_count=excluded.char_count,
+                        status=excluded.status,
+                        summary=excluded.summary,
+                        bgm_mode_override=excluded.bgm_mode_override,
+                        bgm_track_override=excluded.bgm_track_override,
+                        export_path=excluded.export_path,
+                        error_message=excluded.error_message,
+                        updated_at=excluded.updated_at
+                    "#,
+                )?;
+                for c in chapters {
+                    let count = if c.char_count > 0 {
+                        c.char_count
+                    } else if !c.clean_text.is_empty() {
+                        c.clean_text.chars().count() as i32
+                    } else {
+                        c.raw_text.chars().count() as i32
+                    };
+                    stmt.execute(params![
+                        c.id,
+                        c.volume_name,
+                        c.chapter_index,
+                        c.title,
+                        c.raw_text,
+                        c.clean_text,
+                        count,
+                        c.status.as_str(),
+                        c.summary,
+                        c.bgm_mode_override,
+                        c.bgm_track_override,
+                        c.export_path,
+                        c.error_message,
+                        now,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_chapters(&self) -> Result<Vec<Chapter>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT * FROM chapters ORDER BY chapter_index ASC")?;
+            let rows = stmt.query_map([], Self::row_to_chapter)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    pub fn get_chapter(&self, chapter_id: &str) -> Result<Option<Chapter>, StorageError> {
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT * FROM chapters WHERE id = ?1",
+                params![chapter_id],
+                Self::row_to_chapter,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    pub fn update_chapter_status(
+        &self,
+        chapter_id: &str,
+        status: ChapterStatus,
+        error_message: Option<&str>,
+        summary: Option<&str>,
+        export_path: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            conn.execute(
+                "UPDATE chapters SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, chapter_id],
+            )?;
+            if let Some(err) = error_message {
+                conn.execute(
+                    "UPDATE chapters SET error_message = ?1 WHERE id = ?2",
+                    params![err, chapter_id],
+                )?;
+            }
+            if let Some(sum) = summary {
+                conn.execute(
+                    "UPDATE chapters SET summary = ?1 WHERE id = ?2",
+                    params![sum, chapter_id],
+                )?;
+            }
+            if let Some(exp) = export_path {
+                conn.execute(
+                    "UPDATE chapters SET export_path = ?1 WHERE id = ?2",
+                    params![exp, chapter_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_chapter(&self, chapter_id: &str) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute("DELETE FROM chapters WHERE id = ?1", params![chapter_id])?;
+            Ok(())
+        })
+    }
+
+    /// 重置单个章节用于完全重新处理：返回 (仅被本章节引用的 (cache_key, file_path), 旧导出路径)。
+    pub fn reset_chapter_for_reprocess(
+        &self,
+        chapter_id: &str,
+    ) -> Result<(Vec<(String, String)>, String), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            let old_export_path: String = tx
+                .query_row(
+                    "SELECT export_path FROM chapters WHERE id = ?1",
+                    params![chapter_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or_default();
+
+            let candidates: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    r#"
+                    SELECT cache_key, file_path
+                    FROM clips
+                    WHERE chapter_id = ?1 AND cache_key != '' AND cache_key NOT LIKE 'merged:%'
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![chapter_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+
+            tx.execute("DELETE FROM clips WHERE chapter_id = ?1", params![chapter_id])?;
+            tx.execute("DELETE FROM segments WHERE chapter_id = ?1", params![chapter_id])?;
+            tx.execute(
+                r#"
+                UPDATE chapters
+                SET status = ?1, summary = '', export_path = '', error_message = '', updated_at = ?2
+                WHERE id = ?3
+                "#,
+                params![ChapterStatus::Raw.as_str(), now, chapter_id],
+            )?;
+
+            let mut still_used = HashSet::new();
+            let unique_keys: Vec<String> = candidates
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+
+            for chunk in unique_keys.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT DISTINCT cache_key FROM clips WHERE cache_key IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for key in rows {
+                    still_used.insert(key?);
+                }
+            }
+
+            tx.commit()?;
+
+            let unreferenced = candidates
+                .into_iter()
+                .filter(|(k, _)| !still_used.contains(k))
+                .collect();
+            Ok((unreferenced, old_export_path))
+        })
+    }
+
+    // ---------- Characters ----------
+
+    fn row_to_character(row: &Row<'_>) -> rusqlite::Result<Character> {
+        let aliases_str: String = row.get::<_, Option<String>>("aliases_json")?.unwrap_or_else(|| "[]".into());
+        let aliases: Vec<String> = serde_json::from_str(&aliases_str).unwrap_or_default();
+        let gender_str: String = row.get("gender")?;
+        let age_str: String = row.get("age_group")?;
+        Ok(Character {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            aliases,
+            gender: Gender::from_str(&gender_str).unwrap_or_default(),
+            age_group: AgeGroup::from_str(&age_str).unwrap_or_default(),
+            personality: row.get::<_, Option<String>>("personality")?.unwrap_or_default(),
+            speech_style: row.get::<_, Option<String>>("speech_style")?.unwrap_or_default(),
+            importance: row.get("importance")?,
+            is_special: row.get::<_, i32>("is_special")? != 0,
+            is_confirmed: row.get::<_, i32>("is_confirmed")? != 0,
+            color_hex: row.get("color_hex")?,
+        })
+    }
+
+    pub fn upsert_character(
+        &self,
+        ch: &Character,
+        preserve_existing: bool,
+    ) -> Result<(), StorageError> {
+        let aliases_json = serde_json::to_string(&ch.aliases)?;
+        let color = if ch.color_hex.is_empty() {
+            pick_role_color(&ch.name)
+        } else {
+            ch.color_hex.clone()
+        };
+        self.db.with_write(|conn| {
+            if preserve_existing {
+                conn.execute(
+                    r#"
+                    INSERT OR IGNORE INTO characters (
+                        id, name, aliases_json, gender, age_group, personality,
+                        speech_style, importance, is_special, is_confirmed, color_hex
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    "#,
+                    params![
+                        ch.id,
+                        ch.name,
+                        aliases_json,
+                        ch.gender.as_str(),
+                        ch.age_group.as_str(),
+                        ch.personality,
+                        ch.speech_style,
+                        ch.importance,
+                        ch.is_special as i32,
+                        ch.is_confirmed as i32,
+                        color,
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    r#"
+                    INSERT INTO characters (
+                        id, name, aliases_json, gender, age_group, personality,
+                        speech_style, importance, is_special, is_confirmed, color_hex
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name,
+                        aliases_json=excluded.aliases_json,
+                        gender=excluded.gender,
+                        age_group=excluded.age_group,
+                        personality=excluded.personality,
+                        speech_style=excluded.speech_style,
+                        importance=excluded.importance,
+                        is_special=excluded.is_special,
+                        is_confirmed=excluded.is_confirmed,
+                        color_hex=excluded.color_hex
+                    "#,
+                    params![
+                        ch.id,
+                        ch.name,
+                        aliases_json,
+                        ch.gender.as_str(),
+                        ch.age_group.as_str(),
+                        ch.personality,
+                        ch.speech_style,
+                        ch.importance,
+                        ch.is_special as i32,
+                        ch.is_confirmed as i32,
+                        color,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list_characters(&self) -> Result<Vec<Character>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM characters ORDER BY is_special DESC, importance ASC, name ASC",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_character)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    pub fn find_character_by_name_or_alias(
+        &self,
+        label: &str,
+    ) -> Result<Option<Character>, StorageError> {
+        let cleaned = label.trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .list_characters()?
+            .into_iter()
+            .find(|ch| ch.id == cleaned || ch.name == cleaned || ch.aliases.iter().any(|a| a == cleaned)))
+    }
+
+    pub fn merge_characters(&self, source_id: &str, target_id: &str) -> Result<(), StorageError> {
+        if source_id == target_id {
+            return Ok(());
+        }
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            let src = tx
+                .query_row(
+                    "SELECT * FROM characters WHERE id = ?1",
+                    params![source_id],
+                    Self::row_to_character,
+                )
+                .optional()?;
+            let tgt = tx
+                .query_row(
+                    "SELECT * FROM characters WHERE id = ?1",
+                    params![target_id],
+                    Self::row_to_character,
+                )
+                .optional()?;
+            let (Some(src), Some(tgt)) = (src, tgt) else {
+                return Ok(());
+            };
+            if src.is_special {
+                return Ok(());
+            }
+            let mut aliases: HashSet<String> = tgt.aliases.into_iter().collect();
+            aliases.insert(src.name);
+            for a in src.aliases {
+                aliases.insert(a);
+            }
+            aliases.remove(&tgt.name);
+            let mut sorted_aliases: Vec<String> = aliases.into_iter().collect();
+            sorted_aliases.sort();
+
+            tx.execute(
+                "UPDATE segments SET speaker_id = ?1 WHERE speaker_id = ?2",
+                params![target_id, source_id],
+            )?;
+            tx.execute(
+                "UPDATE characters SET aliases_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&sorted_aliases)?, target_id],
+            )?;
+            tx.execute("DELETE FROM characters WHERE id = ?1", params![source_id])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_character_line_counts(&self) -> Result<BTreeMap<String, i64>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT speaker_id, COUNT(*) AS cnt FROM segments GROUP BY speaker_id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut map = BTreeMap::new();
+            for item in rows {
+                let (k, v) = item?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
+    }
+
+    // ---------- Voice Assignments ----------
+
+    pub fn save_voice_assignment(&self, va: &VoiceAssignment) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO voice_assignments (
+                    character_id, reference_id, voice_name, speed, volume_db,
+                    default_direction, is_auto_assigned
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(character_id) DO UPDATE SET
+                    reference_id=excluded.reference_id,
+                    voice_name=excluded.voice_name,
+                    speed=excluded.speed,
+                    volume_db=excluded.volume_db,
+                    default_direction=excluded.default_direction,
+                    is_auto_assigned=excluded.is_auto_assigned
+                "#,
+                params![
+                    va.character_id,
+                    va.reference_id,
+                    va.voice_name,
+                    va.speed,
+                    va.volume_db,
+                    va.default_direction,
+                    va.is_auto_assigned as i32,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_voice_assignments(&self) -> Result<BTreeMap<String, VoiceAssignment>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare("SELECT * FROM voice_assignments")?;
+            let rows = stmt.query_map([], |r| {
+                let cid: String = r.get("character_id")?;
+                Ok((
+                    cid.clone(),
+                    VoiceAssignment {
+                        character_id: cid,
+                        reference_id: r.get("reference_id")?,
+                        voice_name: r.get::<_, Option<String>>("voice_name")?.unwrap_or_default(),
+                        speed: r.get("speed")?,
+                        volume_db: r.get("volume_db")?,
+                        default_direction: r
+                            .get::<_, Option<String>>("default_direction")?
+                            .unwrap_or_default(),
+                        is_auto_assigned: r.get::<_, i32>("is_auto_assigned")? != 0,
+                    },
+                ))
+            })?;
+            let mut map = BTreeMap::new();
+            for item in rows {
+                let (k, v) = item?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
+    }
+
+    // ---------- Segments ----------
+
+    pub fn replace_chapter_segments(
+        &self,
+        chapter_id: &str,
+        segments: &[Segment],
+    ) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM segments WHERE chapter_id = ?1", params![chapter_id])?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO segments (
+                        id, chapter_id, seq_order, seg_type, speaker_id, raw_text,
+                        annotated_text, emotion, direction, sfx_before, pause_after_ms,
+                        bgm_mood, polyphones_json, confidence, edited_by_user, validation_state
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    "#,
+                )?;
+                for s in segments {
+                    let annot = if s.annotated_text.is_empty() {
+                        &s.raw_text
+                    } else {
+                        &s.annotated_text
+                    };
+                    let poly = serde_json::to_string(&s.polyphones)?;
+                    stmt.execute(params![
+                        s.id,
+                        chapter_id,
+                        s.seq_order,
+                        s.seg_type.as_str(),
+                        s.speaker_id,
+                        s.raw_text,
+                        annot,
+                        s.emotion,
+                        s.direction,
+                        s.sfx_before,
+                        s.pause_after_ms,
+                        s.bgm_mood,
+                        poly,
+                        s.confidence,
+                        s.edited_by_user as i32,
+                        s.validation_state.as_str(),
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn update_segment(&self, s: &Segment) -> Result<(), StorageError> {
+        let poly = serde_json::to_string(&s.polyphones)?;
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                UPDATE segments SET
+                    speaker_id = ?1, annotated_text = ?2, emotion = ?3, direction = ?4,
+                    sfx_before = ?5, pause_after_ms = ?6, bgm_mood = ?7,
+                    polyphones_json = ?8, confidence = ?9, edited_by_user = ?10, validation_state = ?11
+                WHERE id = ?12
+                "#,
+                params![
+                    s.speaker_id,
+                    s.annotated_text,
+                    s.emotion,
+                    s.direction,
+                    s.sfx_before,
+                    s.pause_after_ms,
+                    s.bgm_mood,
+                    poly,
+                    s.confidence,
+                    s.edited_by_user as i32,
+                    s.validation_state.as_str(),
+                    s.id,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_segments(&self, chapter_id: &str) -> Result<Vec<Segment>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT * FROM segments WHERE chapter_id = ?1 ORDER BY seq_order ASC",
+            )?;
+            let rows = stmt.query_map(params![chapter_id], |r| {
+                let st: String = r.get("seg_type")?;
+                let vs: String = r.get("validation_state")?;
+                let poly_str: String = r
+                    .get::<_, Option<String>>("polyphones_json")?
+                    .unwrap_or_else(|| "[]".into());
+                let polyphones: Vec<PolyphoneItem> =
+                    serde_json::from_str(&poly_str).unwrap_or_default();
+                Ok(Segment {
+                    id: r.get("id")?,
+                    chapter_id: r.get("chapter_id")?,
+                    seq_order: r.get("seq_order")?,
+                    seg_type: SegmentType::from_str(&st).unwrap_or_default(),
+                    speaker_id: r.get("speaker_id")?,
+                    raw_text: r.get("raw_text")?,
+                    annotated_text: r.get("annotated_text")?,
+                    emotion: r.get::<_, Option<String>>("emotion")?.unwrap_or_default(),
+                    direction: r.get::<_, Option<String>>("direction")?.unwrap_or_default(),
+                    sfx_before: r.get::<_, Option<String>>("sfx_before")?.unwrap_or_default(),
+                    pause_after_ms: r.get("pause_after_ms")?,
+                    bgm_mood: r.get::<_, Option<String>>("bgm_mood")?.unwrap_or_default(),
+                    polyphones,
+                    confidence: r.get("confidence")?,
+                    edited_by_user: r.get::<_, i32>("edited_by_user")? != 0,
+                    validation_state: ValidationState::from_str(&vs).unwrap_or_default(),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    // ---------- Clips ----------
+
+    pub fn upsert_clips(&self, clips: &[Clip]) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO clips (
+                        id, chapter_id, segment_id, rendered_text, reference_id, fish_model,
+                        cache_key, file_path, duration_sec, utf8_bytes, status, retry_count,
+                        error_message, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    ON CONFLICT(id) DO UPDATE SET
+                        rendered_text=excluded.rendered_text,
+                        reference_id=excluded.reference_id,
+                        fish_model=excluded.fish_model,
+                        cache_key=excluded.cache_key,
+                        file_path=excluded.file_path,
+                        duration_sec=excluded.duration_sec,
+                        utf8_bytes=excluded.utf8_bytes,
+                        status=excluded.status,
+                        retry_count=excluded.retry_count,
+                        error_message=excluded.error_message,
+                        updated_at=excluded.updated_at
+                    "#,
+                )?;
+                for c in clips {
+                    stmt.execute(params![
+                        c.id,
+                        c.chapter_id,
+                        c.segment_id,
+                        c.rendered_text,
+                        c.reference_id,
+                        c.fish_model,
+                        c.cache_key,
+                        c.file_path,
+                        c.duration_sec,
+                        c.utf8_bytes,
+                        c.status.as_str(),
+                        c.retry_count,
+                        c.error_message,
+                        now,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_chapter_clips(&self, chapter_id: &str) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute("DELETE FROM clips WHERE chapter_id = ?1", params![chapter_id])?;
+            Ok(())
+        })
+    }
+
+    pub fn list_clips(&self, chapter_id: &str) -> Result<Vec<Clip>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT c.* FROM clips c
+                JOIN segments s ON c.segment_id = s.id
+                WHERE c.chapter_id = ?1
+                ORDER BY s.seq_order ASC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![chapter_id], |r| {
+                let status_str: String = r.get("status")?;
+                Ok(Clip {
+                    id: r.get("id")?,
+                    chapter_id: r.get("chapter_id")?,
+                    segment_id: r.get("segment_id")?,
+                    rendered_text: r.get("rendered_text")?,
+                    reference_id: r.get("reference_id")?,
+                    fish_model: r.get("fish_model")?,
+                    cache_key: r.get("cache_key")?,
+                    file_path: r.get::<_, Option<String>>("file_path")?.unwrap_or_default(),
+                    duration_sec: r.get::<_, Option<f64>>("duration_sec")?.unwrap_or(0.0),
+                    utf8_bytes: r.get("utf8_bytes")?,
+                    status: ClipStatus::from_str(&status_str).unwrap_or_default(),
+                    retry_count: r.get("retry_count")?,
+                    error_message: r.get::<_, Option<String>>("error_message")?.unwrap_or_default(),
+                    updated_at: r.get("updated_at")?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    pub fn update_clip_result(
+        &self,
+        clip_id: &str,
+        status: ClipStatus,
+        file_path: Option<&str>,
+        duration_sec: Option<f64>,
+        retry_count: Option<i32>,
+        error_message: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            conn.execute(
+                "UPDATE clips SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, clip_id],
+            )?;
+            if let Some(fp) = file_path {
+                conn.execute("UPDATE clips SET file_path = ?1 WHERE id = ?2", params![fp, clip_id])?;
+            }
+            if let Some(dur) = duration_sec {
+                conn.execute("UPDATE clips SET duration_sec = ?1 WHERE id = ?2", params![dur, clip_id])?;
+            }
+            if let Some(rc) = retry_count {
+                conn.execute("UPDATE clips SET retry_count = ?1 WHERE id = ?2", params![rc, clip_id])?;
+            }
+            if let Some(err) = error_message {
+                conn.execute("UPDATE clips SET error_message = ?1 WHERE id = ?2", params![err, clip_id])?;
+            }
+            Ok(())
+        })
+    }
+
+    // ---------- Dictionary & Usage ----------
+
+    pub fn list_dict_entries(&self) -> Result<Vec<DictEntry>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare("SELECT * FROM dict_entries ORDER BY id ASC")?;
+            let rows = stmt.query_map([], |r| {
+                Ok(DictEntry {
+                    id: Some(r.get("id")?),
+                    key_text: r.get("key_text")?,
+                    entry_type: r.get("entry_type")?,
+                    value_text: r.get("value_text")?,
+                    note: r.get::<_, Option<String>>("note")?.unwrap_or_default(),
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    pub fn upsert_dict_entry(&self, entry: &DictEntry) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO dict_entries (key_text, entry_type, value_text, note)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(key_text) DO UPDATE SET
+                    entry_type=excluded.entry_type,
+                    value_text=excluded.value_text,
+                    note=excluded.note
+                "#,
+                params![entry.key_text, entry.entry_type, entry.value_text, entry.note],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_dict_entry(&self, key_text: &str) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute("DELETE FROM dict_entries WHERE key_text = ?1", params![key_text])?;
+            Ok(())
+        })
+    }
+
+    pub fn add_usage_log(&self, log: &UsageLog) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO usage_logs (
+                    provider, model, chapter_id, input_units, cached_units,
+                    output_units, estimated_cost, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "#,
+                params![
+                    log.provider,
+                    log.model,
+                    log.chapter_id,
+                    log.input_units,
+                    log.cached_units,
+                    log.output_units,
+                    log.estimated_cost,
+                    log.created_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn summarize_usage(&self) -> Result<BTreeMap<String, UsageSummary>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT provider,
+                       SUM(input_units) AS in_u,
+                       SUM(cached_units) AS cache_u,
+                       SUM(output_units) AS out_u,
+                       SUM(estimated_cost) AS cost
+                FROM usage_logs
+                GROUP BY provider
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    UsageSummary {
+                        input_units: r.get::<_, Option<f64>>(1)?.unwrap_or(0.0),
+                        cached_units: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                        output_units: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                        estimated_cost: r.get::<_, Option<f64>>(4)?.unwrap_or(0.0),
+                    },
+                ))
+            })?;
+            let mut map = BTreeMap::new();
+            for item in rows {
+                let (k, v) = item?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
+    }
+}
+
+pub struct ProjectManager {
+    pub paths: PortablePaths,
+}
+
+impl ProjectManager {
+    pub fn new(paths: PortablePaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn create_project(
+        &self,
+        title: &str,
+        author: &str,
+        workflow_mode: WorkflowMode,
+        llm_profile_id: &str,
+        fish_model: &str,
+        bgm_mode: BgmMode,
+        default_bgm_id: &str,
+        bgm_volume_db: f64,
+    ) -> Result<(Book, ProjectRepository), StorageError> {
+        let raw_hex = format!("{:032x}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos());
+        let project_id = format!("prj_{}", &raw_hex[raw_hex.len().saturating_sub(10)..]);
+        let pdir = self.paths.project_dir(&project_id);
+        fs::create_dir_all(pdir.join("source"))?;
+        fs::create_dir_all(pdir.join("cache").join("clips"))?;
+        let exports_dir = pdir.join("exports");
+        fs::create_dir_all(&exports_dir)?;
+
+        let db = ProjectDatabase::open(pdir.join("project.db"))?;
+        let repo = ProjectRepository::new(db);
+        let mut book = Book {
+            id: project_id,
+            title: if title.trim().is_empty() {
+                "未命名小说".to_string()
+            } else {
+                title.trim().to_string()
+            },
+            author: author.trim().to_string(),
+            workflow_mode,
+            llm_profile_id: llm_profile_id.to_string(),
+            fish_model: fish_model.to_string(),
+            bgm_mode,
+            default_bgm_id: default_bgm_id.to_string(),
+            bgm_volume_db,
+            export_dir: exports_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        repo.save_book(&mut book)?;
+        repo.ensure_special_characters()?;
+        Ok((book, repo))
+    }
+
+    pub fn open_project(&self, project_id: &str) -> Result<(Book, ProjectRepository), StorageError> {
+        let db_path = self.paths.project_dir(project_id).join("project.db");
+        if !db_path.is_file() {
+            return Err(StorageError::Message(format!(
+                "找不到项目数据库: {}",
+                db_path.display()
+            )));
+        }
+        let repo = ProjectRepository::new(ProjectDatabase::open(&db_path)?);
+        let book = repo
+            .get_book()?
+            .ok_or_else(|| StorageError::Message(format!("项目数据损坏: {project_id}")))?;
+        repo.ensure_special_characters()?;
+        Ok((book, repo))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectSummary>, StorageError> {
+        let mut summaries = Vec::new();
+        let projects_dir = self.paths.projects_dir();
+        if !projects_dir.is_dir() {
+            return Ok(summaries);
+        }
+        for entry in fs::read_dir(&projects_dir)?.flatten() {
+            let p = entry.path();
+            let db_path = p.join("project.db");
+            if !p.is_dir() || !db_path.is_file() {
+                continue;
+            }
+            if let Ok(summary) = Self::read_project_summary(&db_path) {
+                summaries.push(summary);
+            }
+        }
+        summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(summaries)
+    }
+
+    fn read_project_summary(db_path: &Path) -> Result<ProjectSummary, StorageError> {
+        let repo = ProjectRepository::new(ProjectDatabase::open_readonly(db_path)?);
+        let book = repo
+            .get_book()?
+            .ok_or_else(|| StorageError::Message("无 book 记录".to_string()))?;
+        let chapters = repo.list_chapters()?;
+        let done_count = chapters
+            .iter()
+            .filter(|c| c.status == ChapterStatus::Done)
+            .count();
+        Ok(ProjectSummary {
+            id: book.id,
+            title: book.title,
+            author: book.author,
+            db_path: db_path.to_string_lossy().to_string(),
+            chapter_count: chapters.len(),
+            done_count,
+            workflow_mode: book.workflow_mode,
+            fish_model: book.fish_model,
+            updated_at: book.updated_at,
+        })
+    }
+
+    pub fn delete_project(&self, project_id: &str, keep_exports: bool) -> Result<(), StorageError> {
+        let pdir = self.paths.project_dir(project_id);
+        if !pdir.exists() {
+            return Ok(());
+        }
+        if keep_exports && pdir.join("exports").exists() {
+            for entry in fs::read_dir(&pdir)?.flatten() {
+                if entry.file_name() == "exports" {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(p);
+                } else {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(pdir);
+        }
+        Ok(())
+    }
+}
