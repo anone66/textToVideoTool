@@ -8,16 +8,17 @@ use tokio::sync::Notify;
 struct GateInner {
     global_pause: bool,
     global_cancel: bool,
+    pause_reason: String,
     ch_pause: HashSet<String>,
     ch_cancel: HashSet<String>,
     global_inflight: usize,
     ch_inflight: HashMap<String, usize>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct TaskControlGate {
     inner: Mutex<GateInner>,
     notify: Notify,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TaskControlGate {
@@ -26,24 +27,49 @@ impl TaskControlGate {
             inner: Mutex::new(GateInner {
                 global_pause: false,
                 global_cancel: false,
+                pause_reason: String::new(),
                 ch_pause: HashSet::new(),
                 ch_cancel: HashSet::new(),
                 global_inflight: 0,
                 ch_inflight: HashMap::new(),
+                on_change,
             }),
             notify: Notify::new(),
-            on_change,
         })
     }
 
+    pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.lock().on_change = Some(cb);
+    }
+
     fn fire_change(&self) {
-        if let Some(cb) = &self.on_change {
+        let cb = self.inner.lock().on_change.clone();
+        if let Some(cb) = cb {
             cb();
         }
     }
 
+    pub fn pause_reason(&self) -> String {
+        self.inner.lock().pause_reason.clone()
+    }
+
     pub fn request_pause_all(&self) {
-        self.inner.lock().global_pause = true;
+        {
+            let mut g = self.inner.lock();
+            g.global_pause = true;
+            if g.pause_reason.is_empty() {
+                g.pause_reason = "已手动暂停队列".to_string();
+            }
+        }
+        self.fire_change();
+    }
+
+    pub fn request_pause_all_with_reason(&self, reason: impl Into<String>) {
+        {
+            let mut g = self.inner.lock();
+            g.global_pause = true;
+            g.pause_reason = reason.into();
+        }
         self.fire_change();
     }
 
@@ -51,6 +77,7 @@ impl TaskControlGate {
         {
             let mut g = self.inner.lock();
             g.global_pause = false;
+            g.pause_reason.clear();
             g.ch_pause.clear();
         }
         self.notify.notify_waiters();

@@ -413,6 +413,25 @@ export interface LlmRequestEvent {
   message: string;
 }
 
+export interface FishRequestEvent {
+  request_id: string;
+  chapter_id: string;
+  clip_id: string;
+  step_label: string;
+  text_preview: string;
+  model: string;
+  status: string;
+  attempt: number;
+  max_attempts: number;
+  uses_proxy: boolean;
+  proxy_url: string;
+  route_reason: string;
+  latency_ms: number;
+  http_status: number | null;
+  audio_bytes: number;
+  message: string;
+}
+
 export interface ResolvedProxy {
   target: string;
   mode: string;

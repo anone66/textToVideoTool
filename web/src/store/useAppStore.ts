@@ -4,6 +4,7 @@ import type {
   AppConfig,
   BgmTrack,
   BootstrapInfo,
+  FishRequestEvent,
   LlmRequestEvent,
   PipelineProgressSnapshot,
   ProjectDetail,
@@ -45,6 +46,7 @@ interface AppStoreState {
 
   pipelineSnapshot: PipelineProgressSnapshot | null;
   llmTraces: LlmRequestEvent[];
+  fishTraces: FishRequestEvent[];
   pipelineRunning: boolean;
 
   playlist: PlaylistItem[];
@@ -65,12 +67,15 @@ interface AppStoreState {
   openProject: (projectId: string) => Promise<void>;
   refreshActiveProject: () => Promise<void>;
   saveConfig: (next: AppConfig) => Promise<void>;
+  refreshProxyRoutes: () => Promise<void>;
   toggleTheme: () => Promise<void>;
   setBgmTracks: (tracks: BgmTrack[]) => void;
   setVoiceBookmarks: (bookmarks: VoiceBookmark[]) => void;
 
   setPipelineSnapshot: (snap: PipelineProgressSnapshot | null) => void;
   pushLlmTrace: (ev: LlmRequestEvent) => void;
+  pushFishTrace: (ev: FishRequestEvent) => void;
+  clearTraces: (target: "llm" | "fish" | "all") => Promise<void>;
   setPipelineRunning: (running: boolean) => void;
 
   playSingle: (item: PlaylistItem) => void;
@@ -112,6 +117,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   pipelineSnapshot: null,
   llmTraces: [],
+  fishTraces: [],
   pipelineRunning: false,
 
   playlist: [],
@@ -138,9 +144,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const info = await api.getBootstrapInfo();
       applyThemeToDom(info.config.theme);
       const routes = await api.inspectProxyRoutes().catch(() => null);
-      const [snap, traces] = await api
+      const [snap, traces, fishTraces] = await api
         .getPipelineState()
-        .catch((): [PipelineProgressSnapshot | null, LlmRequestEvent[]] => [null, []]);
+        .catch((): [PipelineProgressSnapshot | null, LlmRequestEvent[], FishRequestEvent[]] => [
+          null,
+          [],
+          [],
+        ]);
 
       set({
         bootstrap: info,
@@ -151,6 +161,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         proxyRoutes: routes,
         pipelineSnapshot: snap,
         llmTraces: traces,
+        fishTraces,
         loading: false,
       });
 
@@ -213,6 +224,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  refreshProxyRoutes: async () => {
+    if (!isTauriRuntime()) return;
+    const routes = await api.inspectProxyRoutes().catch(() => null);
+    if (routes) set({ proxyRoutes: routes });
+  },
+
   toggleTheme: async () => {
     const cfg = get().config;
     if (!cfg) {
@@ -230,9 +247,29 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setPipelineSnapshot: (pipelineSnapshot) => set({ pipelineSnapshot }),
   pushLlmTrace: (ev) =>
     set((s) => {
-      const next = [...s.llmTraces.filter((x) => x.request_id !== ev.request_id || x.attempt !== ev.attempt), ev];
-      return { llmTraces: next.slice(-120) };
+      const next = [
+        ...s.llmTraces.filter((x) => x.request_id !== ev.request_id || x.attempt !== ev.attempt),
+        ev,
+      ];
+      return { llmTraces: next.slice(-150) };
     }),
+  pushFishTrace: (ev) =>
+    set((s) => {
+      const next = [
+        ...s.fishTraces.filter((x) => x.request_id !== ev.request_id),
+        ev,
+      ];
+      return { fishTraces: next.slice(-200) };
+    }),
+  clearTraces: async (target) => {
+    if (isTauriRuntime()) {
+      await api.clearTraces(target).catch(() => {});
+    }
+    set((s) => ({
+      llmTraces: target === "llm" || target === "all" ? [] : s.llmTraces,
+      fishTraces: target === "fish" || target === "all" ? [] : s.fishTraces,
+    }));
+  },
   setPipelineRunning: (pipelineRunning) => set({ pipelineRunning }),
 
   playSingle: (item) => set({ playlist: [item], currentTrackIndex: 0 }),

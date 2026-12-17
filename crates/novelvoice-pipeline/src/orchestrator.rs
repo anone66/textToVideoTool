@@ -243,9 +243,17 @@ impl PipelineOrchestrator {
 
                 let total = chapters_meta.len().max(1);
                 let overall = ((score_sum / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
-                let summary_text = format!(
-                    "总进度 {overall}% · 完成 {done}/{total} · 失败 {failed}"
-                );
+                let all_terminal = done + failed + cancelled + if wf == "review" { review_waiting } else { 0 } >= chapters_meta.len();
+                let mut q_state = gate.queue_control_state().to_string();
+                if all_terminal && q_state == "running" {
+                    q_state = "done".to_string();
+                }
+                let pause_reason = gate.pause_reason();
+                let summary_text = if (q_state == "paused" || q_state == "pausing") && !pause_reason.is_empty() {
+                    pause_reason
+                } else {
+                    format!("总进度 {overall}% · 完成 {done}/{total} · 失败 {failed}")
+                };
                 cb(PipelineProgressSnapshot {
                     total_chapters: chapters_meta.len(),
                     workflow_mode: wf.clone(),
@@ -263,13 +271,14 @@ impl PipelineOrchestrator {
                     review_waiting_chapters: review_waiting,
                     overall_percent: overall,
                     summary_text,
-                    queue_state: gate.queue_control_state().to_string(),
+                    queue_state: q_state,
                     inflight_requests: gate.global_inflight(),
                     chapters: ch_rows,
                 });
             })
         };
 
+        control_gate.set_on_change(Arc::clone(&emit_snapshot) as Arc<dyn Fn() + Send + Sync>);
         emit_snapshot();
 
         // 0. 角色圣经准备（按需）
@@ -659,6 +668,7 @@ impl PipelineOrchestrator {
                 outcomes.push(out);
             }
         }
+        emit_snapshot();
         Ok(outcomes)
     }
 }

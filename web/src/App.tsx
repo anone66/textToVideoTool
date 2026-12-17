@@ -11,7 +11,7 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { useAppStore } from "@/store/useAppStore";
 
 export function App() {
-  const { nav, init, setPipelineSnapshot, pushLlmTrace } = useAppStore();
+  const { nav, init, setPipelineSnapshot, pushLlmTrace, pushFishTrace } = useAppStore();
 
   useEffect(() => {
     void init();
@@ -20,11 +20,12 @@ export function App() {
     const unlisteners: (() => void)[] = [];
     api.onPipelineProgress((snap) => setPipelineSnapshot(snap)).then((u) => unlisteners.push(u));
     api.onLlmTrace((ev) => pushLlmTrace(ev)).then((u) => unlisteners.push(u));
+    api.onFishTrace((ev) => pushFishTrace(ev)).then((u) => unlisteners.push(u));
 
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [init, setPipelineSnapshot, pushLlmTrace]);
+  }, [init, setPipelineSnapshot, pushLlmTrace, pushFishTrace]);
 
   const renderPage = () => {
     switch (nav) {

@@ -43,13 +43,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     activeProject,
     config,
     proxyRoutes,
+    refreshProxyRoutes,
     pipelineSnapshot,
     toggleTheme,
     bootstrap,
   } = useAppStore();
 
   const isDark = config?.theme === "dark";
-  const proxyActive = proxyRoutes ? proxyRoutes[0].uses_proxy || proxyRoutes[1].uses_proxy : false;
+  const llmRoute = proxyRoutes?.[0];
+  const fishRoute = proxyRoutes?.[1];
+  const proxyActive = Boolean(llmRoute?.uses_proxy || fishRoute?.uses_proxy);
+  const activeProxyAddr = (fishRoute?.effective_proxy || llmRoute?.effective_proxy || "")
+    .replace(/^https?:\/\//i, "")
+    .replace(/^socks5h?:\/\//i, "socks5://");
+  const proxyTooltip = proxyRoutes
+    ? `LLM：${llmRoute?.uses_proxy ? llmRoute.effective_proxy : "直连"}（${llmRoute?.reason}）\nFish：${
+        fishRoute?.uses_proxy ? fishRoute.effective_proxy : "直连"
+      }（${fishRoute?.reason}）\n点击重新检测系统代理并打开代理设置`
+    : "查看或刷新系统代理设置";
 
   return (
     <div className="flex h-full flex-col bg-[var(--nv-canvas)] text-[var(--nv-text)]">
@@ -98,12 +109,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
 
           <button
-            onClick={() => setNav("settings")}
-            title="查看代理路由与连通性"
-            className="flex items-center gap-1.5 rounded-full border border-[var(--nv-border)] px-2.5 py-1 text-xs text-[var(--nv-text-muted)] transition hover:border-[var(--nv-primary)] hover:text-[var(--nv-text)]"
+            onClick={() => {
+              void refreshProxyRoutes();
+              setNav("settings");
+            }}
+            title={proxyTooltip}
+            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition ${
+              proxyActive
+                ? "border-[var(--nv-primary)]/40 bg-[var(--nv-primary-soft)]/60 text-[var(--nv-primary)]"
+                : "border-[var(--nv-border)] text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)] hover:text-[var(--nv-text)]"
+            }`}
           >
-            <Globe className={`h-3.5 w-3.5 ${proxyActive ? "text-[var(--nv-primary)]" : ""}`} />
-            <span>{proxyActive ? "代理已启用" : "直连"}</span>
+            <Globe className="h-3.5 w-3.5" />
+            <span className="max-w-[160px] truncate">
+              {proxyActive ? `代理 ${activeProxyAddr || "已启用"}` : "直连"}
+            </span>
           </button>
 
           <button

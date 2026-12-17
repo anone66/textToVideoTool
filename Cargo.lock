@@ -2395,6 +2395,7 @@ dependencies = [
  "hex",
  "novelvoice-domain",
  "novelvoice-infra",
+ "parking_lot",
  "regex",
  "reqwest 0.12.28",
  "serde",

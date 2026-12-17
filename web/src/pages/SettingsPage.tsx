@@ -18,7 +18,7 @@ import type { AppConfig, MasteringPreset, UpdateInfo } from "@/types/models";
 type SettingsTab = "llm" | "fish" | "audio" | "proxy" | "update";
 
 export function SettingsPage() {
-  const { config, bootstrap, saveConfig, notify } = useAppStore();
+  const { config, bootstrap, proxyRoutes, refreshProxyRoutes, saveConfig, notify } = useAppStore();
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [llmKey, setLlmKey] = useState("");
@@ -439,7 +439,34 @@ export function SettingsPage() {
 
         {tab === "proxy" && (
           <div className="max-w-2xl space-y-4">
-            <h2 className="text-base font-semibold">网络代理路由（HTTP / HTTPS / SOCKS5）</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">网络代理路由（HTTP / HTTPS / SOCKS5）</h2>
+              <button
+                onClick={async () => {
+                  await refreshProxyRoutes();
+                  notify("info", "已重新读取系统代理配置");
+                }}
+                className="rounded-xl border border-[var(--nv-border)] px-3 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)]"
+              >
+                重新检测系统代理
+              </button>
+            </div>
+            {proxyRoutes && (
+              <div className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-3.5 text-xs space-y-1">
+                <div>
+                  <span className="font-medium">LLM 当前路由：</span>
+                  {proxyRoutes[0].uses_proxy
+                    ? `代理 ${proxyRoutes[0].effective_proxy}（${proxyRoutes[0].reason}）`
+                    : `直连（${proxyRoutes[0].reason}）`}
+                </div>
+                <div>
+                  <span className="font-medium">Fish 当前路由：</span>
+                  {proxyRoutes[1].uses_proxy
+                    ? `代理 ${proxyRoutes[1].effective_proxy}（${proxyRoutes[1].reason}）`
+                    : `直连（${proxyRoutes[1].reason}）`}
+                </div>
+              </div>
+            )}
             <label className="block space-y-1 text-xs">
               <span className="font-medium text-[var(--nv-text-muted)]">代理模式</span>
               <select

@@ -13,7 +13,8 @@ pub use annotator::{
     validate_verbatim,
 };
 pub use fish_client::{
-    FishAudioClient, FishError, FishErrorKind, FishRouteHook, FishVoiceModel, SynthesizeRequest,
+    FishAudioClient, FishError, FishErrorKind, FishRequestEvent, FishRequestHook, FishRouteHook,
+    FishVoiceModel, SynthesizeRequest,
 };
 pub use importer::{
     ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, clean_novel_text,

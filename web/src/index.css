@@ -13,6 +13,8 @@
   --nv-success: #16a34a;
   --nv-warning: #d97706;
   --nv-danger: #dc2626;
+  --nv-scroll-thumb: rgba(100, 116, 139, 0.28);
+  --nv-scroll-thumb-hover: rgba(100, 116, 139, 0.52);
 }
 
 :root[data-theme="dark"] {
@@ -28,10 +30,41 @@
   --nv-success: #22c55e;
   --nv-warning: #f59e0b;
   --nv-danger: #ef4444;
+  --nv-scroll-thumb: rgba(148, 163, 184, 0.22);
+  --nv-scroll-thumb-hover: rgba(148, 163, 184, 0.44);
 }
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nv-scroll-thumb) transparent;
+}
+
+/* WebView2 / Chromium 精致悬浮细圆角滚动条 */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--nv-scroll-thumb);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 0.15s ease;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--nv-scroll-thumb-hover);
+  border: 1px solid transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 html,

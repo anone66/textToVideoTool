@@ -389,7 +389,10 @@ impl SynthesisScheduler {
         let chapter_id = chapter.id.clone();
 
         let mut handles = Vec::with_capacity(pending.len());
-        for clip in pending {
+        let total_pending = pending.len();
+        let ch_index = chapter.chapter_index;
+        let ch_title = chapter.title.clone();
+        for (idx0, clip) in pending.into_iter().enumerate() {
             let sched = Arc::clone(self);
             let lim = Arc::clone(&limiter);
             let gate = Arc::clone(&control_gate);
@@ -398,16 +401,28 @@ impl SynthesisScheduler {
             let prosodies = Arc::clone(&prosody_map);
             let ch_id = chapter_id.clone();
             let cb = on_clip_done.clone();
+            let step_label = format!(
+                "{ch_index:03} {ch_title} · 句 {}/{total_pending}",
+                idx0 + 1
+            );
 
             handles.push(tokio::spawn(async move {
                 let mut attempts = 0i32;
+                let mut network_failures = 0i32;
                 let max_attempts = 5;
                 while attempts < max_attempts {
                     if sched.global_halt.lock().is_some() {
                         return;
                     }
+                    let was_paused = gate.is_paused(&ch_id);
                     if !gate.wait_if_paused(&ch_id).await {
                         return;
+                    }
+                    if was_paused {
+                        // 从暂停恢复后自动刷新最新系统代理配置，确保恢复网络或打开代理后立刻连通
+                        let _ = sched.fish_client.refresh_proxy_client();
+                        network_failures = 0;
+                        attempts = 0;
                     }
                     lim.acquire().await;
                     if gate.is_cancelled(&ch_id) {
@@ -436,6 +451,11 @@ impl SynthesisScheduler {
                             speed,
                             volume_db,
                             inline_dict_items,
+                            chapter_id: ch_id.clone(),
+                            clip_id: clip.id.clone(),
+                            step_label: step_label.clone(),
+                            attempt: (attempts + 1) as u32,
+                            max_attempts: max_attempts as u32,
                             ..Default::default()
                         })
                         .await;
@@ -537,6 +557,29 @@ impl SynthesisScheduler {
                                         sum_m.lock().failed_clips += 1;
                                         return;
                                     }
+                                }
+                                FishErrorKind::Network => {
+                                    network_failures += 1;
+                                    // 每次网络失败都重新探测一次最新系统代理（防止用户刚打开/切换代理）
+                                    let _ = sched.fish_client.refresh_proxy_client();
+                                    if network_failures >= 2 {
+                                        // 连续无法连接 Fish Audio：自动优雅暂停并保留本句，等待网络/代理恢复后点「继续队列」无缝续传
+                                        let _ = sched.repo.update_clip_result(
+                                            &clip.id,
+                                            ClipStatus::Pending,
+                                            None,
+                                            None,
+                                            Some(0),
+                                            Some("网络中断已暂停，恢复网络后点「继续队列」自动续传"),
+                                        );
+                                        gate.request_pause_all_with_reason(
+                                            "无法连接 Fish Audio，队列已自动暂停；请恢复网络或代理后点击「继续队列」无缝续传",
+                                        );
+                                        attempts = 0;
+                                        network_failures = 0;
+                                        continue;
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                                 }
                                 _ => {
                                     if attempts >= max_attempts {

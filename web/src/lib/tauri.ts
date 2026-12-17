@@ -9,6 +9,7 @@ import type {
   Chapter,
   ChapterDraft,
   Character,
+  FishRequestEvent,
   FishVoiceModel,
   ImportPreviewResult,
   LlmRequestEvent,
@@ -130,7 +131,11 @@ export const api = {
   controlPipeline: (action: "pause" | "resume" | "cancel", chapterId?: string | null) =>
     invoke<void>("control_pipeline", { action, chapterId: chapterId ?? null }),
   getPipelineState: () =>
-    invoke<[PipelineProgressSnapshot | null, LlmRequestEvent[]]>("get_pipeline_state"),
+    invoke<[PipelineProgressSnapshot | null, LlmRequestEvent[], FishRequestEvent[]]>(
+      "get_pipeline_state"
+    ),
+  clearTraces: (target: "llm" | "fish" | "all") =>
+    invoke<void>("clear_traces", { target }),
 
   inspectProxyRoutes: () => invoke<[ResolvedProxy, ResolvedProxy]>("inspect_proxy_routes"),
   probeProxy: (proxyUrl: string) => invoke<ProxyProbeResult>("probe_proxy", { proxyUrl }),
@@ -144,4 +149,6 @@ export const api = {
     listen<PipelineProgressSnapshot>("pipeline:progress", (e) => cb(e.payload)),
   onLlmTrace: (cb: (ev: LlmRequestEvent) => void): Promise<UnlistenFn> =>
     listen<LlmRequestEvent>("llm:trace", (e) => cb(e.payload)),
+  onFishTrace: (cb: (ev: FishRequestEvent) => void): Promise<UnlistenFn> =>
+    listen<FishRequestEvent>("fish:trace", (e) => cb(e.payload)),
 };

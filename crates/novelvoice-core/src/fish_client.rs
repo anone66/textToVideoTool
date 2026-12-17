@@ -1,14 +1,16 @@
-//! Fish Audio REST API 异步客户端（严格模型枚举校验、s3-pro-free 护栏、音色市场检索与代理上报）。
+//! Fish Audio REST API 异步客户端（严格模型枚举校验、s3-pro-free 护栏、实时请求追踪、动态代理刷新与音色库检索）。
 
 use novelvoice_domain::{FishSettings, ProxySettings};
 use novelvoice_infra::{
     ProxyTarget, ResolvedProxy, ResourceCatalog, RouteStatusReport, resolve_proxy_for_target,
 };
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::renderer::InlineDictItem;
 
@@ -41,6 +43,26 @@ impl FishError {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FishRequestEvent {
+    pub request_id: String,
+    pub chapter_id: String,
+    pub clip_id: String,
+    pub step_label: String,
+    pub text_preview: String,
+    pub model: String,
+    pub status: String, // sending | retrying | done | failed
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub uses_proxy: bool,
+    pub proxy_url: String,
+    pub route_reason: String,
+    pub latency_ms: u64,
+    pub http_status: Option<u16>,
+    pub audio_bytes: usize,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FishVoiceModel {
     pub id: String,
@@ -71,6 +93,12 @@ pub struct SynthesizeRequest {
     pub quality_guard: Option<bool>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    // 实时追踪元数据
+    pub chapter_id: String,
+    pub clip_id: String,
+    pub step_label: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
 }
 
 impl Default for SynthesizeRequest {
@@ -91,31 +119,40 @@ impl Default for SynthesizeRequest {
             quality_guard: None,
             temperature: None,
             top_p: None,
+            chapter_id: String::new(),
+            clip_id: String::new(),
+            step_label: String::new(),
+            attempt: 1,
+            max_attempts: 5,
         }
     }
 }
 
 pub type FishRouteHook = Arc<dyn Fn(RouteStatusReport) + Send + Sync>;
+pub type FishRequestHook = Arc<dyn Fn(FishRequestEvent) + Send + Sync>;
+
+struct ClientBundle {
+    client: reqwest::Client,
+    resolved_proxy: ResolvedProxy,
+}
 
 pub struct FishAudioClient {
     api_key: String,
     pub settings: FishSettings,
     catalog: ResourceCatalog,
-    resolved_proxy: ResolvedProxy,
-    client: reqwest::Client,
+    proxy_settings: ProxySettings,
+    bundle: RwLock<ClientBundle>,
     on_route_event: Option<FishRouteHook>,
+    on_request_event: Option<FishRequestHook>,
 }
 
 impl FishAudioClient {
-    pub fn new(
-        api_key: String,
-        settings: FishSettings,
-        catalog: ResourceCatalog,
-        proxy_settings: ProxySettings,
-        on_route_event: Option<FishRouteHook>,
-    ) -> Result<Self, FishError> {
-        let tts_url = format!("{}/v1/tts", settings.base_url.trim_end_matches('/'));
-        let resolved_proxy = resolve_proxy_for_target(&proxy_settings, ProxyTarget::Fish, &tts_url);
+    fn build_bundle(
+        base_url: &str,
+        proxy_settings: &ProxySettings,
+    ) -> Result<ClientBundle, FishError> {
+        let tts_url = format!("{}/v1/tts", base_url.trim_end_matches('/'));
+        let resolved_proxy = resolve_proxy_for_target(proxy_settings, ProxyTarget::Fish, &tts_url);
         if resolved_proxy.source == "invalid_custom" {
             return Err(FishError::new(
                 format!("Fish 自定义代理格式错误：{}", resolved_proxy.warning),
@@ -130,27 +167,61 @@ impl FishAudioClient {
         let builder = resolved_proxy
             .apply_to_reqwest(builder)
             .map_err(|e| FishError::new(e, None, FishErrorKind::Network))?;
-        let client = builder
-            .build()
-            .map_err(|e| FishError::new(format!("初始化 Fish 客户端失败：{e}"), None, FishErrorKind::Network))?;
+        let client = builder.build().map_err(|e| {
+            FishError::new(
+                format!("初始化 Fish 客户端失败：{e}"),
+                None,
+                FishErrorKind::Network,
+            )
+        })?;
 
+        Ok(ClientBundle {
+            client,
+            resolved_proxy,
+        })
+    }
+
+    pub fn new(
+        api_key: String,
+        settings: FishSettings,
+        catalog: ResourceCatalog,
+        proxy_settings: ProxySettings,
+        on_route_event: Option<FishRouteHook>,
+        on_request_event: Option<FishRequestHook>,
+    ) -> Result<Self, FishError> {
+        let bundle = Self::build_bundle(&settings.base_url, &proxy_settings)?;
         Ok(Self {
             api_key: api_key.trim().to_string(),
             settings,
             catalog,
-            resolved_proxy,
-            client,
+            proxy_settings,
+            bundle: RwLock::new(bundle),
             on_route_event,
+            on_request_event,
         })
     }
 
-    pub fn resolved_proxy(&self) -> &ResolvedProxy {
-        &self.resolved_proxy
+    /// 重新探测最新系统代理并重建 HTTP 连接池（用于中途开关代理软件或网络恢复后继续任务）。
+    pub fn refresh_proxy_client(&self) -> Result<ResolvedProxy, FishError> {
+        let next = Self::build_bundle(&self.settings.base_url, &self.proxy_settings)?;
+        let resolved = next.resolved_proxy.clone();
+        *self.bundle.write() = next;
+        Ok(resolved)
+    }
+
+    pub fn resolved_proxy(&self) -> ResolvedProxy {
+        self.bundle.read().resolved_proxy.clone()
     }
 
     fn emit_route(&self, report: RouteStatusReport) {
         if let Some(hook) = &self.on_route_event {
             hook(report);
+        }
+    }
+
+    fn emit_request(&self, ev: FishRequestEvent) {
+        if let Some(hook) = &self.on_request_event {
+            hook(ev);
         }
     }
 
@@ -174,7 +245,6 @@ impl FishAudioClient {
             ));
         }
         let chosen_model = req.model_id.as_deref().unwrap_or(&self.settings.model);
-        // 严格枚举校验，绝不允许拼写错误导致静默回退到付费模型
         if !self.catalog.valid_fish_model_ids().contains(chosen_model) {
             return Err(FishError::new(
                 format!("非法的 Fish 模型名：{chosen_model}"),
@@ -220,10 +290,49 @@ impl FishAudioClient {
             payload["features"] = json!(["quality-guard"]);
         }
 
+        let (client, resolved_proxy) = {
+            let guard = self.bundle.read();
+            (guard.client.clone(), guard.resolved_proxy.clone())
+        };
+
+        let request_id = if req.clip_id.is_empty() {
+            Uuid::new_v4().simple().to_string()[..12].to_string()
+        } else {
+            format!("{}-a{}", req.clip_id, req.attempt)
+        };
+        let text_preview: String = req.text.chars().take(48).collect();
+        let step_label = if req.step_label.is_empty() {
+            "单句合成".to_string()
+        } else {
+            req.step_label.clone()
+        };
+
+        self.emit_request(FishRequestEvent {
+            request_id: request_id.clone(),
+            chapter_id: req.chapter_id.clone(),
+            clip_id: req.clip_id.clone(),
+            step_label: step_label.clone(),
+            text_preview: text_preview.clone(),
+            model: chosen_model.to_string(),
+            status: if req.attempt > 1 {
+                "retrying".to_string()
+            } else {
+                "sending".to_string()
+            },
+            attempt: req.attempt.max(1),
+            max_attempts: req.max_attempts.max(1),
+            uses_proxy: resolved_proxy.uses_proxy,
+            proxy_url: resolved_proxy.display_proxy(),
+            route_reason: resolved_proxy.reason.clone(),
+            latency_ms: 0,
+            http_status: None,
+            audio_bytes: 0,
+            message: format!("POST /v1/tts ({})", resolved_proxy.short_label()),
+        });
+
         let url = format!("{}/v1/tts", self.settings.base_url.trim_end_matches('/'));
         let t0 = Instant::now();
-        let resp = self
-            .client
+        let resp = client
             .post(&url)
             .bearer_auth(&self.api_key)
             .header("model", chosen_model)
@@ -232,39 +341,77 @@ impl FishAudioClient {
             .await
             .map_err(|e| {
                 let ms = t0.elapsed().as_millis() as u64;
+                let msg = format!("Fish Audio 网络异常：{e}");
                 self.emit_route(RouteStatusReport {
                     target: ProxyTarget::Fish,
-                    mode: self.resolved_proxy.mode.clone(),
-                    uses_proxy: self.resolved_proxy.uses_proxy,
-                    proxy_url: self.resolved_proxy.display_proxy(),
-                    verified_via_proxy: Some(self.resolved_proxy.uses_proxy),
+                    mode: resolved_proxy.mode.clone(),
+                    uses_proxy: resolved_proxy.uses_proxy,
+                    proxy_url: resolved_proxy.display_proxy(),
+                    verified_via_proxy: Some(resolved_proxy.uses_proxy),
                     peer_addr: String::new(),
                     latency_ms: ms,
                     ok: false,
-                    reason: self.resolved_proxy.reason.clone(),
-                    detail: format!("TTS 网络异常：{e}"),
+                    reason: resolved_proxy.reason.clone(),
+                    detail: msg.clone(),
                 });
-                FishError::new(format!("Fish Audio 网络异常：{e}"), None, FishErrorKind::Network)
+                self.emit_request(FishRequestEvent {
+                    request_id: request_id.clone(),
+                    chapter_id: req.chapter_id.clone(),
+                    clip_id: req.clip_id.clone(),
+                    step_label: step_label.clone(),
+                    text_preview: text_preview.clone(),
+                    model: chosen_model.to_string(),
+                    status: "failed".to_string(),
+                    attempt: req.attempt.max(1),
+                    max_attempts: req.max_attempts.max(1),
+                    uses_proxy: resolved_proxy.uses_proxy,
+                    proxy_url: resolved_proxy.display_proxy(),
+                    route_reason: resolved_proxy.reason.clone(),
+                    latency_ms: ms,
+                    http_status: None,
+                    audio_bytes: 0,
+                    message: msg.clone(),
+                });
+                FishError::new(msg, None, FishErrorKind::Network)
             })?;
 
         let status = resp.status().as_u16();
         let ms = t0.elapsed().as_millis() as u64;
         self.emit_route(RouteStatusReport {
             target: ProxyTarget::Fish,
-            mode: self.resolved_proxy.mode.clone(),
-            uses_proxy: self.resolved_proxy.uses_proxy,
-            proxy_url: self.resolved_proxy.display_proxy(),
-            verified_via_proxy: Some(self.resolved_proxy.uses_proxy),
+            mode: resolved_proxy.mode.clone(),
+            uses_proxy: resolved_proxy.uses_proxy,
+            proxy_url: resolved_proxy.display_proxy(),
+            verified_via_proxy: Some(resolved_proxy.uses_proxy),
             peer_addr: String::new(),
             latency_ms: ms,
             ok: status == 200,
-            reason: self.resolved_proxy.reason.clone(),
+            reason: resolved_proxy.reason.clone(),
             detail: format!("POST /v1/tts HTTP {status} · {ms} ms"),
         });
 
         if status == 200 {
             let bytes = resp.bytes().await.map_err(|e| {
-                FishError::new(format!("读取音频响应失败：{e}"), Some(200), FishErrorKind::Network)
+                let msg = format!("读取音频响应失败：{e}");
+                self.emit_request(FishRequestEvent {
+                    request_id: request_id.clone(),
+                    chapter_id: req.chapter_id.clone(),
+                    clip_id: req.clip_id.clone(),
+                    step_label: step_label.clone(),
+                    text_preview: text_preview.clone(),
+                    model: chosen_model.to_string(),
+                    status: "failed".to_string(),
+                    attempt: req.attempt.max(1),
+                    max_attempts: req.max_attempts.max(1),
+                    uses_proxy: resolved_proxy.uses_proxy,
+                    proxy_url: resolved_proxy.display_proxy(),
+                    route_reason: resolved_proxy.reason.clone(),
+                    latency_ms: ms,
+                    http_status: Some(200),
+                    audio_bytes: 0,
+                    message: msg.clone(),
+                });
+                FishError::new(msg, Some(200), FishErrorKind::Network)
             })?;
             if bytes.is_empty() {
                 return Err(FishError::new(
@@ -273,37 +420,74 @@ impl FishAudioClient {
                     FishErrorKind::Server,
                 ));
             }
+            self.emit_request(FishRequestEvent {
+                request_id,
+                chapter_id: req.chapter_id.clone(),
+                clip_id: req.clip_id.clone(),
+                step_label,
+                text_preview,
+                model: chosen_model.to_string(),
+                status: "done".to_string(),
+                attempt: req.attempt.max(1),
+                max_attempts: req.max_attempts.max(1),
+                uses_proxy: resolved_proxy.uses_proxy,
+                proxy_url: resolved_proxy.display_proxy(),
+                route_reason: resolved_proxy.reason.clone(),
+                latency_ms: ms,
+                http_status: Some(200),
+                audio_bytes: bytes.len(),
+                message: format!("{ms} ms · {:.1} KB", bytes.len() as f64 / 1024.0),
+            });
             return Ok(bytes.to_vec());
         }
 
         let err_text: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
-        match status {
-            401 => Err(FishError::new(
+        let err = match status {
+            401 => FishError::new(
                 "Fish Audio API Key 无效或已过期（401），请检查设置。",
                 Some(401),
                 FishErrorKind::Auth,
-            )),
-            402 => Err(FishError::new(
+            ),
+            402 => FishError::new(
                 "Fish Audio 账户余额不足（402）。请充值，或在设置中切换为免费模型 s3-pro-free。",
                 Some(402),
                 FishErrorKind::InsufficientBalance,
-            )),
-            429 => Err(FishError::new(
+            ),
+            429 => FishError::new(
                 format!("Fish Audio 触发并发或免费层限流（429）：{err_text}"),
                 Some(429),
                 FishErrorKind::RateLimit,
-            )),
-            400 => Err(FishError::new(
+            ),
+            400 => FishError::new(
                 format!("Fish Audio 请求参数错误（400）：{err_text}"),
                 Some(400),
                 FishErrorKind::BadRequest,
-            )),
-            _ => Err(FishError::new(
+            ),
+            _ => FishError::new(
                 format!("Fish Audio 服务异常（HTTP {status}）：{err_text}"),
                 Some(status),
                 FishErrorKind::Server,
-            )),
-        }
+            ),
+        };
+        self.emit_request(FishRequestEvent {
+            request_id,
+            chapter_id: req.chapter_id.clone(),
+            clip_id: req.clip_id.clone(),
+            step_label,
+            text_preview,
+            model: chosen_model.to_string(),
+            status: "failed".to_string(),
+            attempt: req.attempt.max(1),
+            max_attempts: req.max_attempts.max(1),
+            uses_proxy: resolved_proxy.uses_proxy,
+            proxy_url: resolved_proxy.display_proxy(),
+            route_reason: resolved_proxy.reason.clone(),
+            latency_ms: ms,
+            http_status: Some(status),
+            audio_bytes: 0,
+            message: err.message.clone(),
+        });
+        Err(err)
     }
 
     pub async fn list_models(
@@ -314,8 +498,9 @@ impl FishAudioClient {
         page_size: usize,
         page_number: usize,
     ) -> Result<Vec<FishVoiceModel>, FishError> {
+        let client = self.bundle.read().client.clone();
         let url = format!("{}/model", self.settings.base_url.trim_end_matches('/'));
-        let mut req = self.client.get(&url).query(&[
+        let mut req = client.get(&url).query(&[
             ("page_size", page_size.to_string()),
             ("page_number", page_number.to_string()),
             ("sort_by", "task_count".to_string()),
@@ -334,7 +519,11 @@ impl FishAudioClient {
         }
 
         let resp = req.send().await.map_err(|e| {
-            FishError::new(format!("拉取 Fish 音色库失败：{e}"), None, FishErrorKind::Network)
+            FishError::new(
+                format!("拉取 Fish 音色库失败：{e}"),
+                None,
+                FishErrorKind::Network,
+            )
         })?;
         let status = resp.status().as_u16();
         if status != 200 {
@@ -350,10 +539,13 @@ impl FishAudioClient {
             ));
         }
 
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| FishError::new(format!("音色库 JSON 解析失败：{e}"), Some(200), FishErrorKind::Server))?;
+        let data: Value = resp.json().await.map_err(|e| {
+            FishError::new(
+                format!("音色库 JSON 解析失败：{e}"),
+                Some(200),
+                FishErrorKind::Server,
+            )
+        })?;
         let items = data
             .get("items")
             .and_then(Value::as_array)
@@ -418,10 +610,14 @@ impl FishAudioClient {
     }
 
     pub async fn test_connection(&self) -> Result<(bool, String), FishError> {
+        let _ = self.refresh_proxy_client();
         let t0 = Instant::now();
         let audio = self
             .synthesize(&SynthesizeRequest {
                 text: "测试".to_string(),
+                step_label: "连通性测试".to_string(),
+                attempt: 1,
+                max_attempts: 1,
                 ..Default::default()
             })
             .await?;
@@ -432,7 +628,7 @@ impl FishAudioClient {
                 "连接成功 · 模型 {} · 返回 {} 字节 · {ms} ms · {}",
                 self.settings.model,
                 audio.len(),
-                self.resolved_proxy.short_label()
+                self.resolved_proxy().short_label()
             ),
         ))
     }

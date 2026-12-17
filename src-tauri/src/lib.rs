@@ -2,9 +2,10 @@
 
 use novelvoice_audio::{batch_export_chapters_structured, probe_duration_fast};
 use novelvoice_core::{
-    ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, FishAudioClient, FishVoiceModel,
-    LlmClient, LlmRequestEvent, RenderedPayload, SynthesizeRequest, drafts_to_chapters,
-    extract_reference_id, import_txt_file, render_segment_for_fish, resolve_voice_for_character,
+    ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, FishAudioClient,
+    FishRequestEvent, FishVoiceModel, LlmClient, LlmRequestEvent, RenderedPayload,
+    SynthesizeRequest, drafts_to_chapters, extract_reference_id, import_txt_file,
+    render_segment_for_fish, resolve_voice_for_character,
 };
 use novelvoice_domain::{
     APP_VERSION, AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, Character, Clip,
@@ -42,6 +43,7 @@ pub struct AppState {
     pub active_gate: Mutex<Option<Arc<TaskControlGate>>>,
     pub last_snapshot: Mutex<Option<PipelineProgressSnapshot>>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
+    pub fish_traces: Mutex<Vec<FishRequestEvent>>,
     _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
@@ -63,6 +65,7 @@ impl AppState {
             active_gate: Mutex::new(None),
             last_snapshot: Mutex::new(None),
             llm_traces: Mutex::new(Vec::new()),
+            fish_traces: Mutex::new(Vec::new()),
             _log_guard: log_guard,
         }
     }
@@ -410,6 +413,7 @@ async fn search_fish_voices(
         state.catalog.clone(),
         cfg.proxy,
         None,
+        None,
     )
     .map_err(|e| e.to_string())?;
     client
@@ -501,18 +505,31 @@ fn preview_rendered_segment(
 
 #[tauri::command]
 async fn synthesize_single_segment(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     segment: Segment,
 ) -> Result<String, String> {
     let (book, repo) = state.open_active_repo()?;
     let cfg = state.config.lock().clone();
     let api_key = state.secrets.lock().get(&cfg.fish.secret_key_name);
+    let app_for_fish = app.clone();
+    let state_for_fish = Arc::clone(state.inner());
     let client = FishAudioClient::new(
         api_key,
         cfg.fish.clone(),
         state.catalog.clone(),
         cfg.proxy.clone(),
         None,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_for_fish.fish_traces.lock();
+                if traces.len() >= 200 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_for_fish.emit("fish:trace", &ev);
+        })),
     )
     .map_err(|e| e.to_string())?;
 
@@ -695,12 +712,24 @@ async fn start_pipeline(
     .ok()
     .map(Arc::new);
 
+    let app_for_fish = app.clone();
+    let state_for_fish = Arc::clone(state.inner());
     let fish_client = FishAudioClient::new(
         fish_key,
         cfg.fish.clone(),
         state.catalog.clone(),
         cfg.proxy.clone(),
         None,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_for_fish.fish_traces.lock();
+                if traces.len() >= 200 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_for_fish.emit("fish:trace", &ev);
+        })),
     )
     .ok()
     .map(Arc::new);
@@ -766,11 +795,28 @@ fn control_pipeline(
 #[tauri::command]
 fn get_pipeline_state(
     state: State<'_, Arc<AppState>>,
-) -> (Option<PipelineProgressSnapshot>, Vec<LlmRequestEvent>) {
+) -> (
+    Option<PipelineProgressSnapshot>,
+    Vec<LlmRequestEvent>,
+    Vec<FishRequestEvent>,
+) {
     (
         state.last_snapshot.lock().clone(),
         state.llm_traces.lock().clone(),
+        state.fish_traces.lock().clone(),
     )
+}
+
+#[tauri::command]
+fn clear_traces(state: State<'_, Arc<AppState>>, target: String) {
+    match target.as_str() {
+        "llm" => state.llm_traces.lock().clear(),
+        "fish" => state.fish_traces.lock().clear(),
+        _ => {
+            state.llm_traces.lock().clear();
+            state.fish_traces.lock().clear();
+        }
+    }
 }
 
 // ==================== 连通性测试、代理诊断与无损更新 ====================
@@ -802,11 +848,32 @@ async fn test_llm_connection(state: State<'_, Arc<AppState>>) -> Result<(bool, S
 }
 
 #[tauri::command]
-async fn test_fish_connection(state: State<'_, Arc<AppState>>) -> Result<(bool, String), String> {
+async fn test_fish_connection(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(bool, String), String> {
     let cfg = state.config.lock().clone();
     let key = state.secrets.lock().get(&cfg.fish.secret_key_name);
-    let client = FishAudioClient::new(key, cfg.fish, state.catalog.clone(), cfg.proxy, None)
-        .map_err(|e| e.to_string())?;
+    let app_for_fish = app.clone();
+    let state_for_fish = Arc::clone(state.inner());
+    let client = FishAudioClient::new(
+        key,
+        cfg.fish,
+        state.catalog.clone(),
+        cfg.proxy,
+        None,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_for_fish.fish_traces.lock();
+                if traces.len() >= 200 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_for_fish.emit("fish:trace", &ev);
+        })),
+    )
+    .map_err(|e| e.to_string())?;
     client.test_connection().await.map_err(|e| e.to_string())
 }
 
@@ -891,6 +958,7 @@ pub fn run() {
             start_pipeline,
             control_pipeline,
             get_pipeline_state,
+            clear_traces,
             inspect_proxy_routes,
             probe_proxy,
             test_llm_connection,
