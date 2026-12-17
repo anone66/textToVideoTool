@@ -41,7 +41,7 @@ jobs:
           npm run build
 
       - name: Build Tauri v2 Windows Portable EXE (No FFmpeg / No Python)
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml --bin NovelVoice
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml --bin NovelVoice --features custom-protocol
 
       - name: Assemble Windows 11 Portable ZIP + SHA-256
         shell: pwsh
