@@ -47,6 +47,8 @@ impl FishError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FishRequestEvent {
+    #[serde(default)]
+    pub queue_id: String,
     pub request_id: String,
     pub chapter_id: String,
     pub clip_id: String,
@@ -310,6 +312,7 @@ impl FishAudioClient {
         };
 
         self.emit_request(FishRequestEvent {
+            queue_id: String::new(),
             request_id: request_id.clone(),
             chapter_id: req.chapter_id.clone(),
             clip_id: req.clip_id.clone(),
@@ -357,6 +360,7 @@ impl FishAudioClient {
                     detail: msg.clone(),
                 });
                 self.emit_request(FishRequestEvent {
+                    queue_id: String::new(),
                     request_id: request_id.clone(),
                     chapter_id: req.chapter_id.clone(),
                     clip_id: req.clip_id.clone(),
@@ -396,6 +400,7 @@ impl FishAudioClient {
             let bytes = resp.bytes().await.map_err(|e| {
                 let msg = format!("读取音频响应失败：{e}");
                 self.emit_request(FishRequestEvent {
+                    queue_id: String::new(),
                     request_id: request_id.clone(),
                     chapter_id: req.chapter_id.clone(),
                     clip_id: req.clip_id.clone(),
@@ -423,6 +428,7 @@ impl FishAudioClient {
                 ));
             }
             self.emit_request(FishRequestEvent {
+                queue_id: String::new(),
                 request_id,
                 chapter_id: req.chapter_id.clone(),
                 clip_id: req.clip_id.clone(),
@@ -472,6 +478,7 @@ impl FishAudioClient {
             ),
         };
         self.emit_request(FishRequestEvent {
+            queue_id: String::new(),
             request_id,
             chapter_id: req.chapter_id.clone(),
             clip_id: req.clip_id.clone(),

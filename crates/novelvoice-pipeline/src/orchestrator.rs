@@ -1,4 +1,4 @@
-//! 三阶段流式并发章节编排器（批注池 → Fish 限流池 → 纯 Rust 多核音频母带池）与实时进度快照。
+//! 三阶段流式并发章节编排器（批注池 → Fish 限流池 → 纯 Rust 多核音频母带池）、双轨进度与队列级用量统计。
 
 use novelvoice_audio::{
     AudioEngine, AudioMetadata, AudioMixPlan, resolve_worker_threads, sanitize_filename,
@@ -7,7 +7,7 @@ use novelvoice_core::{
     FishAudioClient, LlmClient, NovelAnnotator, SegmentOptions, segment_chapter,
 };
 use novelvoice_domain::{
-    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, WorkflowMode,
+    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, WorkflowMode, utc_now_iso,
 };
 use novelvoice_infra::ResourceCatalog;
 use novelvoice_storage::{ClipCache, ProjectRepository};
@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 
 use crate::control::TaskControlGate;
 use crate::scheduler::{SynthesisScheduler, SynthesisSummary};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChapterStageProgress {
     pub chapter_id: String,
     pub chapter_index: i32,
@@ -33,10 +34,26 @@ pub struct ChapterStageProgress {
     pub detail: String,
     pub control_state: String,
     pub inflight_count: usize,
+    // 双轨监控：LLM 批注 + Fish 语音 + 母带导出
+    pub llm_done: usize,
+    pub llm_total: usize,
+    pub llm_status: String, // pending | running | paused | done | skipped | cancelled | failed
+    pub llm_tokens: i64,
+    pub synth_done: usize,
+    pub synth_total: usize,
+    pub synth_status: String,
+    pub fish_chars: i64,
+    pub export_status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineProgressSnapshot {
+    pub queue_id: String,
+    pub book_id: String,
+    pub book_title: String,
+    pub label: String,
+    pub created_at: String,
+    pub is_running: bool,
     pub total_chapters: usize,
     pub workflow_mode: String,
     pub role_extract_status: String,
@@ -51,6 +68,19 @@ pub struct PipelineProgressSnapshot {
     pub failed_chapters: usize,
     pub cancelled_chapters: usize,
     pub review_waiting_chapters: usize,
+    // 队列级 LLM 与 Fish 实时进度与统计
+    pub llm_chunks_done: usize,
+    pub llm_chunks_total: usize,
+    pub llm_inflight: usize,
+    pub llm_prompt_tokens: i64,
+    pub llm_cached_tokens: i64,
+    pub llm_completion_tokens: i64,
+    pub llm_total_tokens: i64,
+    pub synth_clips_done: usize,
+    pub synth_clips_total: usize,
+    pub fish_inflight: usize,
+    pub fish_chars: i64,
+    pub fish_utf8_bytes: i64,
     pub overall_percent: u32,
     pub summary_text: String,
     pub queue_state: String,
@@ -67,10 +97,73 @@ pub struct ChapterRunOutcome {
     pub synthesis: Option<SynthesisSummary>,
 }
 
+#[derive(Debug, Clone)]
+pub struct QueueRunMeta {
+    pub queue_id: String,
+    pub label: String,
+    pub created_at: String,
+}
+
+impl Default for QueueRunMeta {
+    fn default() -> Self {
+        Self {
+            queue_id: String::new(),
+            label: String::new(),
+            created_at: utc_now_iso(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ChapterRuntimeTrack {
+    stage: String,
+    progress_done: usize,
+    progress_total: usize,
+    detail: String,
+    llm_done: usize,
+    llm_total: usize,
+    llm_status: String,
+    llm_tokens: i64,
+    synth_done: usize,
+    synth_total: usize,
+    synth_status: String,
+    fish_chars: i64,
+    export_status: String,
+}
+
+impl Default for ChapterRuntimeTrack {
+    fn default() -> Self {
+        Self {
+            stage: "queued".to_string(),
+            progress_done: 0,
+            progress_total: 1,
+            detail: "等待调度".to_string(),
+            llm_done: 0,
+            llm_total: 0,
+            llm_status: "pending".to_string(),
+            llm_tokens: 0,
+            synth_done: 0,
+            synth_total: 0,
+            synth_status: "pending".to_string(),
+            fish_chars: 0,
+            export_status: "pending".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct QueueUsageTotals {
+    llm_prompt_tokens: i64,
+    llm_cached_tokens: i64,
+    llm_completion_tokens: i64,
+    fish_chars: i64,
+    fish_utf8_bytes: i64,
+}
+
 fn stage_label(stage: &str) -> &'static str {
     match stage {
         "queued" => "排队中",
-        "annotating" => "并发批注中",
+        "annotating" => "LLM 批注中",
         "annotated" => "待人工审校",
         "waiting_synth" => "等待语音生成",
         "synthesizing" => "语音生成中",
@@ -84,6 +177,11 @@ fn stage_label(stage: &str) -> &'static str {
         "failed" => "执行失败",
         _ => "处理中",
     }
+}
+
+fn is_terminal_stage(stage: &str, workflow_mode: &str) -> bool {
+    matches!(stage, "done" | "failed" | "cancelled")
+        || (workflow_mode == "review" && stage == "annotated")
 }
 
 pub type SnapshotHook = Arc<dyn Fn(PipelineProgressSnapshot) + Send + Sync>;
@@ -131,6 +229,7 @@ impl PipelineOrchestrator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_chapters(
         self: Arc<Self>,
         book: Book,
@@ -139,6 +238,7 @@ impl PipelineOrchestrator {
         force_reannotate: bool,
         bypass_cache: bool,
         control_gate: Arc<TaskControlGate>,
+        queue_meta: QueueRunMeta,
         on_snapshot: Option<SnapshotHook>,
     ) -> Result<Vec<ChapterRunOutcome>, String> {
         let mut chapters = Vec::new();
@@ -151,33 +251,45 @@ impl PipelineOrchestrator {
             return Ok(Vec::new());
         }
 
-        let stages: Arc<Mutex<HashMap<String, (String, usize, usize, String)>>> = Arc::new(
-            Mutex::new(
-                chapters
-                    .iter()
-                    .map(|c| (c.id.clone(), ("queued".to_string(), 0, 1, "等待调度".to_string())))
-                    .collect(),
-            ),
-        );
+        let tracks: Arc<Mutex<HashMap<String, ChapterRuntimeTrack>>> = Arc::new(Mutex::new(
+            chapters
+                .iter()
+                .map(|c| (c.id.clone(), ChapterRuntimeTrack::default()))
+                .collect(),
+        ));
+        let usage_totals: Arc<Mutex<QueueUsageTotals>> =
+            Arc::new(Mutex::new(QueueUsageTotals::default()));
         let role_state: Arc<Mutex<(String, String)>> = Arc::new(Mutex::new((
             "skipped".to_string(),
             "已有角色表，直接开始".to_string(),
         )));
+        let finished_flag = Arc::new(AtomicBool::new(false));
 
         let emit_snapshot = {
             let chapters_meta: Vec<(String, i32, String)> = chapters
                 .iter()
                 .map(|c| (c.id.clone(), c.chapter_index, c.title.clone()))
                 .collect();
-            let stages = Arc::clone(&stages);
+            let tracks = Arc::clone(&tracks);
+            let usage_totals = Arc::clone(&usage_totals);
             let role_state = Arc::clone(&role_state);
             let gate = Arc::clone(&control_gate);
+            let finished_flag = Arc::clone(&finished_flag);
             let wf = workflow_mode.as_str().to_string();
             let hook = on_snapshot.clone();
+            let q_id = queue_meta.queue_id.clone();
+            let q_label = queue_meta.label.clone();
+            let q_created = queue_meta.created_at.clone();
+            let b_id = book.id.clone();
+            let b_title = book.title.clone();
+
             Arc::new(move || {
                 let Some(cb) = &hook else { return };
-                let st_map = stages.lock();
+                let tr_map = tracks.lock();
+                let u = usage_totals.lock().clone();
                 let (re_st, re_det) = role_state.lock().clone();
+                let is_finished = finished_flag.load(Ordering::SeqCst);
+
                 let mut ch_rows = Vec::with_capacity(chapters_meta.len());
                 let mut done = 0usize;
                 let mut failed = 0usize;
@@ -186,24 +298,75 @@ impl PipelineOrchestrator {
                 let mut annot_done = 0usize;
                 let mut synth_done = 0usize;
                 let mut export_done = 0usize;
+                let mut llm_chunks_done = 0usize;
+                let mut llm_chunks_total = 0usize;
+                let mut synth_clips_done = 0usize;
+                let mut synth_clips_total = 0usize;
                 let mut score_sum = 0.0f64;
 
                 for (cid, idx, title) in &chapters_meta {
-                    let (st, pd, pt, det) = st_map
-                        .get(cid)
-                        .cloned()
-                        .unwrap_or_else(|| ("queued".into(), 0, 1, String::new()));
-                    let weight = match st.as_str() {
+                    let t = tr_map.get(cid).cloned().unwrap_or_default();
+                    let ctrl = gate.chapter_control_state(cid);
+                    let terminal = is_terminal_stage(&t.stage, &wf);
+
+                    // 关键修复：门控状态为暂停/中止且章节尚未进入终态时，始终以门控状态为权威展示，
+                    // 彻底杜绝在途请求完成回调把“已暂停/已中止”覆盖回“生成中”。
+                    let eff_stage = if !terminal
+                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                    {
+                        ctrl.to_string()
+                    } else {
+                        t.stage.clone()
+                    };
+
+                    let eff_llm_status = if !terminal
+                        && t.llm_status == "running"
+                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                    {
+                        if ctrl == "pausing" || ctrl == "paused" {
+                            "paused".to_string()
+                        } else {
+                            "cancelled".to_string()
+                        }
+                    } else {
+                        t.llm_status.clone()
+                    };
+
+                    let eff_synth_status = if !terminal
+                        && t.synth_status == "running"
+                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                    {
+                        if ctrl == "pausing" || ctrl == "paused" {
+                            "paused".to_string()
+                        } else {
+                            "cancelled".to_string()
+                        }
+                    } else {
+                        t.synth_status.clone()
+                    };
+
+                    if matches!(t.llm_status.as_str(), "done" | "skipped") {
+                        annot_done += 1;
+                    }
+                    if matches!(t.synth_status.as_str(), "done" | "skipped") {
+                        synth_done += 1;
+                    }
+                    if t.export_status == "done" {
+                        export_done += 1;
+                    }
+
+                    llm_chunks_done += t.llm_done;
+                    llm_chunks_total += t.llm_total;
+                    synth_clips_done += t.synth_done;
+                    synth_clips_total += t.synth_total;
+
+                    let weight = match t.stage.as_str() {
                         "done" => {
                             done += 1;
-                            annot_done += 1;
-                            synth_done += 1;
-                            export_done += 1;
                             1.0
                         }
                         "annotated" => {
                             review_waiting += 1;
-                            annot_done += 1;
                             if wf == "review" { 1.0 } else { 0.35 }
                         }
                         "failed" => {
@@ -214,47 +377,80 @@ impl PipelineOrchestrator {
                             cancelled += 1;
                             0.0
                         }
-                        "exporting" => {
-                            annot_done += 1;
-                            synth_done += 1;
-                            0.9
+                        "exporting" | "waiting_export" => 0.9,
+                        "synthesizing" | "waiting_synth" => {
+                            0.35 + 0.5 * (t.synth_done as f64 / t.synth_total.max(1) as f64)
                         }
-                        "synthesizing" => {
-                            annot_done += 1;
-                            0.35 + 0.5 * (pd as f64 / pt.max(1) as f64)
+                        "annotating" => {
+                            0.35 * (t.llm_done as f64 / t.llm_total.max(1) as f64)
                         }
-                        "annotating" => 0.35 * (pd as f64 / pt.max(1) as f64),
                         _ => 0.0,
                     };
                     score_sum += weight;
+
                     ch_rows.push(ChapterStageProgress {
                         chapter_id: cid.clone(),
                         chapter_index: *idx,
                         title: title.clone(),
-                        stage_label: stage_label(&st).to_string(),
-                        stage: st,
-                        progress_done: pd,
-                        progress_total: pt,
-                        detail: det,
-                        control_state: gate.chapter_control_state(cid).to_string(),
+                        stage_label: stage_label(&eff_stage).to_string(),
+                        stage: eff_stage,
+                        progress_done: t.progress_done,
+                        progress_total: t.progress_total,
+                        detail: t.detail,
+                        control_state: ctrl.to_string(),
                         inflight_count: gate.chapter_inflight(cid),
+                        llm_done: t.llm_done,
+                        llm_total: t.llm_total,
+                        llm_status: eff_llm_status,
+                        llm_tokens: t.llm_tokens,
+                        synth_done: t.synth_done,
+                        synth_total: t.synth_total,
+                        synth_status: eff_synth_status,
+                        fish_chars: t.fish_chars,
+                        export_status: t.export_status,
                     });
                 }
 
                 let total = chapters_meta.len().max(1);
                 let overall = ((score_sum / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
-                let all_terminal = done + failed + cancelled + if wf == "review" { review_waiting } else { 0 } >= chapters_meta.len();
+                let all_terminal = done
+                    + failed
+                    + cancelled
+                    + if wf == "review" { review_waiting } else { 0 }
+                    >= chapters_meta.len();
                 let mut q_state = gate.queue_control_state().to_string();
-                if all_terminal && q_state == "running" {
+                if is_finished {
+                    if gate.is_global_cancelled() || (cancelled > 0 && done == 0 && failed == 0) {
+                        q_state = "cancelled".to_string();
+                    } else {
+                        q_state = "done".to_string();
+                    }
+                } else if all_terminal && q_state == "running" {
                     q_state = "done".to_string();
                 }
+
                 let pause_reason = gate.pause_reason();
-                let summary_text = if (q_state == "paused" || q_state == "pausing") && !pause_reason.is_empty() {
+                let summary_text = if (q_state == "paused" || q_state == "pausing")
+                    && !pause_reason.is_empty()
+                {
                     pause_reason
+                } else if q_state == "cancelling" {
+                    format!("正在中止队列（剩余 {} 个在途请求）...", gate.global_inflight())
+                } else if q_state == "cancelled" {
+                    format!("队列已中止 · 已完成 {done}/{total} · 已中止 {cancelled}")
                 } else {
-                    format!("总进度 {overall}% · 完成 {done}/{total} · 失败 {failed}")
+                    format!(
+                        "总进度 {overall}% · 完成 {done}/{total} · LLM块 {llm_chunks_done}/{llm_chunks_total} · 语音 {synth_clips_done}/{synth_clips_total}"
+                    )
                 };
+
                 cb(PipelineProgressSnapshot {
+                    queue_id: q_id.clone(),
+                    book_id: b_id.clone(),
+                    book_title: b_title.clone(),
+                    label: q_label.clone(),
+                    created_at: q_created.clone(),
+                    is_running: !is_finished,
                     total_chapters: chapters_meta.len(),
                     workflow_mode: wf.clone(),
                     role_extract_status: re_st,
@@ -269,6 +465,18 @@ impl PipelineOrchestrator {
                     failed_chapters: failed,
                     cancelled_chapters: cancelled,
                     review_waiting_chapters: review_waiting,
+                    llm_chunks_done,
+                    llm_chunks_total,
+                    llm_inflight: gate.llm_inflight(),
+                    llm_prompt_tokens: u.llm_prompt_tokens,
+                    llm_cached_tokens: u.llm_cached_tokens,
+                    llm_completion_tokens: u.llm_completion_tokens,
+                    llm_total_tokens: u.llm_prompt_tokens + u.llm_completion_tokens,
+                    synth_clips_done,
+                    synth_clips_total,
+                    fish_inflight: gate.fish_inflight(),
+                    fish_chars: u.fish_chars,
+                    fish_utf8_bytes: u.fish_utf8_bytes,
                     overall_percent: overall,
                     summary_text,
                     queue_state: q_state,
@@ -281,10 +489,10 @@ impl PipelineOrchestrator {
         control_gate.set_on_change(Arc::clone(&emit_snapshot) as Arc<dyn Fn() + Send + Sync>);
         emit_snapshot();
 
-        // 0. 角色圣经准备（按需）
+        // 0. 角色圣经准备（按需，受队列门控约束）
         let existing_chars = self.repo.list_characters().map_err(|e| e.to_string())?;
         let has_non_special = existing_chars.iter().any(|c| !c.is_special);
-        if !has_non_special {
+        if !has_non_special && !control_gate.is_global_cancelled() {
             if let Some(llm) = &self.llm_client {
                 *role_state.lock() = ("running".into(), "正在抽取核心出场角色...".into());
                 emit_snapshot();
@@ -292,7 +500,13 @@ impl PipelineOrchestrator {
                     NovelAnnotator::new(self.catalog.clone(), self.config.annotation.clone());
                 let sample: Vec<Chapter> = chapters.iter().take(3).cloned().collect();
                 match annotator
-                    .extract_characters(&sample, &existing_chars, llm, 12000)
+                    .extract_characters(
+                        &sample,
+                        &existing_chars,
+                        llm,
+                        12000,
+                        Some(Arc::clone(&control_gate)),
+                    )
                     .await
                 {
                     Ok((new_chars, logs)) => {
@@ -301,6 +515,10 @@ impl PipelineOrchestrator {
                         }
                         for l in &logs {
                             let _ = self.repo.add_usage_log(l);
+                            let mut u = usage_totals.lock();
+                            u.llm_prompt_tokens += l.input_units;
+                            u.llm_cached_tokens += l.cached_units;
+                            u.llm_completion_tokens += l.output_units;
                         }
                         *role_state.lock() = (
                             "done".into(),
@@ -308,7 +526,12 @@ impl PipelineOrchestrator {
                         );
                     }
                     Err(e) => {
-                        *role_state.lock() = ("failed".into(), format!("角色抽取跳过：{e}"));
+                        let status = if control_gate.is_global_cancelled() {
+                            "cancelled"
+                        } else {
+                            "failed"
+                        };
+                        *role_state.lock() = (status.into(), format!("角色抽取跳过：{e}"));
                     }
                 }
                 emit_snapshot();
@@ -341,7 +564,8 @@ impl PipelineOrchestrator {
             let orch = Arc::clone(&self);
             let book_c = book.clone();
             let gate = Arc::clone(&control_gate);
-            let st_map = Arc::clone(&stages);
+            let tr_map = Arc::clone(&tracks);
+            let u_tot = Arc::clone(&usage_totals);
             let emit = Arc::clone(&emit_snapshot);
             let llm_s = Arc::clone(&llm_sem);
             let synth_s = synth_scheduler.clone();
@@ -349,20 +573,45 @@ impl PipelineOrchestrator {
             let exp_sem = Arc::clone(&export_sem);
 
             handles.push(tokio::spawn(async move {
-                let set_stage = |stage: &str, pd: usize, pt: usize, det: String| {
-                    st_map.lock().insert(ch.id.clone(), (stage.to_string(), pd, pt, det));
+                let update_track = |f: &dyn Fn(&mut ChapterRuntimeTrack)| {
+                    if let Some(t) = tr_map.lock().get_mut(&ch.id) {
+                        f(t);
+                    }
                     emit();
                 };
 
-                if !gate.wait_if_paused(&ch.id).await {
-                    set_stage("cancelled", 0, 1, "已中止".into());
-                    return ChapterRunOutcome {
-                        chapter_id: ch.id,
+                let mark_cancelled = || {
+                    let _ = orch.repo.update_chapter_status(
+                        &ch.id,
+                        ChapterStatus::Paused,
+                        Some("任务已中止"),
+                        None,
+                        None,
+                    );
+                    update_track(&|t| {
+                        t.stage = "cancelled".to_string();
+                        t.detail = "已中止（已缓存进度已保留）".to_string();
+                        if t.llm_status == "running" {
+                            t.llm_status = "cancelled".to_string();
+                        }
+                        if t.synth_status == "running" {
+                            t.synth_status = "cancelled".to_string();
+                        }
+                        if t.export_status == "running" {
+                            t.export_status = "cancelled".to_string();
+                        }
+                    });
+                    ChapterRunOutcome {
+                        chapter_id: ch.id.clone(),
                         status: ChapterStatus::Paused,
                         export_path: String::new(),
                         message: "任务已中止".into(),
                         synthesis: None,
-                    };
+                    }
+                };
+
+                if !gate.wait_if_paused(&ch.id).await {
+                    return mark_cancelled();
                 }
 
                 // ---------- 阶段 1：切分 & LLM 批注 ----------
@@ -373,7 +622,11 @@ impl PipelineOrchestrator {
 
                 if needs_annot {
                     let Some(llm) = orch.llm_client.clone() else {
-                        set_stage("failed", 0, 1, "未配置 LLM 客户端".into());
+                        update_track(&|t| {
+                            t.stage = "failed".to_string();
+                            t.llm_status = "failed".to_string();
+                            t.detail = "未配置 LLM 客户端".to_string();
+                        });
                         return ChapterRunOutcome {
                             chapter_id: ch.id,
                             status: ChapterStatus::Failed,
@@ -382,7 +635,11 @@ impl PipelineOrchestrator {
                             synthesis: None,
                         };
                     };
-                    set_stage("annotating", 0, 1, "切分与并发批注中...".into());
+                    update_track(&|t| {
+                        t.stage = "annotating".to_string();
+                        t.llm_status = "running".to_string();
+                        t.detail = "切分与并发批注中...".to_string();
+                    });
                     let _ = orch.repo.update_chapter_status(
                         &ch.id,
                         ChapterStatus::Annotating,
@@ -414,16 +671,52 @@ impl PipelineOrchestrator {
                         orch.catalog.clone(),
                         orch.config.annotation.clone(),
                     );
+
+                    let tr_for_llm = Arc::clone(&tr_map);
+                    let u_for_llm = Arc::clone(&u_tot);
+                    let emit_for_llm = Arc::clone(&emit);
+                    let cid_for_llm = ch.id.clone();
+
                     match annotator
-                        .annotate_chapter(&ch, &pre_segs, &chars, llm, "", "", true, llm_s)
+                        .annotate_chapter(
+                            &ch,
+                            &pre_segs,
+                            &chars,
+                            llm,
+                            "",
+                            "",
+                            true,
+                            llm_s,
+                            Some(Arc::clone(&gate)),
+                            Some(Arc::new(move |done, total, p_tok, c_tok, out_tok| {
+                                {
+                                    let mut u = u_for_llm.lock();
+                                    u.llm_prompt_tokens += p_tok;
+                                    u.llm_cached_tokens += c_tok;
+                                    u.llm_completion_tokens += out_tok;
+                                }
+                                if let Some(t) = tr_for_llm.lock().get_mut(&cid_for_llm) {
+                                    t.llm_done = done;
+                                    t.llm_total = total;
+                                    t.llm_tokens += p_tok + out_tok;
+                                    t.progress_done = done;
+                                    t.progress_total = total.max(1);
+                                    t.detail = format!("LLM 批注 {done}/{total} 块");
+                                }
+                                emit_for_llm();
+                            })),
+                        )
                         .await
                     {
                         Ok(res) => {
-                            for nc in &res.new_characters {
-                                let _ = orch.repo.upsert_character(nc, false);
-                            }
                             for ul in &res.usage_logs {
                                 let _ = orch.repo.add_usage_log(ul);
+                            }
+                            if res.cancelled || gate.is_cancelled(&ch.id) {
+                                return mark_cancelled();
+                            }
+                            for nc in &res.new_characters {
+                                let _ = orch.repo.upsert_character(nc, false);
                             }
                             let _ = orch.repo.replace_chapter_segments(&ch.id, &res.segments);
                             let _ = orch.repo.update_chapter_status(
@@ -433,9 +726,19 @@ impl PipelineOrchestrator {
                                 Some(&res.summary),
                                 None,
                             );
+                            update_track(&|t| {
+                                t.llm_status = "done".to_string();
+                                if t.llm_total == 0 {
+                                    t.llm_total = 1;
+                                }
+                                t.llm_done = t.llm_total;
+                            });
                             segments = res.segments;
                         }
                         Err(e) => {
+                            if gate.is_cancelled(&ch.id) {
+                                return mark_cancelled();
+                            }
                             let msg = e.to_string();
                             let _ = orch.repo.update_chapter_status(
                                 &ch.id,
@@ -444,7 +747,11 @@ impl PipelineOrchestrator {
                                 None,
                                 None,
                             );
-                            set_stage("failed", 0, 1, msg.clone());
+                            update_track(&|t| {
+                                t.stage = "failed".to_string();
+                                t.llm_status = "failed".to_string();
+                                t.detail = msg.clone();
+                            });
                             return ChapterRunOutcome {
                                 chapter_id: ch.id,
                                 status: ChapterStatus::Failed,
@@ -454,10 +761,30 @@ impl PipelineOrchestrator {
                             };
                         }
                     }
+                } else {
+                    update_track(&|t| {
+                        t.llm_status = "skipped".to_string();
+                        t.llm_done = 1;
+                        t.llm_total = 1;
+                    });
                 }
 
-                if workflow_mode == WorkflowMode::Review && !matches!(ch.status, ChapterStatus::Reviewed) {
-                    set_stage("annotated", 1, 1, "已批注，等待人工审校".into());
+                // 阶段 1 → 2 边界门控检查
+                if !gate.wait_if_paused(&ch.id).await {
+                    return mark_cancelled();
+                }
+
+                if workflow_mode == WorkflowMode::Review
+                    && !matches!(ch.status, ChapterStatus::Reviewed)
+                {
+                    update_track(&|t| {
+                        t.stage = "annotated".to_string();
+                        t.progress_done = 1;
+                        t.progress_total = 1;
+                        t.synth_status = "skipped".to_string();
+                        t.export_status = "skipped".to_string();
+                        t.detail = "已批注，等待人工审校".to_string();
+                    });
                     return ChapterRunOutcome {
                         chapter_id: ch.id,
                         status: ChapterStatus::Annotated,
@@ -469,7 +796,11 @@ impl PipelineOrchestrator {
 
                 // ---------- 阶段 2：Fish Audio 语音合成 ----------
                 let (Some(sched), Some(lim)) = (synth_s, fish_lim) else {
-                    set_stage("failed", 0, 1, "未配置 Fish Audio 客户端".into());
+                    update_track(&|t| {
+                        t.stage = "failed".to_string();
+                        t.synth_status = "failed".to_string();
+                        t.detail = "未配置 Fish Audio 客户端".to_string();
+                    });
                     return ChapterRunOutcome {
                         chapter_id: ch.id,
                         status: ChapterStatus::Failed,
@@ -479,7 +810,13 @@ impl PipelineOrchestrator {
                     };
                 };
 
-                set_stage("synthesizing", 0, segments.len().max(1), "正在合成语音...".into());
+                update_track(&|t| {
+                    t.stage = "synthesizing".to_string();
+                    t.synth_status = "running".to_string();
+                    t.progress_done = 0;
+                    t.progress_total = segments.len().max(1);
+                    t.detail = "正在准备语音片段...".to_string();
+                });
                 let _ = orch.repo.update_chapter_status(
                     &ch.id,
                     ChapterStatus::Synthesizing,
@@ -488,9 +825,11 @@ impl PipelineOrchestrator {
                     None,
                 );
 
-                let st_for_cb = Arc::clone(&st_map);
+                let tr_for_cb = Arc::clone(&tr_map);
+                let u_for_cb = Arc::clone(&u_tot);
                 let emit_for_cb = Arc::clone(&emit);
                 let cid_for_cb = ch.id.clone();
+
                 let synth_res = sched
                     .synthesize_chapter(
                         &book_c,
@@ -499,16 +838,21 @@ impl PipelineOrchestrator {
                         lim,
                         Arc::clone(&gate),
                         bypass_cache,
-                        Some(Arc::new(move |done, total| {
-                            st_for_cb.lock().insert(
-                                cid_for_cb.clone(),
-                                (
-                                    "synthesizing".into(),
-                                    done,
-                                    total.max(1),
-                                    format!("语音片段 {done}/{total}"),
-                                ),
-                            );
+                        Some(Arc::new(move |done, total, delta_chars, delta_bytes| {
+                            {
+                                let mut u = u_for_cb.lock();
+                                u.fish_chars += delta_chars;
+                                u.fish_utf8_bytes += delta_bytes;
+                            }
+                            // 仅更新进度数字与字符数，不覆盖 stage，确保门控状态不被在途回调冲掉
+                            if let Some(t) = tr_for_cb.lock().get_mut(&cid_for_cb) {
+                                t.synth_done = done;
+                                t.synth_total = total;
+                                t.fish_chars += delta_chars;
+                                t.progress_done = done;
+                                t.progress_total = total.max(1);
+                                t.detail = format!("语音片段 {done}/{total}");
+                            }
                             emit_for_cb();
                         })),
                     )
@@ -517,6 +861,9 @@ impl PipelineOrchestrator {
                 let synth_sum = match synth_res {
                     Ok(s) => s,
                     Err(e) => {
+                        if gate.is_cancelled(&ch.id) {
+                            return mark_cancelled();
+                        }
                         let _ = orch.repo.update_chapter_status(
                             &ch.id,
                             ChapterStatus::Failed,
@@ -524,7 +871,11 @@ impl PipelineOrchestrator {
                             None,
                             None,
                         );
-                        set_stage("failed", 0, 1, e.clone());
+                        update_track(&|t| {
+                            t.stage = "failed".to_string();
+                            t.synth_status = "failed".to_string();
+                            t.detail = e.clone();
+                        });
                         return ChapterRunOutcome {
                             chapter_id: ch.id,
                             status: ChapterStatus::Failed,
@@ -535,8 +886,15 @@ impl PipelineOrchestrator {
                     }
                 };
 
+                if gate.is_cancelled(&ch.id) || synth_sum.halted_kind == "cancelled" {
+                    return mark_cancelled();
+                }
+
                 if !synth_sum.halted_kind.is_empty() || synth_sum.failed_clips > 0 {
-                    let st = if matches!(synth_sum.halted_kind.as_str(), "auth" | "insufficient_balance" | "cancelled" | "paused") {
+                    let st = if matches!(
+                        synth_sum.halted_kind.as_str(),
+                        "auth" | "insufficient_balance" | "paused"
+                    ) {
                         ChapterStatus::Paused
                     } else {
                         ChapterStatus::Failed
@@ -546,8 +904,19 @@ impl PipelineOrchestrator {
                     } else {
                         format!("{} 个片段合成失败", synth_sum.failed_clips)
                     };
-                    let _ = orch.repo.update_chapter_status(&ch.id, st, Some(&msg), None, None);
-                    set_stage(if st == ChapterStatus::Paused { "paused" } else { "failed" }, synth_sum.done_clips, synth_sum.total_clips.max(1), msg.clone());
+                    let _ = orch
+                        .repo
+                        .update_chapter_status(&ch.id, st, Some(&msg), None, None);
+                    let st_str = if st == ChapterStatus::Paused {
+                        "paused"
+                    } else {
+                        "failed"
+                    };
+                    update_track(&|t| {
+                        t.stage = st_str.to_string();
+                        t.synth_status = st_str.to_string();
+                        t.detail = msg.clone();
+                    });
                     return ChapterRunOutcome {
                         chapter_id: ch.id,
                         status: st,
@@ -557,10 +926,42 @@ impl PipelineOrchestrator {
                     };
                 }
 
+                update_track(&|t| {
+                    t.synth_status = "done".to_string();
+                    if t.synth_total == 0 {
+                        t.synth_total = synth_sum.total_clips.max(1);
+                    }
+                    t.synth_done = t.synth_total;
+                });
+
+                // 阶段 2 → 3 边界门控检查
+                if !gate.wait_if_paused(&ch.id).await {
+                    return mark_cancelled();
+                }
+
                 // ---------- 阶段 3：纯 Rust 多核广播级母带混音与导出 ----------
-                set_stage("waiting_export", 0, 1, "等待音频引擎...".into());
-                let _permit = exp_sem.acquire().await.expect("export sem closed");
-                set_stage("exporting", 0, 1, "纯 Rust 浮点母带混音导出中...".into());
+                update_track(&|t| {
+                    t.stage = "waiting_export".to_string();
+                    t.export_status = "pending".to_string();
+                    t.detail = "等待音频母带引擎...".to_string();
+                });
+                let permit = tokio::select! {
+                    _ = gate.wait_cancelled(&ch.id) => None,
+                    p = exp_sem.acquire() => Some(p.expect("export sem closed")),
+                };
+                let Some(_permit) = permit else {
+                    return mark_cancelled();
+                };
+                if !gate.wait_if_paused(&ch.id).await {
+                    drop(_permit);
+                    return mark_cancelled();
+                }
+
+                update_track(&|t| {
+                    t.stage = "exporting".to_string();
+                    t.export_status = "running".to_string();
+                    t.detail = "纯 Rust 浮点母带混音导出中...".to_string();
+                });
                 let _ = orch.repo.update_chapter_status(
                     &ch.id,
                     ChapterStatus::Exporting,
@@ -624,15 +1025,16 @@ impl PipelineOrchestrator {
                             None,
                             Some(&p_str),
                         );
-                        set_stage(
-                            "done",
-                            1,
-                            1,
-                            format!(
+                        update_track(&|t| {
+                            t.stage = "done".to_string();
+                            t.export_status = "done".to_string();
+                            t.progress_done = 1;
+                            t.progress_total = 1;
+                            t.detail = format!(
                                 "完成 · {:.1}s · {:.1} LUFS",
                                 ares.duration_sec, ares.integrated_lufs
-                            ),
-                        );
+                            );
+                        });
                         ChapterRunOutcome {
                             chapter_id: ch.id,
                             status: ChapterStatus::Done,
@@ -649,7 +1051,11 @@ impl PipelineOrchestrator {
                             None,
                             None,
                         );
-                        set_stage("failed", 0, 1, err.clone());
+                        update_track(&|t| {
+                            t.stage = "failed".to_string();
+                            t.export_status = "failed".to_string();
+                            t.detail = err.clone();
+                        });
                         ChapterRunOutcome {
                             chapter_id: ch.id,
                             status: ChapterStatus::Failed,
@@ -668,6 +1074,7 @@ impl PipelineOrchestrator {
                 outcomes.push(out);
             }
         }
+        finished_flag.store(true, Ordering::SeqCst);
         emit_snapshot();
         Ok(outcomes)
     }

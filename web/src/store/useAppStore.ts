@@ -9,6 +9,7 @@ import type {
   PipelineProgressSnapshot,
   ProjectDetail,
   ProjectSummary,
+  QueueFinishedEvent,
   ResolvedProxy,
   UpdateInfo,
   VoiceBookmark,
@@ -60,10 +61,10 @@ interface AppStoreState {
   voiceBookmarks: VoiceBookmark[];
   proxyRoutes: [ResolvedProxy, ResolvedProxy] | null;
 
-  pipelineSnapshot: PipelineProgressSnapshot | null;
+  queues: PipelineProgressSnapshot[];
+  activeQueueId: string | null;
   llmTraces: LlmRequestEvent[];
   fishTraces: FishRequestEvent[];
-  pipelineRunning: boolean;
 
   playlist: PlaylistItem[];
   currentTrackIndex: number;
@@ -93,11 +94,13 @@ interface AppStoreState {
   setBgmTracks: (tracks: BgmTrack[]) => void;
   setVoiceBookmarks: (bookmarks: VoiceBookmark[]) => void;
 
-  setPipelineSnapshot: (snap: PipelineProgressSnapshot | null) => void;
+  upsertQueueSnapshot: (snap: PipelineProgressSnapshot) => void;
+  setActiveQueueId: (queueId: string | null) => void;
+  removeQueue: (queueId: string) => Promise<void>;
+  handleQueueFinished: (ev: QueueFinishedEvent) => Promise<void>;
   pushLlmTrace: (ev: LlmRequestEvent) => void;
   pushFishTrace: (ev: FishRequestEvent) => void;
-  clearTraces: (target: "llm" | "fish" | "all") => Promise<void>;
-  setPipelineRunning: (running: boolean) => void;
+  clearTraces: (target: "llm" | "fish" | "all", queueId?: string | null) => Promise<void>;
 
   playSingle: (item: PlaylistItem) => void;
   playPlaylist: (items: PlaylistItem[], startIndex?: number) => void;
@@ -139,10 +142,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   voiceBookmarks: [],
   proxyRoutes: null,
 
-  pipelineSnapshot: null,
+  queues: [],
+  activeQueueId: null,
   llmTraces: [],
   fishTraces: [],
-  pipelineRunning: false,
 
   playlist: [],
   currentTrackIndex: -1,
@@ -184,10 +187,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const info = await api.getBootstrapInfo();
       applyThemeToDom(info.config.theme);
       const routes = await api.inspectProxyRoutes().catch(() => null);
-      const [snap, traces, fishTraces] = await api
+      const [queues, traces, fishTraces] = await api
         .getPipelineState()
-        .catch((): [PipelineProgressSnapshot | null, LlmRequestEvent[], FishRequestEvent[]] => [
-          null,
+        .catch((): [PipelineProgressSnapshot[], LlmRequestEvent[], FishRequestEvent[]] => [
+          [],
           [],
           [],
         ]);
@@ -199,7 +202,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         bgmTracks: info.bgm_tracks,
         voiceBookmarks: info.voice_bookmarks,
         proxyRoutes: routes,
-        pipelineSnapshot: snap,
+        queues,
+        activeQueueId: queues[0]?.queue_id ?? null,
         llmTraces: traces,
         fishTraces,
         loading: false,
@@ -298,33 +302,98 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setBgmTracks: (bgmTracks) => set({ bgmTracks }),
   setVoiceBookmarks: (voiceBookmarks) => set({ voiceBookmarks }),
 
-  setPipelineSnapshot: (pipelineSnapshot) => set({ pipelineSnapshot }),
+  upsertQueueSnapshot: (snap) =>
+    set((s) => {
+      const idx = s.queues.findIndex((q) => q.queue_id === snap.queue_id);
+      const next =
+        idx >= 0
+          ? s.queues.map((q, i) => (i === idx ? snap : q))
+          : [snap, ...s.queues];
+      return {
+        queues: next,
+        activeQueueId: s.activeQueueId ?? snap.queue_id,
+      };
+    }),
+  setActiveQueueId: (activeQueueId) => set({ activeQueueId }),
+  removeQueue: async (queueId) => {
+    if (isTauriRuntime()) {
+      await api.removeQueue(queueId);
+    }
+    set((s) => {
+      const next = s.queues.filter((q) => q.queue_id !== queueId);
+      const nextActive =
+        s.activeQueueId === queueId ? (next[0]?.queue_id ?? null) : s.activeQueueId;
+      return {
+        queues: next,
+        activeQueueId: nextActive,
+        llmTraces: s.llmTraces.filter((ev) => ev.queue_id !== queueId),
+        fishTraces: s.fishTraces.filter((ev) => ev.queue_id !== queueId),
+      };
+    });
+  },
+  handleQueueFinished: async (ev) => {
+    await get().refreshProjects();
+    if (get().activeProject?.book.id === ev.book_id) {
+      await get().openProject(ev.book_id);
+    }
+    if (ev.error) {
+      get().notify("error", `《${ev.book_title}》${ev.label} 执行异常：${ev.error}`);
+    } else if (ev.cancelled_chapters > 0 && ev.done_chapters === 0 && ev.review_waiting_chapters === 0) {
+      get().notify("info", `《${ev.book_title}》${ev.label} 已中止（已缓存进度均已保留）`);
+    } else if (ev.failed_chapters > 0) {
+      get().notify(
+        "warning",
+        `《${ev.book_title}》${ev.label} 结束：完成 ${ev.done_chapters} 章，失败 ${ev.failed_chapters} 章`
+      );
+    } else {
+      get().notify(
+        "success",
+        `《${ev.book_title}》${ev.label} 已完成（完成 ${ev.done_chapters + ev.review_waiting_chapters} 章）`
+      );
+    }
+  },
   pushLlmTrace: (ev) =>
     set((s) => {
       const next = [
-        ...s.llmTraces.filter((x) => x.request_id !== ev.request_id || x.attempt !== ev.attempt),
+        ...s.llmTraces.filter(
+          (x) =>
+            x.queue_id !== ev.queue_id ||
+            x.request_id !== ev.request_id ||
+            x.attempt !== ev.attempt
+        ),
         ev,
       ];
-      return { llmTraces: next.slice(-150) };
+      return { llmTraces: next.slice(-400) };
     }),
   pushFishTrace: (ev) =>
     set((s) => {
       const next = [
-        ...s.fishTraces.filter((x) => x.request_id !== ev.request_id),
+        ...s.fishTraces.filter(
+          (x) => x.queue_id !== ev.queue_id || x.request_id !== ev.request_id
+        ),
         ev,
       ];
-      return { fishTraces: next.slice(-200) };
+      return { fishTraces: next.slice(-500) };
     }),
-  clearTraces: async (target) => {
+  clearTraces: async (target, queueId = null) => {
     if (isTauriRuntime()) {
-      await api.clearTraces(target).catch(() => {});
+      await api.clearTraces(target, queueId).catch(() => {});
     }
     set((s) => ({
-      llmTraces: target === "llm" || target === "all" ? [] : s.llmTraces,
-      fishTraces: target === "fish" || target === "all" ? [] : s.fishTraces,
+      llmTraces:
+        target === "llm" || target === "all"
+          ? queueId
+            ? s.llmTraces.filter((ev) => ev.queue_id !== queueId)
+            : []
+          : s.llmTraces,
+      fishTraces:
+        target === "fish" || target === "all"
+          ? queueId
+            ? s.fishTraces.filter((ev) => ev.queue_id !== queueId)
+            : []
+          : s.fishTraces,
     }));
   },
-  setPipelineRunning: (pipelineRunning) => set({ pipelineRunning }),
 
   playSingle: (item) =>
     set((s) => ({ playlist: [item], currentTrackIndex: 0, playTrigger: s.playTrigger + 1 })),

@@ -11,21 +11,29 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { useAppStore } from "@/store/useAppStore";
 
 export function App() {
-  const { nav, init, setPipelineSnapshot, pushLlmTrace, pushFishTrace } = useAppStore();
+  const {
+    nav,
+    init,
+    upsertQueueSnapshot,
+    handleQueueFinished,
+    pushLlmTrace,
+    pushFishTrace,
+  } = useAppStore();
 
   useEffect(() => {
     void init();
     if (!isTauriRuntime()) return;
 
     const unlisteners: (() => void)[] = [];
-    api.onPipelineProgress((snap) => setPipelineSnapshot(snap)).then((u) => unlisteners.push(u));
+    api.onPipelineProgress((snap) => upsertQueueSnapshot(snap)).then((u) => unlisteners.push(u));
+    api.onPipelineFinished((ev) => void handleQueueFinished(ev)).then((u) => unlisteners.push(u));
     api.onLlmTrace((ev) => pushLlmTrace(ev)).then((u) => unlisteners.push(u));
     api.onFishTrace((ev) => pushFishTrace(ev)).then((u) => unlisteners.push(u));
 
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [init, setPipelineSnapshot, pushLlmTrace, pushFishTrace]);
+  }, [init, upsertQueueSnapshot, handleQueueFinished, pushLlmTrace, pushFishTrace]);
 
   const renderPage = () => {
     switch (nav) {

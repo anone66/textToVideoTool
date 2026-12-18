@@ -38,6 +38,7 @@ pub struct SynthesisSummary {
     pub skipped_clips: usize,
     pub failed_clips: usize,
     pub total_bytes: usize,
+    pub total_chars: usize,
     pub estimated_cost_usd: f64,
     pub halted_reason: String,
     pub halted_kind: String, // auth | insufficient_balance | cancelled | paused
@@ -336,6 +337,7 @@ impl SynthesisScheduler {
         })
     }
 
+    /// 回调参数：`(done_clips, total_clips, delta_chars, delta_utf8_bytes)`。
     pub async fn synthesize_chapter(
         self: &Arc<Self>,
         book: &Book,
@@ -344,7 +346,7 @@ impl SynthesisScheduler {
         limiter: Arc<AdaptiveRateLimiter>,
         control_gate: Arc<TaskControlGate>,
         bypass_cache: bool,
-        on_clip_done: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
+        on_clip_done: Option<Arc<dyn Fn(usize, usize, i64, i64) + Send + Sync>>,
     ) -> Result<SynthesisSummary, String> {
         let prepared = self.prepare_chapter_clips(book, chapter, segments, bypass_cache)?;
         let mut summary = SynthesisSummary {
@@ -362,11 +364,19 @@ impl SynthesisScheduler {
         };
 
         let mut pending = Vec::new();
+        let mut cached_chars = 0i64;
+        let mut cached_bytes = 0i64;
         for clip in prepared.clips {
             match clip.status {
                 ClipStatus::Done => {
+                    let chars = clip.rendered_text.chars().count() as i64;
+                    let bytes = clip.utf8_bytes.max(0);
                     summary.done_clips += 1;
                     summary.cached_hits += 1;
+                    summary.total_chars += chars as usize;
+                    summary.total_bytes += bytes as usize;
+                    cached_chars += chars;
+                    cached_bytes += bytes;
                 }
                 ClipStatus::Pending | ClipStatus::Failed | ClipStatus::Running => {
                     pending.push(clip);
@@ -376,7 +386,7 @@ impl SynthesisScheduler {
         }
 
         if let Some(cb) = &on_clip_done {
-            cb(summary.done_clips, summary.total_clips);
+            cb(summary.done_clips, summary.total_clips, cached_chars, cached_bytes);
         }
 
         if pending.is_empty() {
@@ -424,7 +434,13 @@ impl SynthesisScheduler {
                         network_failures = 0;
                         attempts = 0;
                     }
-                    lim.acquire().await;
+                    let acquired = tokio::select! {
+                        _ = gate.wait_cancelled(&ch_id) => false,
+                        _ = lim.acquire() => true,
+                    };
+                    if !acquired {
+                        return;
+                    }
                     if gate.is_cancelled(&ch_id) {
                         lim.release().await;
                         return;
@@ -434,7 +450,7 @@ impl SynthesisScheduler {
                         continue;
                     }
 
-                    let _inflight = gate.track_inflight(&ch_id);
+                    let _inflight = gate.track_fish_inflight(&ch_id);
                     let _ = sched
                         .repo
                         .update_clip_result(&clip.id, ClipStatus::Running, None, None, Some(attempts), None);
@@ -442,23 +458,36 @@ impl SynthesisScheduler {
                     let (speed, volume_db) = prosodies.get(&clip.id).copied().unwrap_or((1.0, 0.0));
                     let inline_dict_items = dicts.get(&clip.id).cloned().unwrap_or_default();
 
-                    let res = sched
-                        .fish_client
-                        .synthesize(&SynthesizeRequest {
-                            text: clip.rendered_text.clone(),
-                            reference_id: clip.reference_id.clone(),
-                            model_id: Some(clip.fish_model.clone()),
-                            speed,
-                            volume_db,
-                            inline_dict_items,
-                            chapter_id: ch_id.clone(),
-                            clip_id: clip.id.clone(),
-                            step_label: step_label.clone(),
-                            attempt: (attempts + 1) as u32,
-                            max_attempts: max_attempts as u32,
-                            ..Default::default()
-                        })
-                        .await;
+                    let synth_req = SynthesizeRequest {
+                        text: clip.rendered_text.clone(),
+                        reference_id: clip.reference_id.clone(),
+                        model_id: Some(clip.fish_model.clone()),
+                        speed,
+                        volume_db,
+                        inline_dict_items,
+                        chapter_id: ch_id.clone(),
+                        clip_id: clip.id.clone(),
+                        step_label: step_label.clone(),
+                        attempt: (attempts + 1) as u32,
+                        max_attempts: max_attempts as u32,
+                        ..Default::default()
+                    };
+                    let synth_fut = sched.fish_client.synthesize(&synth_req);
+                    let res = tokio::select! {
+                        _ = gate.wait_cancelled(&ch_id) => {
+                            lim.release().await;
+                            let _ = sched.repo.update_clip_result(
+                                &clip.id,
+                                ClipStatus::Pending,
+                                None,
+                                None,
+                                Some(attempts),
+                                Some("任务已中止"),
+                            );
+                            return;
+                        }
+                        r = synth_fut => r,
+                    };
 
                     lim.release().await;
 
@@ -470,6 +499,8 @@ impl SynthesisScheduler {
                                 Ok(saved_path) => {
                                     let dur = probe_duration_fast(&saved_path);
                                     let path_str = saved_path.to_string_lossy().to_string();
+                                    let clip_chars = clip.rendered_text.chars().count() as i64;
+                                    let clip_bytes = clip.utf8_bytes.max(0);
                                     let _ = sched.repo.update_clip_result(
                                         &clip.id,
                                         ClipStatus::Done,
@@ -482,17 +513,19 @@ impl SynthesisScheduler {
                                         provider: "fish".to_string(),
                                         model: clip.fish_model.clone(),
                                         chapter_id: ch_id.clone(),
-                                        input_units: clip.utf8_bytes,
+                                        input_units: clip_bytes,
+                                        output_units: clip_chars,
                                         ..Default::default()
                                     });
                                     let (done, total) = {
                                         let mut s = sum_m.lock();
                                         s.done_clips += 1;
-                                        s.total_bytes += clip.utf8_bytes.max(0) as usize;
+                                        s.total_bytes += clip_bytes as usize;
+                                        s.total_chars += clip_chars as usize;
                                         (s.done_clips, s.total_clips)
                                     };
                                     if let Some(f) = &cb {
-                                        f(done, total);
+                                        f(done, total, clip_chars, clip_bytes);
                                     }
                                     return;
                                 }
@@ -579,7 +612,10 @@ impl SynthesisScheduler {
                                         network_failures = 0;
                                         continue;
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                                    tokio::select! {
+                                        _ = gate.wait_cancelled(&ch_id) => return,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                                    }
                                 }
                                 _ => {
                                     if attempts >= max_attempts {
@@ -594,10 +630,12 @@ impl SynthesisScheduler {
                                         sum_m.lock().failed_clips += 1;
                                         return;
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(
-                                        600 * attempts as u64,
-                                    ))
-                                    .await;
+                                    tokio::select! {
+                                        _ = gate.wait_cancelled(&ch_id) => return,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(
+                                            600 * attempts as u64,
+                                        )) => {}
+                                    }
                                 }
                             }
                         }

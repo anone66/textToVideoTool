@@ -51,10 +51,15 @@ export function AppShell({ children }: { children: ReactNode }) {
     config,
     proxyRoutes,
     refreshProxyRoutes,
-    pipelineSnapshot,
+    queues,
+    activeQueueId,
     toggleTheme,
     bootstrap,
   } = useAppStore();
+
+  const runningQueues = queues.filter((q) => q.is_running);
+  const currentQueue =
+    queues.find((q) => q.queue_id === activeQueueId) ?? runningQueues[0] ?? queues[0] ?? null;
 
   const isDark = config?.theme === "dark";
   const llmRoute = proxyRoutes?.[0];
@@ -190,28 +195,34 @@ export function AppShell({ children }: { children: ReactNode }) {
             })}
           </nav>
 
-          {/* 左下角实时流水线迷你状态卡 */}
+          {/* 左下角多队列实时流水线迷你状态卡 */}
           {!sidebarCollapsed && (
             <button
               onClick={() => setNav("queue")}
               className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-3 text-left transition hover:border-[var(--nv-primary)]"
             >
               <div className="flex items-center justify-between text-xs font-medium">
-                <span>流水线状态</span>
+                <span>
+                  {runningQueues.length > 0
+                    ? `运行中 ${runningQueues.length} 队列`
+                    : queues.length > 0
+                      ? `队列记录 (${queues.length})`
+                      : "多队列流水线"}
+                </span>
                 <span className="tabular-nums text-[var(--nv-primary)]">
-                  {pipelineSnapshot ? `${pipelineSnapshot.overall_percent}%` : "空闲"}
+                  {currentQueue ? `${currentQueue.overall_percent}%` : "空闲"}
                 </span>
               </div>
               <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--nv-canvas)]">
                 <div
                   className="h-full rounded-full bg-[var(--nv-primary)] transition-all duration-300"
-                  style={{ width: `${pipelineSnapshot?.overall_percent ?? 0}%` }}
+                  style={{ width: `${currentQueue?.overall_percent ?? 0}%` }}
                 />
               </div>
               <div className="mt-1.5 truncate text-[11px] text-[var(--nv-text-muted)]">
-                {pipelineSnapshot
-                  ? pipelineSnapshot.summary_text
-                  : "广播级纯 Rust 音频引擎就绪"}
+                {currentQueue
+                  ? `《${currentQueue.book_title}》${currentQueue.summary_text}`
+                  : "支持同书/多书并发独立队列监控"}
               </div>
             </button>
           )}

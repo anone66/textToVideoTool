@@ -110,6 +110,27 @@ export function HomePage() {
                       />
                     </div>
                   </div>
+
+                  <div className="mt-3.5 grid grid-cols-3 gap-2 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)]/70 px-2.5 py-2 text-[11px]">
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-[var(--nv-text-muted)]">全书正文</div>
+                      <div className="truncate font-semibold tabular-nums">
+                        {(p.total_chars ?? 0).toLocaleString()} 字
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-[var(--nv-text-muted)]">累计 Token</div>
+                      <div className="truncate font-semibold tabular-nums text-[var(--nv-primary)]">
+                        {(p.llm_total_tokens ?? 0).toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-[var(--nv-text-muted)]">语音字符</div>
+                      <div className="truncate font-semibold tabular-nums">
+                        {(p.fish_chars ?? 0).toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="mt-5 flex items-center justify-between pt-3 border-t border-[var(--nv-border)]">

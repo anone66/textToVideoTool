@@ -8,10 +8,12 @@ use novelvoice_infra::ResourceCatalog;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::control::TaskControlGate;
 use crate::llm_client::{ChatMessage, LlmCallMeta, LlmClient, LlmError};
 
 fn bracket_tag_re() -> &'static Regex {
@@ -318,12 +320,16 @@ fn resolve_speaker_id(
     }
 }
 
+/// 单块 LLM 批注进度回调：`(chunks_done, chunks_total, delta_prompt_tokens, delta_cached_tokens, delta_completion_tokens)`。
+pub type ChunkProgressHook = Arc<dyn Fn(usize, usize, i64, i64, i64) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct AnnotationResult {
     pub segments: Vec<Segment>,
     pub new_characters: Vec<Character>,
     pub summary: String,
     pub usage_logs: Vec<UsageLog>,
+    pub cancelled: bool,
 }
 
 pub struct NovelAnnotator {
@@ -342,7 +348,13 @@ impl NovelAnnotator {
         existing_characters: &[Character],
         llm_client: &LlmClient,
         max_chars_input: usize,
+        control_gate: Option<Arc<TaskControlGate>>,
     ) -> Result<(Vec<Character>, Vec<UsageLog>), LlmError> {
+        if let Some(gate) = &control_gate {
+            if !gate.wait_if_paused("").await {
+                return Err(LlmError::new("任务已中止", None, false));
+            }
+        }
         let mut excerpt_parts = Vec::new();
         let mut used = 0usize;
         for ch in chapters {
@@ -385,17 +397,38 @@ impl NovelAnnotator {
             },
         ];
 
-        let (data, resp) = llm_client
-            .chat_json(
-                &messages,
-                None,
-                LlmCallMeta {
-                    step_label: format!("角色圣经抽取（{} 章节选）", excerpt_parts.len()),
-                    stage: "role_extract".to_string(),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let _inflight = control_gate
+            .as_ref()
+            .map(|g| g.track_llm_inflight(""));
+        let (data, resp) = if let Some(gate) = &control_gate {
+            tokio::select! {
+                _ = gate.wait_cancelled("") => {
+                    return Err(LlmError::new("任务已中止", None, false));
+                }
+                res = llm_client.chat_json(
+                    &messages,
+                    None,
+                    LlmCallMeta {
+                        step_label: format!("角色圣经抽取（{} 章节选）", excerpt_parts.len()),
+                        stage: "role_extract".to_string(),
+                        ..Default::default()
+                    },
+                ) => res?
+            }
+        } else {
+            llm_client
+                .chat_json(
+                    &messages,
+                    None,
+                    LlmCallMeta {
+                        step_label: format!("角色圣经抽取（{} 章节选）", excerpt_parts.len()),
+                        stage: "role_extract".to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await?
+        };
+        drop(_inflight);
 
         let usage = UsageLog {
             provider: "llm".to_string(),
@@ -587,15 +620,21 @@ impl NovelAnnotator {
         prev_chapter_tail: &str,
         auto_confirm_new_roles: bool,
         llm_semaphore: Arc<Semaphore>,
+        control_gate: Option<Arc<TaskControlGate>>,
+        on_chunk_progress: Option<ChunkProgressHook>,
     ) -> Result<AnnotationResult, LlmError> {
         let batch_specs = self.batch_segments_with_spans(segments);
         let total_batches = batch_specs.len();
+        if let Some(cb) = &on_chunk_progress {
+            cb(0, total_batches, 0, 0, 0);
+        }
         if total_batches == 0 {
             return Ok(AnnotationResult {
                 segments: segments.to_vec(),
                 new_characters: Vec::new(),
                 summary: String::new(),
                 usage_logs: Vec::new(),
+                cancelled: false,
             });
         }
 
@@ -639,6 +678,7 @@ impl NovelAnnotator {
         }
         let para_end_ids = Arc::new(para_end_ids);
 
+        let completed_chunks = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(total_batches);
         for (idx0, (batch, before_ctx, after_ctx)) in batch_specs.iter().cloned().enumerate() {
             let b_idx = idx0 + 1;
@@ -648,6 +688,9 @@ impl NovelAnnotator {
             let rb = Arc::clone(&role_bible);
             let prev_ctx = Arc::clone(&prev_context);
             let para_ends = Arc::clone(&para_end_ids);
+            let gate_opt = control_gate.clone();
+            let progress_cb = on_chunk_progress.clone();
+            let done_counter = Arc::clone(&completed_chunks);
             let catalog = self.catalog.clone();
             let max_tags = self.settings.max_tags_per_segment;
             let ch_id = chapter.id.clone();
@@ -661,6 +704,7 @@ impl NovelAnnotator {
                 let mut batch_summary = String::new();
                 let mut pending = batch;
                 let mut error_feedback = String::new();
+                let mut was_cancelled = false;
 
                 let before_payload: Vec<Value> = before_ctx
                     .iter()
@@ -675,6 +719,45 @@ impl NovelAnnotator {
                     if pending.is_empty() {
                         break;
                     }
+                    // 每次发起请求前均经过门控：暂停态立刻挂起，中止态立刻退出
+                    let permit = loop {
+                        if let Some(gate) = &gate_opt {
+                            if !gate.wait_if_paused(&ch_id).await {
+                                was_cancelled = true;
+                                break None;
+                            }
+                        }
+                        let acquired = if let Some(gate) = &gate_opt {
+                            tokio::select! {
+                                _ = gate.wait_cancelled(&ch_id) => {
+                                    was_cancelled = true;
+                                    None
+                                }
+                                p = sem.acquire() => Some(p.expect("semaphore closed"))
+                            }
+                        } else {
+                            Some(sem.acquire().await.expect("semaphore closed"))
+                        };
+                        let Some(p) = acquired else {
+                            break None;
+                        };
+                        if let Some(gate) = &gate_opt {
+                            if gate.is_cancelled(&ch_id) {
+                                drop(p);
+                                was_cancelled = true;
+                                break None;
+                            }
+                            if gate.is_paused(&ch_id) {
+                                drop(p);
+                                continue;
+                            }
+                        }
+                        break Some(p);
+                    };
+                    let Some(_permit) = permit else {
+                        break;
+                    };
+
                     let input_payload: Vec<Value> = pending
                         .iter()
                         .map(|s| {
@@ -736,8 +819,23 @@ impl NovelAnnotator {
                         chunk_total: total_batches,
                     };
 
-                    let _permit = sem.acquire().await.expect("semaphore closed");
-                    let call_res = client.chat_json(&messages, None, meta).await;
+                    let _inflight = gate_opt
+                        .as_ref()
+                        .map(|g| g.track_llm_inflight(&ch_id));
+                    let call_res = if let Some(gate) = &gate_opt {
+                        tokio::select! {
+                            _ = gate.wait_cancelled(&ch_id) => {
+                                was_cancelled = true;
+                                drop(_inflight);
+                                drop(_permit);
+                                break;
+                            }
+                            res = client.chat_json(&messages, None, meta) => res
+                        }
+                    } else {
+                        client.chat_json(&messages, None, meta).await
+                    };
+                    drop(_inflight);
                     drop(_permit);
 
                     let (data, resp) = match call_res {
@@ -751,13 +849,16 @@ impl NovelAnnotator {
                         }
                     };
 
+                    let p_tok = resp.prompt_tokens;
+                    let c_tok = resp.cached_tokens;
+                    let out_tok = resp.completion_tokens;
                     batch_usage.push(UsageLog {
                         provider: "llm".to_string(),
                         model: resp.model,
                         chapter_id: ch_id.clone(),
-                        input_units: resp.prompt_tokens,
-                        cached_units: resp.cached_tokens,
-                        output_units: resp.completion_tokens,
+                        input_units: p_tok,
+                        cached_units: c_tok,
+                        output_units: out_tok,
                         ..Default::default()
                     });
 
@@ -817,18 +918,39 @@ impl NovelAnnotator {
                     }
                     pending = retry_segs;
                     error_feedback = retry_reasons.into_iter().take(10).collect::<Vec<_>>().join("\n");
+
+                    // 若本块全部完成或已是最后一次尝试，递增完成块计数并上报 Token 增量；否则只上报本轮 Token 增量
+                    let finished_this_chunk = pending.is_empty() || attempt == 2;
+                    let done_now = if finished_this_chunk {
+                        done_counter.fetch_add(1, Ordering::SeqCst) + 1
+                    } else {
+                        done_counter.load(Ordering::SeqCst)
+                    };
+                    if let Some(cb) = &progress_cb {
+                        cb(done_now, total_batches, p_tok, c_tok, out_tok);
+                    }
                 }
 
-                Ok((b_idx, batch_results, batch_usage, batch_summary))
+                Ok((b_idx, batch_results, batch_usage, batch_summary, was_cancelled))
             }));
         }
 
         let mut outputs = Vec::with_capacity(handles.len());
+        let mut any_cancelled = false;
         for handle in handles {
             let res = handle
                 .await
                 .map_err(|e| LlmError::new(format!("并发标注任务异常：{e}"), None, false))??;
+            if res.4 {
+                any_cancelled = true;
+            }
             outputs.push(res);
+        }
+        if control_gate
+            .as_ref()
+            .is_some_and(|g| g.is_cancelled(&chapter.id))
+        {
+            any_cancelled = true;
         }
         outputs.sort_by_key(|o| o.0);
 
@@ -843,7 +965,7 @@ impl NovelAnnotator {
         let valid_sfx = self.catalog.sfx();
         let valid_moods = self.catalog.bgm_moods();
 
-        for ((_, result_map, b_usage, b_sum), (batch, _, _)) in outputs.into_iter().zip(batch_specs) {
+        for ((_, result_map, b_usage, b_sum, _), (batch, _, _)) in outputs.into_iter().zip(batch_specs) {
             usage_logs.extend(b_usage);
             if !b_sum.is_empty() {
                 summary_parts.push(b_sum);
@@ -998,6 +1120,7 @@ impl NovelAnnotator {
             new_characters,
             summary: chapter_summary,
             usage_logs,
+            cancelled: any_cancelled,
         })
     }
 }

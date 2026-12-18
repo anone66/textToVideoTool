@@ -9,7 +9,7 @@ use novelvoice_core::{
 };
 use novelvoice_domain::{
     APP_VERSION, AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, Character, Clip,
-    DictEntry, ProjectSummary, Segment, VoiceAssignment, VoiceBookmark, WorkflowMode,
+    DictEntry, ProjectSummary, Segment, VoiceAssignment, VoiceBookmark, WorkflowMode, utc_now_iso,
 };
 use novelvoice_infra::{
     ConfigStore, PortablePaths, ProxyProbeResult, ProxyTarget, ResolvedProxy, ResourceCatalog,
@@ -18,7 +18,7 @@ use novelvoice_infra::{
     write_windows_deferred_update_script,
 };
 use novelvoice_pipeline::{
-    ChapterRunOutcome, PipelineOrchestrator, PipelineProgressSnapshot, TaskControlGate,
+    PipelineOrchestrator, PipelineProgressSnapshot, QueueRunMeta, TaskControlGate,
 };
 use novelvoice_storage::{
     ClipCache, ClipCacheKeyInput, ProjectManager, ProjectRepository, UsageSummary,
@@ -31,8 +31,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+
+static QUEUE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct QueueRuntime {
+    pub gate: Arc<TaskControlGate>,
+    pub snapshot: PipelineProgressSnapshot,
+}
 
 pub struct AppState {
     pub paths: PortablePaths,
@@ -41,8 +49,8 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub secrets: Mutex<SecretStore>,
     pub active_project_id: Mutex<Option<String>>,
-    pub active_gate: Mutex<Option<Arc<TaskControlGate>>>,
-    pub last_snapshot: Mutex<Option<PipelineProgressSnapshot>>,
+    pub queues: Mutex<BTreeMap<String, QueueRuntime>>,
+    pub queue_order: Mutex<Vec<String>>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
     pub fish_traces: Mutex<Vec<FishRequestEvent>>,
     _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
@@ -63,8 +71,8 @@ impl AppState {
             config: Mutex::new(config),
             secrets: Mutex::new(secrets),
             active_project_id: Mutex::new(None),
-            active_gate: Mutex::new(None),
-            last_snapshot: Mutex::new(None),
+            queues: Mutex::new(BTreeMap::new()),
+            queue_order: Mutex::new(Vec::new()),
             llm_traces: Mutex::new(Vec::new()),
             fish_traces: Mutex::new(Vec::new()),
             _log_guard: log_guard,
@@ -77,6 +85,20 @@ impl AppState {
             .lock()
             .clone()
             .ok_or_else(|| "请先打开一个小说项目".to_string())?;
+        ProjectManager::new(self.paths.clone())
+            .open_project(&pid)
+            .map_err(|e| e.to_string())
+    }
+
+    fn open_repo_by_id_or_active(&self, book_id: Option<&str>) -> Result<(Book, ProjectRepository), String> {
+        let pid = match book_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self
+                .active_project_id
+                .lock()
+                .clone()
+                .ok_or_else(|| "请先打开一个小说项目".to_string())?,
+        };
         ProjectManager::new(self.paths.clone())
             .open_project(&pid)
             .map_err(|e| e.to_string())
@@ -245,6 +267,17 @@ fn create_project(
 }
 
 #[derive(Debug, Serialize)]
+pub struct BookUsageTotals {
+    pub total_chars: i64,
+    pub llm_prompt_tokens: i64,
+    pub llm_cached_tokens: i64,
+    pub llm_completion_tokens: i64,
+    pub llm_total_tokens: i64,
+    pub fish_chars: i64,
+    pub fish_utf8_bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ProjectDetail {
     pub book: Book,
     pub chapters: Vec<Chapter>,
@@ -253,6 +286,7 @@ pub struct ProjectDetail {
     pub character_line_counts: BTreeMap<String, i64>,
     pub dict_entries: Vec<DictEntry>,
     pub usage_summary: BTreeMap<String, UsageSummary>,
+    pub book_totals: BookUsageTotals,
 }
 
 #[tauri::command]
@@ -261,14 +295,34 @@ fn open_project(state: State<'_, Arc<AppState>>, project_id: String) -> Result<P
     let (book, repo) = mgr.open_project(&project_id).map_err(|e| e.to_string())?;
     *state.active_project_id.lock() = Some(book.id.clone());
 
+    let chapters = repo.list_chapters().map_err(|e| e.to_string())?;
+    let total_chars: i64 = chapters.iter().map(|c| i64::from(c.char_count)).sum();
+    let (
+        llm_prompt_tokens,
+        llm_cached_tokens,
+        llm_completion_tokens,
+        llm_total_tokens,
+        fish_chars,
+        fish_utf8_bytes,
+    ) = repo.summarize_book_totals().unwrap_or((0, 0, 0, 0, 0, 0));
+
     Ok(ProjectDetail {
         book,
-        chapters: repo.list_chapters().map_err(|e| e.to_string())?,
+        chapters,
         characters: repo.list_characters().map_err(|e| e.to_string())?,
         voice_assignments: repo.list_voice_assignments().map_err(|e| e.to_string())?,
         character_line_counts: repo.get_character_line_counts().map_err(|e| e.to_string())?,
         dict_entries: repo.list_dict_entries().map_err(|e| e.to_string())?,
         usage_summary: repo.summarize_usage().map_err(|e| e.to_string())?,
+        book_totals: BookUsageTotals {
+            total_chars,
+            llm_prompt_tokens,
+            llm_cached_tokens,
+            llm_completion_tokens,
+            llm_total_tokens,
+            fish_chars,
+            fish_utf8_bytes,
+        },
     })
 }
 
@@ -922,14 +976,44 @@ fn save_bgm_tracks(state: State<'_, Arc<AppState>>, tracks: Vec<BgmTrack>) -> Re
         .map_err(|e| e.to_string())
 }
 
-// ==================== 并发流水线控制 ====================
+// ==================== 多队列并发流水线控制 ====================
 
 #[derive(Debug, Deserialize)]
 pub struct RunPipelinePayload {
+    pub book_id: Option<String>,
+    pub label: Option<String>,
     pub chapter_ids: Vec<String>,
     pub workflow_mode: WorkflowMode,
     pub force_reannotate: bool,
     pub bypass_cache: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueFinishedEvent {
+    pub queue_id: String,
+    pub book_id: String,
+    pub book_title: String,
+    pub label: String,
+    pub done_chapters: usize,
+    pub failed_chapters: usize,
+    pub cancelled_chapters: usize,
+    pub review_waiting_chapters: usize,
+    pub error: Option<String>,
+}
+
+fn build_queue_label(chapters: &[Chapter], custom: Option<&str>) -> String {
+    if let Some(lbl) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        return lbl.to_string();
+    }
+    if chapters.is_empty() {
+        return "空队列".to_string();
+    }
+    if chapters.len() == 1 {
+        return format!("#{:03} {}", chapters[0].chapter_index, chapters[0].title);
+    }
+    let min_idx = chapters.iter().map(|c| c.chapter_index).min().unwrap_or(1);
+    let max_idx = chapters.iter().map(|c| c.chapter_index).max().unwrap_or(1);
+    format!("第 #{min_idx:03}~#{max_idx:03} 章（{} 章）", chapters.len())
 }
 
 #[tauri::command]
@@ -937,8 +1021,32 @@ async fn start_pipeline(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     payload: RunPipelinePayload,
-) -> Result<Vec<ChapterRunOutcome>, String> {
-    let (book, repo) = state.open_active_repo()?;
+) -> Result<PipelineProgressSnapshot, String> {
+    if payload.chapter_ids.is_empty() {
+        return Err("请先勾选至少一个章节".to_string());
+    }
+
+    let (book, repo) = state.open_repo_by_id_or_active(payload.book_id.as_deref())?;
+    let mut selected_chapters = Vec::new();
+    for cid in &payload.chapter_ids {
+        if let Some(ch) = repo.get_chapter(cid).map_err(|e| e.to_string())? {
+            selected_chapters.push(ch);
+        }
+    }
+    if selected_chapters.is_empty() {
+        return Err("未找到所选章节，请刷新后重试".to_string());
+    }
+
+    let seq = QUEUE_SEQ.fetch_add(1, Ordering::SeqCst);
+    let ts_part = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        % 0xffff;
+    let queue_id = format!("q_{seq:03}_{ts_part:04x}");
+    let label = build_queue_label(&selected_chapters, payload.label.as_deref());
+    let created_at = utc_now_iso();
+
     let cfg = state.config.lock().clone();
     let profile = cfg.active_llm_profile();
     let llm_key = state.secrets.lock().get(&profile.secret_key_name);
@@ -946,15 +1054,17 @@ async fn start_pipeline(
 
     let app_for_trace = app.clone();
     let state_for_trace = Arc::clone(state.inner());
+    let qid_for_llm = queue_id.clone();
     let llm_client = LlmClient::new(
         profile,
         llm_key,
         state.catalog.clone(),
         cfg.proxy.clone(),
-        Some(Arc::new(move |ev| {
+        Some(Arc::new(move |mut ev| {
+            ev.queue_id = qid_for_llm.clone();
             {
                 let mut traces = state_for_trace.llm_traces.lock();
-                if traces.len() >= 120 {
+                if traces.len() >= 400 {
                     traces.remove(0);
                 }
                 traces.push(ev.clone());
@@ -968,16 +1078,18 @@ async fn start_pipeline(
 
     let app_for_fish = app.clone();
     let state_for_fish = Arc::clone(state.inner());
+    let qid_for_fish = queue_id.clone();
     let fish_client = FishAudioClient::new(
         fish_key,
         cfg.fish.clone(),
         state.catalog.clone(),
         cfg.proxy.clone(),
         None,
-        Some(Arc::new(move |ev| {
+        Some(Arc::new(move |mut ev| {
+            ev.queue_id = qid_for_fish.clone();
             {
                 let mut traces = state_for_fish.fish_traces.lock();
-                if traces.len() >= 200 {
+                if traces.len() >= 500 {
                     traces.remove(0);
                 }
                 traces.push(ev.clone());
@@ -1002,36 +1114,142 @@ async fn start_pipeline(
     });
 
     let gate = TaskControlGate::new(None);
-    *state.active_gate.lock() = Some(Arc::clone(&gate));
+    let initial_snapshot = PipelineProgressSnapshot {
+        queue_id: queue_id.clone(),
+        book_id: book.id.clone(),
+        book_title: book.title.clone(),
+        label: label.clone(),
+        created_at: created_at.clone(),
+        is_running: true,
+        total_chapters: selected_chapters.len(),
+        workflow_mode: payload.workflow_mode.as_str().to_string(),
+        annotate_total_chapters: selected_chapters.len(),
+        synth_total_chapters: selected_chapters.len(),
+        export_total_chapters: selected_chapters.len(),
+        summary_text: format!("正在启动队列：{label}"),
+        queue_state: "running".to_string(),
+        ..Default::default()
+    };
 
-    let app_for_snap = app.clone();
-    let state_for_snap = Arc::clone(state.inner());
-    let outcomes = orchestrator
-        .run_chapters(
-            book,
-            payload.chapter_ids,
-            payload.workflow_mode,
-            payload.force_reannotate,
-            payload.bypass_cache,
-            gate,
-            Some(Arc::new(move |snap| {
-                *state_for_snap.last_snapshot.lock() = Some(snap.clone());
-                let _ = app_for_snap.emit("pipeline:progress", &snap);
-            })),
-        )
-        .await;
+    {
+        let mut qs = state.queues.lock();
+        let mut order = state.queue_order.lock();
+        qs.insert(
+            queue_id.clone(),
+            QueueRuntime {
+                gate: Arc::clone(&gate),
+                snapshot: initial_snapshot.clone(),
+            },
+        );
+        order.push(queue_id.clone());
+        // 保留最近 30 条非运行中历史队列，防止长期运行内存无限增长
+        while order.len() > 30 {
+            if let Some(pos) = order.iter().position(|id| {
+                qs.get(id).is_some_and(|rt| !rt.snapshot.is_running)
+            }) {
+                let removed = order.remove(pos);
+                qs.remove(&removed);
+            } else {
+                break;
+            }
+        }
+    }
+    let _ = app.emit("pipeline:progress", &initial_snapshot);
 
-    *state.active_gate.lock() = None;
-    outcomes
+    let app_for_task = app.clone();
+    let state_for_task = Arc::clone(state.inner());
+    let q_meta = QueueRunMeta {
+        queue_id: queue_id.clone(),
+        label: label.clone(),
+        created_at,
+    };
+    let book_id_fin = book.id.clone();
+    let book_title_fin = book.title.clone();
+    let qid_fin = queue_id.clone();
+    let label_fin = label.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let app_for_snap = app_for_task.clone();
+        let state_for_snap = Arc::clone(&state_for_task);
+        let qid_for_snap = qid_fin.clone();
+        let res = orchestrator
+            .run_chapters(
+                book,
+                payload.chapter_ids,
+                payload.workflow_mode,
+                payload.force_reannotate,
+                payload.bypass_cache,
+                gate,
+                q_meta,
+                Some(Arc::new(move |snap| {
+                    if let Some(rt) = state_for_snap.queues.lock().get_mut(&qid_for_snap) {
+                        rt.snapshot = snap.clone();
+                    }
+                    let _ = app_for_snap.emit("pipeline:progress", &snap);
+                })),
+            )
+            .await;
+
+        let mut done_ch = 0usize;
+        let mut failed_ch = 0usize;
+        let mut cancelled_ch = 0usize;
+        let mut review_ch = 0usize;
+        let err_msg = match &res {
+            Ok(_) => None,
+            Err(e) => Some(e.clone()),
+        };
+
+        if let Some(rt) = state_for_task.queues.lock().get_mut(&qid_fin) {
+            rt.snapshot.is_running = false;
+            if let Some(e) = &err_msg {
+                rt.snapshot.summary_text = format!("队列异常：{e}");
+            }
+            done_ch = rt.snapshot.done_chapters;
+            failed_ch = rt.snapshot.failed_chapters;
+            cancelled_ch = rt.snapshot.cancelled_chapters;
+            review_ch = rt.snapshot.review_waiting_chapters;
+            let _ = app_for_task.emit("pipeline:progress", &rt.snapshot);
+        }
+
+        let _ = app_for_task.emit(
+            "pipeline:finished",
+            &QueueFinishedEvent {
+                queue_id: qid_fin,
+                book_id: book_id_fin,
+                book_title: book_title_fin,
+                label: label_fin,
+                done_chapters: done_ch,
+                failed_chapters: failed_ch,
+                cancelled_chapters: cancelled_ch,
+                review_waiting_chapters: review_ch,
+                error: err_msg,
+            },
+        );
+    });
+
+    Ok(initial_snapshot)
 }
 
 #[tauri::command]
 fn control_pipeline(
     state: State<'_, Arc<AppState>>,
+    queue_id: Option<String>,
     action: String,
     chapter_id: Option<String>,
 ) -> Result<(), String> {
-    let Some(gate) = state.active_gate.lock().clone() else {
+    let gate = {
+        let qs = state.queues.lock();
+        if let Some(qid) = queue_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qs.get(qid).map(|rt| Arc::clone(&rt.gate))
+        } else {
+            let order = state.queue_order.lock();
+            order
+                .iter()
+                .rev()
+                .find_map(|id| qs.get(id).filter(|rt| rt.snapshot.is_running).map(|rt| Arc::clone(&rt.gate)))
+        }
+    };
+    let Some(gate) = gate else {
         return Ok(());
     };
     match (action.as_str(), chapter_id.as_deref()) {
@@ -1047,28 +1265,78 @@ fn control_pipeline(
 }
 
 #[tauri::command]
+fn remove_queue(state: State<'_, Arc<AppState>>, queue_id: String) -> Result<(), String> {
+    let mut qs = state.queues.lock();
+    if let Some(rt) = qs.get(&queue_id) {
+        if rt.snapshot.is_running {
+            return Err("该队列仍在运行中，请先中止后再移除".to_string());
+        }
+    }
+    qs.remove(&queue_id);
+    state.queue_order.lock().retain(|id| id != &queue_id);
+    state.llm_traces.lock().retain(|ev| ev.queue_id != queue_id);
+    state.fish_traces.lock().retain(|ev| ev.queue_id != queue_id);
+    Ok(())
+}
+
+#[tauri::command]
 fn get_pipeline_state(
     state: State<'_, Arc<AppState>>,
 ) -> (
-    Option<PipelineProgressSnapshot>,
+    Vec<PipelineProgressSnapshot>,
     Vec<LlmRequestEvent>,
     Vec<FishRequestEvent>,
 ) {
+    let snapshots = {
+        let qs = state.queues.lock();
+        let order = state.queue_order.lock();
+        order
+            .iter()
+            .rev()
+            .filter_map(|id| qs.get(id).map(|rt| rt.snapshot.clone()))
+            .collect()
+    };
     (
-        state.last_snapshot.lock().clone(),
+        snapshots,
         state.llm_traces.lock().clone(),
         state.fish_traces.lock().clone(),
     )
 }
 
 #[tauri::command]
-fn clear_traces(state: State<'_, Arc<AppState>>, target: String) {
+fn clear_traces(
+    state: State<'_, Arc<AppState>>,
+    target: String,
+    queue_id: Option<String>,
+) {
+    let qid_filter = queue_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     match target.as_str() {
-        "llm" => state.llm_traces.lock().clear(),
-        "fish" => state.fish_traces.lock().clear(),
+        "llm" => {
+            let mut list = state.llm_traces.lock();
+            if let Some(qid) = qid_filter {
+                list.retain(|ev| ev.queue_id != qid);
+            } else {
+                list.clear();
+            }
+        }
+        "fish" => {
+            let mut list = state.fish_traces.lock();
+            if let Some(qid) = qid_filter {
+                list.retain(|ev| ev.queue_id != qid);
+            } else {
+                list.clear();
+            }
+        }
         _ => {
-            state.llm_traces.lock().clear();
-            state.fish_traces.lock().clear();
+            let mut l = state.llm_traces.lock();
+            let mut f = state.fish_traces.lock();
+            if let Some(qid) = qid_filter {
+                l.retain(|ev| ev.queue_id != qid);
+                f.retain(|ev| ev.queue_id != qid);
+            } else {
+                l.clear();
+                f.clear();
+            }
         }
     }
 }
@@ -1243,6 +1511,7 @@ pub fn run() {
             save_bgm_tracks,
             start_pipeline,
             control_pipeline,
+            remove_queue,
             get_pipeline_state,
             clear_traces,
             inspect_proxy_routes,

@@ -5,10 +5,10 @@ pub mod orchestrator;
 pub mod rate_limiter;
 pub mod scheduler;
 
-pub use control::{InflightGuard, TaskControlGate};
+pub use control::{InflightGuard, InflightKind, TaskControlGate};
 pub use orchestrator::{
     ChapterRunOutcome, ChapterStageProgress, PipelineOrchestrator, PipelineProgressSnapshot,
-    SnapshotHook,
+    QueueRunMeta, SnapshotHook,
 };
 pub use rate_limiter::AdaptiveRateLimiter;
 pub use scheduler::{PreparedChapterClips, SynthesisScheduler, SynthesisSummary};
@@ -36,6 +36,35 @@ mod tests {
 
         gate.request_cancel_all();
         assert!(!gate.wait_if_paused("c0002").await);
+    }
+
+    #[tokio::test]
+    async fn control_gate_tracks_llm_fish_inflight_and_wakes_cancel_immediately() {
+        let gate = TaskControlGate::new(None);
+        {
+            let _llm = gate.track_llm_inflight("c1");
+            let _fish = gate.track_fish_inflight("c1");
+            assert_eq!(gate.llm_inflight(), 1);
+            assert_eq!(gate.fish_inflight(), 1);
+            assert_eq!(gate.global_inflight(), 2);
+            gate.request_pause_all();
+            assert_eq!(gate.queue_control_state(), "pausing");
+        }
+        assert_eq!(gate.global_inflight(), 0);
+        assert_eq!(gate.queue_control_state(), "paused");
+
+        let g2 = gate.clone();
+        let cancel_waiter = tokio::spawn(async move {
+            g2.wait_cancelled("c1").await;
+            true
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        assert!(!cancel_waiter.is_finished());
+
+        gate.request_cancel_chapter("c1");
+        assert!(cancel_waiter.await.unwrap());
+        assert_eq!(gate.chapter_control_state("c1"), "cancelled");
+        assert_eq!(gate.chapter_control_state("c2"), "paused");
     }
 
     #[tokio::test]

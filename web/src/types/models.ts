@@ -152,9 +152,26 @@ export interface ProjectSummary {
   db_path: string;
   chapter_count: number;
   done_count: number;
+  total_chars: number;
+  llm_prompt_tokens: number;
+  llm_cached_tokens: number;
+  llm_completion_tokens: number;
+  llm_total_tokens: number;
+  fish_chars: number;
+  fish_utf8_bytes: number;
   workflow_mode: WorkflowMode;
   fish_model: string;
   updated_at: string;
+}
+
+export interface BookUsageTotals {
+  total_chars: number;
+  llm_prompt_tokens: number;
+  llm_cached_tokens: number;
+  llm_completion_tokens: number;
+  llm_total_tokens: number;
+  fish_chars: number;
+  fish_utf8_bytes: number;
 }
 
 export interface LlmProfile {
@@ -314,6 +331,7 @@ export interface ProjectDetail {
   character_line_counts: Record<string, number>;
   dict_entries: DictEntry[];
   usage_summary: Record<string, UsageSummary>;
+  book_totals: BookUsageTotals;
 }
 
 export interface ChapterDraft {
@@ -387,9 +405,24 @@ export interface ChapterStageProgress {
   detail: string;
   control_state: string;
   inflight_count: number;
+  llm_done: number;
+  llm_total: number;
+  llm_status: string;
+  llm_tokens: number;
+  synth_done: number;
+  synth_total: number;
+  synth_status: string;
+  fish_chars: number;
+  export_status: string;
 }
 
 export interface PipelineProgressSnapshot {
+  queue_id: string;
+  book_id: string;
+  book_title: string;
+  label: string;
+  created_at: string;
+  is_running: boolean;
   total_chapters: number;
   workflow_mode: string;
   role_extract_status: string;
@@ -404,6 +437,18 @@ export interface PipelineProgressSnapshot {
   failed_chapters: number;
   cancelled_chapters: number;
   review_waiting_chapters: number;
+  llm_chunks_done: number;
+  llm_chunks_total: number;
+  llm_inflight: number;
+  llm_prompt_tokens: number;
+  llm_cached_tokens: number;
+  llm_completion_tokens: number;
+  llm_total_tokens: number;
+  synth_clips_done: number;
+  synth_clips_total: number;
+  fish_inflight: number;
+  fish_chars: number;
+  fish_utf8_bytes: number;
   overall_percent: number;
   summary_text: string;
   queue_state: string;
@@ -411,7 +456,20 @@ export interface PipelineProgressSnapshot {
   chapters: ChapterStageProgress[];
 }
 
+export interface QueueFinishedEvent {
+  queue_id: string;
+  book_id: string;
+  book_title: string;
+  label: string;
+  done_chapters: number;
+  failed_chapters: number;
+  cancelled_chapters: number;
+  review_waiting_chapters: number;
+  error: string | null;
+}
+
 export interface LlmRequestEvent {
+  queue_id: string;
   request_id: string;
   step_label: string;
   stage: string;
@@ -436,6 +494,7 @@ export interface LlmRequestEvent {
 }
 
 export interface FishRequestEvent {
+  queue_id: string;
   request_id: string;
   chapter_id: string;
   clip_id: string;

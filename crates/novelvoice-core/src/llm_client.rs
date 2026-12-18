@@ -76,6 +76,8 @@ pub struct LlmResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmRequestEvent {
+    #[serde(default)]
+    pub queue_id: String,
     pub request_id: String,
     pub step_label: String,
     pub stage: String,
@@ -838,6 +840,7 @@ impl LlmClient {
         while attempt < max_attempts {
             attempt += 1;
             self.emit_req(LlmRequestEvent {
+                queue_id: String::new(),
                 request_id: request_id.clone(),
                 step_label: meta.step_label.clone(),
                 stage: meta.stage.clone(),
@@ -922,6 +925,7 @@ impl LlmClient {
                         )?;
 
                         self.emit_req(LlmRequestEvent {
+                            queue_id: String::new(),
                             request_id,
                             step_label: meta.step_label,
                             stage: meta.stage,
@@ -1068,6 +1072,7 @@ impl LlmClient {
 
         let final_err = last_err.unwrap_or_else(|| LlmError::new("LLM 调用失败", None, false));
         self.emit_req(LlmRequestEvent {
+            queue_id: String::new(),
             request_id,
             step_label: meta.step_label,
             stage: meta.stage,

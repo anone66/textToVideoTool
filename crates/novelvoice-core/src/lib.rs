@@ -1,6 +1,7 @@
 //! 简体中文小说导入分章、规则预切分、LLM 角色抽取与原文零改动批注、IR→Fish 渲染与客户端。
 
 pub mod annotator;
+pub mod control;
 pub mod fish_client;
 pub mod importer;
 pub mod llm_client;
@@ -9,9 +10,10 @@ pub mod segmenter;
 pub mod voice_resolver;
 
 pub use annotator::{
-    AnnotationResult, NovelAnnotator, sanitize_inline_tags, strip_allowed_inline_tags,
-    validate_verbatim,
+    AnnotationResult, ChunkProgressHook, NovelAnnotator, sanitize_inline_tags,
+    strip_allowed_inline_tags, validate_verbatim,
 };
+pub use control::{InflightGuard, InflightKind, TaskControlGate};
 pub use fish_client::{
     FishAudioClient, FishError, FishErrorKind, FishRequestEvent, FishRequestHook, FishRouteHook,
     FishVoiceModel, SynthesizeRequest,

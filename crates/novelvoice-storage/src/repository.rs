@@ -1005,6 +1005,43 @@ impl ProjectRepository {
             Ok(map)
         })
     }
+
+    /// 汇总整本书的 LLM Token 与 Fish 语音字符/字节累计消耗（兼容旧版未记录 output_units 字符数的历史日志）。
+    pub fn summarize_book_totals(&self) -> Result<(i64, i64, i64, i64, i64, i64), StorageError> {
+        self.db.with_read(|conn| {
+            let (llm_in, llm_cache, llm_out): (i64, i64, i64) = conn.query_row(
+                r#"
+                SELECT
+                    COALESCE(SUM(input_units), 0),
+                    COALESCE(SUM(cached_units), 0),
+                    COALESCE(SUM(output_units), 0)
+                FROM usage_logs
+                WHERE provider = 'llm'
+                "#,
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let (fish_bytes, fish_chars): (i64, i64) = conn.query_row(
+                r#"
+                SELECT
+                    COALESCE(SUM(input_units), 0),
+                    COALESCE(SUM(CASE WHEN output_units > 0 THEN output_units ELSE CAST(input_units / 3 AS INTEGER) END), 0)
+                FROM usage_logs
+                WHERE provider = 'fish'
+                "#,
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((
+                llm_in,
+                llm_cache,
+                llm_out,
+                llm_in + llm_out,
+                fish_chars,
+                fish_bytes,
+            ))
+        })
+    }
 }
 
 pub struct ProjectManager {
@@ -1108,6 +1145,15 @@ impl ProjectManager {
             .iter()
             .filter(|c| c.status == ChapterStatus::Done)
             .count();
+        let total_chars: i64 = chapters.iter().map(|c| i64::from(c.char_count)).sum();
+        let (
+            llm_prompt_tokens,
+            llm_cached_tokens,
+            llm_completion_tokens,
+            llm_total_tokens,
+            fish_chars,
+            fish_utf8_bytes,
+        ) = repo.summarize_book_totals().unwrap_or((0, 0, 0, 0, 0, 0));
         Ok(ProjectSummary {
             id: book.id,
             title: book.title,
@@ -1115,6 +1161,13 @@ impl ProjectManager {
             db_path: db_path.to_string_lossy().to_string(),
             chapter_count: chapters.len(),
             done_count,
+            total_chars,
+            llm_prompt_tokens,
+            llm_cached_tokens,
+            llm_completion_tokens,
+            llm_total_tokens,
+            fish_chars,
+            fish_utf8_bytes,
             workflow_mode: book.workflow_mode,
             fish_model: book.fish_model,
             updated_at: book.updated_at,

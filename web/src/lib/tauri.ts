@@ -20,6 +20,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   ProxyProbeResult,
+  QueueFinishedEvent,
   RenderedPayload,
   ResolvedProxy,
   ReviewChapterData,
@@ -136,20 +137,31 @@ export const api = {
   saveBgmTracks: (tracks: BgmTrack[]) => invoke<void>("save_bgm_tracks", { tracks }),
 
   startPipeline: (payload: {
+    book_id?: string | null;
+    label?: string | null;
     chapter_ids: string[];
     workflow_mode: WorkflowMode;
     force_reannotate: boolean;
     bypass_cache: boolean;
-  }) => invoke("start_pipeline", { payload }),
+  }) => invoke<PipelineProgressSnapshot>("start_pipeline", { payload }),
 
-  controlPipeline: (action: "pause" | "resume" | "cancel", chapterId?: string | null) =>
-    invoke<void>("control_pipeline", { action, chapterId: chapterId ?? null }),
+  controlPipeline: (
+    action: "pause" | "resume" | "cancel",
+    queueId?: string | null,
+    chapterId?: string | null
+  ) =>
+    invoke<void>("control_pipeline", {
+      queueId: queueId ?? null,
+      action,
+      chapterId: chapterId ?? null,
+    }),
+  removeQueue: (queueId: string) => invoke<void>("remove_queue", { queueId }),
   getPipelineState: () =>
-    invoke<[PipelineProgressSnapshot | null, LlmRequestEvent[], FishRequestEvent[]]>(
+    invoke<[PipelineProgressSnapshot[], LlmRequestEvent[], FishRequestEvent[]]>(
       "get_pipeline_state"
     ),
-  clearTraces: (target: "llm" | "fish" | "all") =>
-    invoke<void>("clear_traces", { target }),
+  clearTraces: (target: "llm" | "fish" | "all", queueId?: string | null) =>
+    invoke<void>("clear_traces", { target, queueId: queueId ?? null }),
 
   inspectProxyRoutes: () => invoke<[ResolvedProxy, ResolvedProxy]>("inspect_proxy_routes"),
   probeProxy: (proxyUrl: string) => invoke<ProxyProbeResult>("probe_proxy", { proxyUrl }),
@@ -163,6 +175,8 @@ export const api = {
 
   onPipelineProgress: (cb: (snap: PipelineProgressSnapshot) => void): Promise<UnlistenFn> =>
     listen<PipelineProgressSnapshot>("pipeline:progress", (e) => cb(e.payload)),
+  onPipelineFinished: (cb: (ev: QueueFinishedEvent) => void): Promise<UnlistenFn> =>
+    listen<QueueFinishedEvent>("pipeline:finished", (e) => cb(e.payload)),
   onLlmTrace: (cb: (ev: LlmRequestEvent) => void): Promise<UnlistenFn> =>
     listen<LlmRequestEvent>("llm:trace", (e) => cb(e.payload)),
   onFishTrace: (cb: (ev: FishRequestEvent) => void): Promise<UnlistenFn> =>

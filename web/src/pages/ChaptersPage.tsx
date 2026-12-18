@@ -38,7 +38,8 @@ export function ChaptersPage() {
     openReviewChapter,
     playPlaylist,
     setNav,
-    setPipelineRunning,
+    upsertQueueSnapshot,
+    setActiveQueueId,
     confirmAction,
     notify,
   } = useAppStore();
@@ -154,21 +155,23 @@ export function ChaptersPage() {
       notify("warning", "请先勾选至少一个章节");
       return;
     }
-    setNav("queue");
-    setPipelineRunning(true);
     try {
-      await api.startPipeline({
+      const snap = await api.startPipeline({
+        book_id: activeProject.book.id,
         chapter_ids: ids,
         workflow_mode: mode,
         force_reannotate: forceReannotate,
         bypass_cache: forceReannotate,
       });
-      await refreshActiveProject();
-      notify("success", `已完成 ${ids.length} 个章节的处理调度`);
+      upsertQueueSnapshot(snap);
+      setActiveQueueId(snap.queue_id);
+      setNav("queue");
+      notify(
+        "success",
+        `已创建独立队列「${snap.label}」，可随时返回继续为本书或其他小说创建新队列`
+      );
     } catch (err) {
-      notify("error", `流水线执行异常：${String(err)}`);
-    } finally {
-      setPipelineRunning(false);
+      notify("error", `启动队列失败：${String(err)}`);
     }
   };
 
@@ -232,8 +235,28 @@ export function ChaptersPage() {
     <div className="flex h-full flex-col">
       {/* 顶部工具栏 */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--nv-border)] px-6 py-4">
-        <div className="flex items-center gap-3">
-          <h1 className="text-lg font-semibold">{activeProject.book.title}</h1>
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <h1 className="text-lg font-semibold">{activeProject.book.title}</h1>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--nv-text-muted)] tabular-nums">
+              <span>正文 {(activeProject.book_totals?.total_chars ?? 0).toLocaleString()} 字</span>
+              <span>·</span>
+              <span>
+                本书累计 Token{" "}
+                <strong className="font-semibold text-[var(--nv-text)]">
+                  {(activeProject.book_totals?.llm_total_tokens ?? 0).toLocaleString()}
+                </strong>
+              </span>
+              <span>·</span>
+              <span>
+                累计语音{" "}
+                <strong className="font-semibold text-[var(--nv-text)]">
+                  {(activeProject.book_totals?.fish_chars ?? 0).toLocaleString()}
+                </strong>{" "}
+                字符
+              </span>
+            </div>
+          </div>
           <UiSelect
             value={filterStatus}
             onValueChange={setFilterStatus}
