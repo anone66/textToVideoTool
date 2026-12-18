@@ -1414,7 +1414,10 @@ fn apply_update_zip_impl(
 ) -> Result<(bool, String), String> {
     let stage = std::env::temp_dir().join(format!("nv_stage_{}", std::process::id()));
     let staged_root = stage_update_zip(zip_path, &stage).map_err(|e| e.to_string())?;
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = write_windows_deferred_update_script(
             &staged_root,
             &state.paths.app_root,
@@ -1423,20 +1426,34 @@ fn apply_update_zip_impl(
             true,
         )
         .map_err(|e| e.to_string())?;
-        let _ = std::process::Command::new("cmd.exe")
-            .args(["/c", &script.to_string_lossy()])
-            .spawn();
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script.to_string_lossy(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("启动后台无损更新进程失败：{e}"))?;
         let app_exit = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(700));
+            std::thread::sleep(Duration::from_millis(600));
             app_exit.exit(0);
         });
         Ok((
             true,
-            "更新包校验完成！软件即将自动关闭并在严格保留 data/ 的前提下替换程序文件并重启。"
+            "更新包校验完成！软件即将自动关闭并在后台静默替换程序文件（严格保留 data/），完成后自动重启。"
                 .to_string(),
         ))
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
         let items = novelvoice_infra::apply_staged_update_in_place(
             &staged_root,
             &state.paths.app_root,

@@ -3,6 +3,23 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 去除 Windows `fs::canonicalize()` 产生的 `\\?\` 扩展路径前缀，避免 robocopy / PowerShell / 外部工具和 UI 路径异常。
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
+}
+
 fn is_writable_dir(path: &Path) -> bool {
     if fs::create_dir_all(path).is_err() {
         return false;
@@ -46,12 +63,12 @@ impl PortablePaths {
         let app_root = base_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(detect_app_root);
-        let app_root = fs::canonicalize(&app_root).unwrap_or(app_root);
+        let app_root = canonicalize_clean(&app_root);
         let resources_dir = app_root.join("resources");
 
         let paths = if let Some(forced) = force_data_dir {
             let _ = fs::create_dir_all(forced);
-            let data_dir = fs::canonicalize(forced).unwrap_or_else(|_| forced.to_path_buf());
+            let data_dir = canonicalize_clean(forced);
             Self {
                 app_root,
                 resources_dir,

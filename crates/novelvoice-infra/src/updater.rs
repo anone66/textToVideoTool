@@ -584,7 +584,27 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 生成 Windows 后台无损更新脚本（等待进程退出 -> robocopy /XD data -> 重启）。
+fn clean_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let cleaned = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    };
+    cleaned.trim_end_matches(['\\', '/']).to_string()
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// 生成 Windows 静默后台无损更新 PowerShell 脚本：
+/// - 彻底去除 `\\?\` 扩展路径前缀，完整支持中文/空格/特殊字符路径；
+/// - 轮询等待旧进程退出，带重命名兜底与最多 20 秒文件锁重试，可靠替换 `NovelVoice.exe` 与 `resources/`；
+/// - 严格跳过顶层 `data/` 目录；记录更新日志至 `data/logs/updater.log`；
+/// - 校验新程序替换完成后自动重启并清理临时目录。
 pub fn write_windows_deferred_update_script(
     staged_root: &Path,
     app_root: &Path,
@@ -592,37 +612,163 @@ pub fn write_windows_deferred_update_script(
     cleanup_dir: &Path,
     relaunch_exe: bool,
 ) -> Result<PathBuf, UpdateError> {
-    let script_path = std::env::temp_dir().join(format!("novelvoice_update_{pid}.bat"));
-    let exe_path = app_root.join("NovelVoice.exe");
-    let src_arg = staged_root.to_string_lossy().trim_end_matches('\\').to_string();
-    let dst_arg = app_root.to_string_lossy().trim_end_matches('\\').to_string();
-    let cleanup_arg = cleanup_dir.to_string_lossy().trim_end_matches('\\').to_string();
+    let script_path = std::env::temp_dir().join(format!("novelvoice_update_{pid}.ps1"));
+    let src_arg = clean_windows_path(staged_root);
+    let dst_arg = clean_windows_path(app_root);
+    let cleanup_arg = clean_windows_path(cleanup_dir);
+    let exe_arg = format!(r"{dst_arg}\NovelVoice.exe");
+    let log_arg = format!(r"{dst_arg}\data\logs\updater.log");
 
-    let mut lines = vec![
-        "@echo off".to_string(),
-        "chcp 65001 >nul".to_string(),
-        format!("set PID={pid}"),
-        ":waitloop".to_string(),
-        r#"tasklist /FI "PID eq %PID%" /NH 2>NUL | find /I "%PID%" >NUL"#.to_string(),
-        "if not errorlevel 1 (".to_string(),
-        "  ping -n 2 127.0.0.1 >NUL".to_string(),
-        "  goto waitloop".to_string(),
-        ")".to_string(),
-        "ping -n 2 127.0.0.1 >NUL".to_string(),
-        format!(r#"robocopy "{src_arg}" "{dst_arg}" /E /XD data /R:5 /W:1 >NUL"#),
-        format!(r#"rmdir /S /Q "{cleanup_arg}" 2>NUL"#),
-    ];
-    if relaunch_exe {
-        lines.push(format!(
-            r#"if exist "{}" start "" "{}""#,
-            exe_path.display(),
-            exe_path.display()
-        ));
-    }
-    lines.push(r#"del "%~f0" 2>NUL"#.to_string());
+    let relaunch_flag = if relaunch_exe { "$true" } else { "$false" };
 
+    let script = format!(
+r#"$ErrorActionPreference = 'Stop'
+$targetPid = {pid}
+$srcRoot = {src_q}
+$dstRoot = {dst_q}
+$cleanupDir = {cleanup_q}
+$exePath = {exe_q}
+$logPath = {log_q}
+$relaunch = {relaunch_flag}
+
+function Write-Log([string]$msg) {{
+    try {{
+        $logDir = Split-Path -Parent $logPath
+        if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {{
+            New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        }}
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8
+    }} catch {{}}
+}}
+
+function Copy-FileWithRetry([string]$srcFile, [string]$dstFile) {{
+    $parent = Split-Path -Parent $dstFile
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {{
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }}
+    $expectedLen = (Get-Item -LiteralPath $srcFile).Length
+    for ($attempt = 1; $attempt -le 40; $attempt++) {{
+        try {{
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+            if ((Test-Path -LiteralPath $dstFile) -and ((Get-Item -LiteralPath $dstFile).Length -eq $expectedLen)) {{
+                return $true
+            }}
+        }} catch {{
+            # 若目标 EXE 仍被杀软/WebView2 短暂占用，尝试改名腾位后重新复制
+            try {{
+                if (Test-Path -LiteralPath $dstFile) {{
+                    $bak = "$dstFile.old"
+                    if (Test-Path -LiteralPath $bak) {{
+                        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                    }}
+                    Move-Item -LiteralPath $dstFile -Destination $bak -Force -ErrorAction SilentlyContinue
+                    Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+                    if ((Test-Path -LiteralPath $dstFile) -and ((Get-Item -LiteralPath $dstFile).Length -eq $expectedLen)) {{
+                        Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+                        return $true
+                    }}
+                }}
+            }} catch {{}}
+        }}
+        Start-Sleep -Milliseconds 500
+    }}
+    return $false
+}}
+
+Write-Log "Updater started. PID=$targetPid, src=$srcRoot, dst=$dstRoot"
+
+# 规范化源路径为 .NET 完整路径，防止 Windows 8.3 短路径（如 ADMINI~1）导致 Substring 截断错位
+$srcRoot = (Get-Item -LiteralPath $srcRoot).FullName.TrimEnd('\', '/')
+if (-not (Test-Path -LiteralPath $dstRoot)) {{
+    New-Item -ItemType Directory -Force -Path $dstRoot | Out-Null
+}}
+$dstRoot = (Get-Item -LiteralPath $dstRoot).FullName.TrimEnd('\', '/')
+$exePath = Join-Path $dstRoot 'NovelVoice.exe'
+
+# 1. 等待主程序进程完全退出（最长 30 秒）
+for ($i = 0; $i -lt 120; $i++) {{
+    $proc = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+    if (-not $proc) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 500
+
+# 2. 递归复制除顶层 data/ 之外的全部程序文件
+$failedCount = 0
+$copiedCount = 0
+try {{
+    $topItems = Get-ChildItem -LiteralPath $srcRoot -Force
+    foreach ($item in $topItems) {{
+        if ($item.Name -ieq 'data') {{
+            Write-Log "Skipped protected directory: data"
+            continue
+        }}
+        if ($item.PSIsContainer) {{
+            $files = Get-ChildItem -LiteralPath $item.FullName -File -Recurse -Force
+            foreach ($f in $files) {{
+                $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+                $dest = Join-Path $dstRoot $rel
+                if (Copy-FileWithRetry $f.FullName $dest) {{
+                    $copiedCount++
+                }} else {{
+                    $failedCount++
+                    Write-Log "FAILED to copy: $rel"
+                }}
+            }}
+        }} else {{
+            $dest = Join-Path $dstRoot $item.Name
+            if (Copy-FileWithRetry $item.FullName $dest) {{
+                $copiedCount++
+            }} else {{
+                $failedCount++
+                Write-Log "FAILED to copy: $($item.Name)"
+            }}
+        }}
+    }}
+}} catch {{
+    $failedCount++
+    Write-Log "Updater exception: $($_.Exception.Message)"
+}}
+
+Write-Log "Copy finished: copied=$copiedCount, failed=$failedCount"
+
+# 3. 清理暂存目录与旧备份
+try {{
+    $oldExe = "$exePath.old"
+    if (Test-Path -LiteralPath $oldExe) {{
+        Remove-Item -LiteralPath $oldExe -Force -ErrorAction SilentlyContinue
+    }}
+    if ($cleanupDir -and (Test-Path -LiteralPath $cleanupDir)) {{
+        Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+}} catch {{}}
+
+# 4. 自动启动新版程序
+if ($relaunch -and (Test-Path -LiteralPath $exePath)) {{
+    Write-Log "Relaunching $exePath"
+    Start-Process -FilePath $exePath -WorkingDirectory $dstRoot
+}}
+
+# 5. 自清理更新脚本
+try {{
+    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}} catch {{}}
+"#,
+        pid = pid,
+        src_q = ps_single_quote(&src_arg),
+        dst_q = ps_single_quote(&dst_arg),
+        cleanup_q = ps_single_quote(&cleanup_arg),
+        exe_q = ps_single_quote(&exe_arg),
+        log_q = ps_single_quote(&log_arg),
+        relaunch_flag = relaunch_flag,
+    );
+
+    // 写入 UTF-8 with BOM，确保 Windows PowerShell 5.1 正确解析中文路径与注释
     let mut fp = File::create(&script_path)?;
-    fp.write_all((lines.join("\r\n") + "\r\n").as_bytes())?;
+    fp.write_all(&[0xEF, 0xBB, 0xBF])?;
+    let crlf = script.replace("\r\n", "\n").replace('\n', "\r\n");
+    fp.write_all(crlf.as_bytes())?;
     Ok(script_path)
 }
 
@@ -669,5 +815,23 @@ mod tests {
             fs::read_to_string(app_root.join("data/config.json")).unwrap(),
             "user-real-data"
         );
+    }
+
+    #[test]
+    fn windows_update_script_strips_verbatim_prefix_and_protects_data() {
+        let staged = Path::new(r"\\?\C:\Users\demo\AppData\Local\Temp\nv_stage_1\NovelVoice");
+        let app = Path::new(r"\\?\D:\工具\NovelVoice\");
+        let cleanup = Path::new(r"\\?\C:\Users\demo\AppData\Local\Temp\nv_stage_1");
+        let script = write_windows_deferred_update_script(staged, app, 424242, cleanup, true)
+            .expect("should write ps1 script");
+        let bytes = fs::read(&script).unwrap();
+        let _ = fs::remove_file(&script);
+        // UTF-8 BOM
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        let content = String::from_utf8(bytes[3..].to_vec()).unwrap();
+        assert!(!content.contains(r"\\?\"));
+        assert!(content.contains(r"'D:\工具\NovelVoice'"));
+        assert!(content.contains(r"'D:\工具\NovelVoice\NovelVoice.exe'"));
+        assert!(content.contains("-ieq 'data'"));
     }
 }
