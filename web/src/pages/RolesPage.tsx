@@ -899,9 +899,43 @@ export function RolesPage() {
             {currentChar && !currentChar.is_special && (
               <section className="rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <ImageIcon className="h-4 w-4 text-[var(--nv-primary)]" />
-                    <h3 className="text-sm font-semibold">固定角色定妆照（多镜头一致性参考图）</h3>
+                    <h3 className="text-sm font-semibold">
+                      固定角色参考图（
+                      {(activeProject?.book.character_sheet_mode || "body_base") === "body_base"
+                        ? "全身素体体态参考 · 便于自由换装"
+                        : "标准着装定妆照"}
+                      ）
+                    </h3>
+                    {activeProject && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const nextMode =
+                            (activeProject.book.character_sheet_mode || "body_base") === "body_base"
+                              ? "costumed"
+                              : "body_base";
+                          await api.updateBook({
+                            ...activeProject.book,
+                            character_sheet_mode: nextMode,
+                          });
+                          await refreshActiveProject();
+                          notify(
+                            "info",
+                            nextMode === "body_base"
+                              ? "已切换为「全身素体体态参考」模式（突出身材体态与相貌，分镜按剧情换装）"
+                              : "已切换为「标准着装定妆照」模式"
+                          );
+                        }}
+                        className="rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2 py-0.5 text-[11px] text-[var(--nv-primary)] hover:border-[var(--nv-primary)]"
+                      >
+                        切换为
+                        {(activeProject.book.character_sheet_mode || "body_base") === "body_base"
+                          ? "着装定妆"
+                          : "素体体态"}
+                      </button>
+                    )}
                     {currentChar.ref_image_locked && (
                       <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600">
                         已锁定
@@ -969,13 +1003,13 @@ export function RolesPage() {
                   <div className="flex flex-col justify-between space-y-2">
                     <label className="space-y-1 text-xs">
                       <span className="font-medium text-[var(--nv-text-muted)]">
-                        外貌与标志服饰设定（生图与分镜自动继承，建议写清发型发色、五官气质与常穿衣物）
+                        体型体态与永久外貌设定（用于生成全身素体参考图与多镜头锁脸：建议写清身高比例、体型胖瘦、肤色、五官相貌与发型发色）
                       </span>
                       <textarea
                         rows={4}
                         value={appearanceInput}
                         onChange={(e) => setAppearanceInput(e.target.value)}
-                        placeholder="例如：二十岁出头清瘦青年，黑发高束以青布发带固定，剑眉星目，身着洗得发白的玄色窄袖长衫，腰佩一柄无鞘铁剑..."
+                        placeholder="例如：身高约182cm，身形清瘦挺拔、肩宽腰窄，肤色偏白，剑眉星目、鼻梁高挺，乌黑长发高束，眼神沉静锐利..."
                         className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-xs leading-relaxed outline-none focus:border-[var(--nv-primary)]"
                       />
                     </label>

@@ -20,7 +20,8 @@ export type AgeGroup = "child" | "teen" | "young" | "middle" | "elder";
 export type MasteringPreset = "broadcast" | "fast_pass_through" | "audiophile";
 export type LlmApiFormat = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
 export type ImageApiFormat = "gemini_image" | "openai_images" | "doubao_seedream" | "dashscope_wanx";
-export type ShotGranularity = "smart" | "paragraph" | "segment";
+export type ShotGranularity = "on_demand" | "smart" | "paragraph" | "segment";
+export type CharacterSheetMode = "body_base" | "costumed";
 export type ShotStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
 export interface Book {
@@ -41,6 +42,7 @@ export interface Book {
   visual_negative_prompt: string;
   aspect_ratio: string;
   shot_granularity: ShotGranularity;
+  character_sheet_mode?: CharacterSheetMode;
   schema_version: number;
   created_at: string;
   updated_at: string;

@@ -47,9 +47,9 @@
       "age_group": "young",
       "personality": "",
       "speech_style": "",
-      "appearance_prompt": "",
+      "appearance_prompt": "身高体态胖瘦、五官相貌、发型发色等永久外貌特征",
       "importance": "minor"
     }
-  ],
+  ],{VISUAL_ANNOTATION_JSON_SCHEMA}
   "summary": "本批内容的一两句剧情摘要（<=80字）"
-}
+}{VISUAL_ANNOTATION_RULES}

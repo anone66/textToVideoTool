@@ -295,8 +295,10 @@ impl FromStr for AgeGroup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ShotGranularity {
-    /// 智能分镜（按场景/动作/镜头切换合并相邻片段，约 6~15 秒一图）
+    /// 按需关键帧（推荐默认）：在 LLM 处理文字过程中自主判断，仅当环境/时空明显变更或有必要出图时产出画面
     #[default]
+    OnDemand,
+    /// 智能密集分镜（按场景/动作/镜头切换合并相邻片段，约 6~15 秒一图）
     Smart,
     /// 按自然段一图
     Paragraph,
@@ -307,6 +309,7 @@ pub enum ShotGranularity {
 impl ShotGranularity {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::OnDemand => "on_demand",
             Self::Smart => "smart",
             Self::Paragraph => "paragraph",
             Self::Segment => "segment",
@@ -318,7 +321,8 @@ impl FromStr for ShotGranularity {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "smart" | "" => Ok(Self::Smart),
+            "on_demand" | "keyframe" | "" => Ok(Self::OnDemand),
+            "smart" => Ok(Self::Smart),
             "paragraph" => Ok(Self::Paragraph),
             "segment" => Ok(Self::Segment),
             other => Err(format!("未知 ShotGranularity: {other}")),
@@ -373,6 +377,10 @@ fn default_visual_style_preset() -> String {
 
 fn default_none_status() -> String {
     "none".to_string()
+}
+
+fn default_character_sheet_mode() -> String {
+    "body_base".to_string()
 }
 
 fn default_scene_id() -> String {
@@ -457,6 +465,9 @@ pub struct Book {
     pub aspect_ratio: String,
     #[serde(default)]
     pub shot_granularity: ShotGranularity,
+    /// 角色固定参考图模式："body_base"（全身素体体态参考，极简打底便于换装） | "costumed"（标准着装定妆照）
+    #[serde(default = "default_character_sheet_mode")]
+    pub character_sheet_mode: String,
     #[serde(default = "default_schema_version")]
     pub schema_version: i32,
     #[serde(default = "utc_now_iso")]
@@ -485,7 +496,8 @@ impl Default for Book {
             visual_style_prompt: String::new(),
             visual_negative_prompt: String::new(),
             aspect_ratio: default_aspect_ratio(),
-            shot_granularity: ShotGranularity::Smart,
+            shot_granularity: ShotGranularity::OnDemand,
+            character_sheet_mode: default_character_sheet_mode(),
             schema_version: 2,
             created_at: now.clone(),
             updated_at: now,

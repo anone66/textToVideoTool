@@ -44,6 +44,7 @@ pub use renderer::{
 pub use segmenter::{SegmentOptions, is_scene_break, segment_chapter};
 pub use storyboard::{
     RollingSceneState, StoryboardChunkHook, StoryboardDirector, StoryboardPlanResult,
-    build_character_sheet_prompt, validate_and_normalize_batch_shots,
+    VisualTriggerItem, build_character_sheet_prompt, build_shots_from_visual_triggers,
+    validate_and_normalize_batch_shots,
 };
 pub use voice_resolver::{extract_reference_id, resolve_voice_for_character};

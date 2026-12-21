@@ -19,7 +19,12 @@ import {
 import { UiSelect, UiSwitch } from "@/components/ui";
 import { api, pickDirectory } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import type { ChapterStatus, ShotGranularity, WorkflowMode } from "@/types/models";
+import type {
+  ChapterStatus,
+  CharacterSheetMode,
+  ShotGranularity,
+  WorkflowMode,
+} from "@/types/models";
 
 const STATUS_META: Record<ChapterStatus, { label: string; tone: string }> = {
   raw: { label: "未处理", tone: "bg-slate-500/10 text-slate-500" },
@@ -404,16 +409,32 @@ export function ChaptersPage() {
             <Clapperboard className="h-3.5 w-3.5" />
             导出剪映草稿
           </button>
+          <div
+            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+              activeProject.book.enable_visual_pipeline
+                ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                : "border-[var(--nv-border)] text-[var(--nv-text-muted)]"
+            }`}
+            title="开启后，一键全自动会在 LLM 处理文本时按需产出章节过程图与角色参考图"
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
+            <span>自动出图</span>
+            <UiSwitch
+              checked={Boolean(activeProject.book.enable_visual_pipeline)}
+              onCheckedChange={(checked) =>
+                void updateBookVisual({ enable_visual_pipeline: checked })
+              }
+            />
+          </div>
           <button
             onClick={() => setShowVisualBar((v) => !v)}
             className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
-              activeProject.book.enable_visual_pipeline || showVisualBar
+              showVisualBar
                 ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
                 : "border-[var(--nv-border)] text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)]"
             }`}
           >
-            <ImageIcon className="h-3.5 w-3.5" />
-            分镜视觉{activeProject.book.enable_visual_pipeline ? " · 已开启" : ""}
+            画风/分镜设置
           </button>
           <button
             onClick={() => refreshActiveProject()}
@@ -444,11 +465,11 @@ export function ChaptersPage() {
               </div>
             </div>
             <span className="text-[11px] text-[var(--nv-text-muted)]">
-              关闭时零额外 Token；也可随时在「审校页 → 分镜视图」按单章手动规划与出图
+              推荐「LLM 按需触发」：在批注文本的同一次 LLM 请求中自主判断环境大变/名场面才出图（零额外全章 Token）
             </span>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
             <div className="space-y-1">
               <span className="block font-medium text-[var(--nv-text-muted)]">全局画风预设</span>
               <UiSelect
@@ -487,17 +508,33 @@ export function ChaptersPage() {
             </div>
 
             <div className="space-y-1">
-              <span className="block font-medium text-[var(--nv-text-muted)]">分镜出图粒度</span>
+              <span className="block font-medium text-[var(--nv-text-muted)]">过程图触发策略</span>
               <UiSelect
                 size="sm"
-                value={activeProject.book.shot_granularity || "smart"}
+                value={activeProject.book.shot_granularity || "on_demand"}
                 onValueChange={(v) =>
                   void updateBookVisual({ shot_granularity: v as ShotGranularity })
                 }
                 options={[
-                  { value: "smart", label: "智能分镜（推荐，约 6~15s 一图）" },
+                  { value: "on_demand", label: "LLM 按需触发（推荐，环境大变/必要时出图）" },
+                  { value: "smart", label: "智能密集分镜（约 6~15s 一图）" },
                   { value: "paragraph", label: "按自然段一图" },
                   { value: "segment", label: "严格每句一图" },
+                ]}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <span className="block font-medium text-[var(--nv-text-muted)]">角色参考图模式</span>
+              <UiSelect
+                size="sm"
+                value={activeProject.book.character_sheet_mode || "body_base"}
+                onValueChange={(v) =>
+                  void updateBookVisual({ character_sheet_mode: v as CharacterSheetMode })
+                }
+                options={[
+                  { value: "body_base", label: "全身素体体态参考（推荐，便于自由换装）" },
+                  { value: "costumed", label: "标准着装定妆照（固定常服）" },
                 ]}
               />
             </div>

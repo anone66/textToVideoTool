@@ -262,9 +262,14 @@ impl VisualScheduler {
             .catalog
             .resolve_visual_style_prompt(&book.visual_style_preset, &book.visual_style_prompt);
 
+        let is_body_base = !book
+            .character_sheet_mode
+            .trim()
+            .eq_ignore_ascii_case("costumed");
         let mut refs: Vec<ReferenceImageInput> = Vec::new();
         let mut ref_hashes: Vec<(String, String)> = Vec::new();
         let mut char_notes: Vec<String> = Vec::new();
+        let mut has_body_base_char_ref = false;
 
         for cid in shot.character_ids.iter().take(3) {
             if let Some(ch) = chars_by_id.get(cid) {
@@ -280,7 +285,12 @@ impl VisualScheduler {
                     let p = PathBuf::from(&ch.ref_image_path);
                     if p.is_file() {
                         if let Ok(h) = hash_file_sha256(&p) {
-                            let label = format!("character:{}", ch.name);
+                            let label = if is_body_base {
+                                has_body_base_char_ref = true;
+                                format!("character_body:{}", ch.name)
+                            } else {
+                                format!("character:{}", ch.name)
+                            };
                             refs.push(ReferenceImageInput {
                                 label: label.clone(),
                                 path: p,
@@ -321,6 +331,9 @@ impl VisualScheduler {
             prompt_parts.push(format!("出场人物：{}", char_notes.join("；")));
         }
         prompt_parts.push(format!("画面内容：{}", shot.visual_prompt.trim()));
+        if has_body_base_char_ref {
+            prompt_parts.push("服装一致性提醒：角色参考图为全身素体体态参考，请严格保持其五官相貌、发型与身高胖瘦体态，同时务必按「画面内容」为其穿着贴合剧情与时代背景的完整服饰（不要保留打底服）。".to_string());
+        }
         prompt_parts.push("严格要求：画面纯净，严禁包含任何字幕、对话框、汉字/英文文字或水印。".to_string());
 
         (

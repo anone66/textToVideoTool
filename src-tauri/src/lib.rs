@@ -1132,13 +1132,13 @@ async fn start_pipeline(
     let image_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
     let bgm_tracks = state.config_store.load_bgm_tracks();
 
-    let image_client = if book.enable_visual_pipeline {
+    let (image_client, image_client_error) = if book.enable_visual_pipeline {
         let img_profile = cfg.find_image_profile(&book.image_profile_id);
         let img_key = state.secrets.lock().get(&img_profile.secret_key_name);
         let app_for_img = app.clone();
         let state_for_img = Arc::clone(state.inner());
         let qid_for_img = queue_id.clone();
-        ImageClient::new(
+        match ImageClient::new(
             img_profile,
             img_key,
             cfg.proxy.clone(),
@@ -1153,11 +1153,12 @@ async fn start_pipeline(
                 }
                 let _ = app_for_img.emit("image:trace", &ev);
             })),
-        )
-        .ok()
-        .map(Arc::new)
+        ) {
+            Ok(cli) => (Some(Arc::new(cli)), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let orchestrator = Arc::new(PipelineOrchestrator {
@@ -1169,6 +1170,7 @@ async fn start_pipeline(
         llm_client,
         fish_client,
         image_client,
+        image_client_error,
         image_cache: Some(image_cache),
         project_dir: Some(project_dir),
     });

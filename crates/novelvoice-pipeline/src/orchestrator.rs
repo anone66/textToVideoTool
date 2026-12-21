@@ -9,8 +9,8 @@ use novelvoice_core::{
     segment_chapter,
 };
 use novelvoice_domain::{
-    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline, WorkflowMode,
-    utc_now_iso,
+    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline, ShotGranularity,
+    WorkflowMode, utc_now_iso,
 };
 use novelvoice_infra::ResourceCatalog;
 use novelvoice_storage::{ClipCache, ImageCache, ProjectRepository};
@@ -211,6 +211,7 @@ pub struct PipelineOrchestrator {
     pub llm_client: Option<Arc<LlmClient>>,
     pub fish_client: Option<Arc<FishAudioClient>>,
     pub image_client: Option<Arc<ImageClient>>,
+    pub image_client_error: Option<String>,
     pub image_cache: Option<ImageCache>,
     pub project_dir: Option<PathBuf>,
 }
@@ -641,11 +642,14 @@ impl PipelineOrchestrator {
                     return mark_cancelled();
                 }
 
-                // ---------- 阶段 1：切分 & LLM 批注 ----------
+                // ---------- 阶段 1：切分 & LLM 批注（若开启按需出图则同步产出关键帧触发点） ----------
                 let mut segments = orch.repo.list_segments(&ch.id).unwrap_or_default();
                 let needs_annot = force_reannotate
                     || segments.is_empty()
                     || matches!(ch.status, ChapterStatus::Raw | ChapterStatus::Failed);
+                let enable_on_demand_visual = book_c.enable_visual_pipeline
+                    && book_c.shot_granularity == ShotGranularity::OnDemand;
+                let mut stage1_ran_on_demand_visual = false;
 
                 if needs_annot {
                     let Some(llm) = orch.llm_client.clone() else {
@@ -713,6 +717,7 @@ impl PipelineOrchestrator {
                             "",
                             "",
                             true,
+                            enable_on_demand_visual,
                             llm_s,
                             Some(Arc::clone(&gate)),
                             Some(Arc::new(move |done, total, p_tok, c_tok, out_tok| {
@@ -746,6 +751,14 @@ impl PipelineOrchestrator {
                                 let _ = orch.repo.upsert_character(nc, false);
                             }
                             let _ = orch.repo.replace_chapter_segments(&ch.id, &res.segments);
+                            if enable_on_demand_visual {
+                                stage1_ran_on_demand_visual = true;
+                                if !res.visual_shots.is_empty() {
+                                    let _ = orch
+                                        .repo
+                                        .replace_chapter_shots(&ch.id, &res.visual_shots);
+                                }
+                            }
                             let _ = orch.repo.update_chapter_status(
                                 &ch.id,
                                 ChapterStatus::Annotated,
@@ -1095,90 +1108,178 @@ impl PipelineOrchestrator {
                         }
 
                         // ---------- 阶段 4（可选）：上下文分镜规划 + 双参考图生图 ----------
+                        let mut visual_tail_note = String::new();
                         if book_c.enable_visual_pipeline {
-                            if let (Some(llm), Some(img_cli), Some(img_cache), Some(pdir)) = (
-                                orch.llm_client.clone(),
-                                orch.image_client.clone(),
-                                orch.image_cache.clone(),
-                                orch.project_dir.clone(),
-                            ) {
-                                update_track(&|t| {
-                                    t.stage = "visual_planning".to_string();
-                                    t.export_status = "done".to_string();
-                                    t.visual_status = "running".to_string();
-                                    t.detail = "正在规划上下文分镜...".to_string();
-                                });
-                                let mut shots = orch.repo.list_chapter_shots(&ch.id).unwrap_or_default();
-                                if shots.is_empty() {
-                                    let chars_all = orch.repo.list_characters().unwrap_or_default();
-                                    let director = StoryboardDirector::new(orch.catalog.clone());
-                                    if let Ok(plan_res) = director
-                                        .plan_chapter(
-                                            &book_c,
-                                            &ch,
-                                            &segments,
-                                            &chars_all,
-                                            Some(&ch_timeline),
-                                            &llm,
-                                            Some(Arc::clone(&gate)),
-                                            None,
-                                        )
-                                        .await
-                                    {
-                                        for ul in &plan_res.usage_logs {
-                                            let _ = orch.repo.add_usage_log(ul);
-                                        }
-                                        if !plan_res.cancelled {
-                                            let _ = orch.repo.replace_chapter_shots(&ch.id, &plan_res.shots);
-                                            shots = plan_res.shots;
+                            if let Some(img_cli) = orch.image_client.clone() {
+                                if let (Some(img_cache), Some(pdir)) =
+                                    (orch.image_cache.clone(), orch.project_dir.clone())
+                                {
+                                    let mut shots =
+                                        orch.repo.list_chapter_shots(&ch.id).unwrap_or_default();
+                                    let mut plan_err_msg: Option<String> = None;
+
+                                    // 若阶段 1 已按需产出分镜触发点，直接使用（零额外全章 LLM 规划）；
+                                    // 否则（如旧已标注章节或智能/按段/逐句模式）再调用分镜导演规划
+                                    if shots.is_empty() && !stage1_ran_on_demand_visual {
+                                        if let Some(llm) = orch.llm_client.clone() {
+                                            update_track(&|t| {
+                                                t.stage = "visual_planning".to_string();
+                                                t.export_status = "done".to_string();
+                                                t.visual_status = "running".to_string();
+                                                t.detail = "正在规划上下文分镜...".to_string();
+                                            });
+                                            let chars_all =
+                                                orch.repo.list_characters().unwrap_or_default();
+                                            let director =
+                                                StoryboardDirector::new(orch.catalog.clone());
+                                            match director
+                                                .plan_chapter(
+                                                    &book_c,
+                                                    &ch,
+                                                    &segments,
+                                                    &chars_all,
+                                                    Some(&ch_timeline),
+                                                    &llm,
+                                                    Some(Arc::clone(&gate)),
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                Ok(plan_res) => {
+                                                    for ul in &plan_res.usage_logs {
+                                                        let _ = orch.repo.add_usage_log(ul);
+                                                    }
+                                                    if !plan_res.cancelled {
+                                                        let _ = orch.repo.replace_chapter_shots(
+                                                            &ch.id,
+                                                            &plan_res.shots,
+                                                        );
+                                                        shots = plan_res.shots;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    plan_err_msg =
+                                                        Some(format!("分镜规划失败：{e}"));
+                                                }
+                                            }
+                                        } else {
+                                            plan_err_msg =
+                                                Some("分镜规划失败：未配置 LLM 客户端".to_string());
                                         }
                                     }
-                                }
-                                if !shots.is_empty() && !gate.is_cancelled(&ch.id) {
-                                    let total_s = shots.len();
-                                    update_track(&|t| {
-                                        t.stage = "visual_generating".to_string();
-                                        t.visual_done = 0;
-                                        t.visual_total = total_s;
-                                        t.detail = format!("分镜生图 0/{total_s}");
-                                    });
-                                    let vs = Arc::new(VisualScheduler::new(
-                                        Arc::clone(&orch.repo),
-                                        img_cache,
-                                        orch.catalog.clone(),
-                                        img_cli,
-                                        pdir,
-                                    ));
-                                    let tr_v = Arc::clone(&tr_map);
-                                    let em_v = Arc::clone(&emit);
-                                    let cid_v = ch.id.clone();
-                                    let vsum = vs
-                                        .generate_chapter_visuals(
-                                            book_c.clone(),
-                                            ch.clone(),
-                                            shots,
-                                            Arc::clone(&gate),
-                                            false,
-                                            Some(Arc::new(move |done, total| {
-                                                if let Some(t) = tr_v.lock().get_mut(&cid_v) {
-                                                    t.visual_done = done;
-                                                    t.visual_total = total;
-                                                    t.detail = format!("分镜生图 {done}/{total}");
-                                                }
-                                                em_v();
-                                            })),
-                                        )
-                                        .await;
-                                    update_track(&|t| {
-                                        t.visual_done = vsum.done_shots;
-                                        t.visual_total = vsum.total_shots;
-                                        t.visual_status = if vsum.failed_shots == 0 {
-                                            "done".to_string()
+
+                                    if let Some(err_s) = plan_err_msg {
+                                        let _ = orch.repo.update_chapter_outputs(
+                                            &ch.id,
+                                            None,
+                                            None,
+                                            None,
+                                            Some("failed"),
+                                        );
+                                        update_track(&|t| {
+                                            t.visual_status = "failed".to_string();
+                                            t.detail = err_s.clone();
+                                        });
+                                        visual_tail_note = format!(" · {err_s}");
+                                    } else if shots.is_empty() {
+                                        let _ = orch.repo.update_chapter_outputs(
+                                            &ch.id,
+                                            None,
+                                            None,
+                                            None,
+                                            Some("done"),
+                                        );
+                                        update_track(&|t| {
+                                            t.visual_status = "done".to_string();
+                                        });
+                                        visual_tail_note = " · LLM 判断本章无需额外出图".to_string();
+                                    } else if !gate.is_cancelled(&ch.id) {
+                                        // 确保分镜时间戳与刚导出的音频时间轴精确对齐
+                                        align_shots_to_timeline(
+                                            &mut shots,
+                                            &ch_timeline.entries,
+                                            ch_timeline.duration_ms,
+                                        );
+                                        let _ = orch.repo.replace_chapter_shots(&ch.id, &shots);
+
+                                        let total_s = shots.len();
+                                        update_track(&|t| {
+                                            t.stage = "visual_generating".to_string();
+                                            t.export_status = "done".to_string();
+                                            t.visual_status = "running".to_string();
+                                            t.visual_done = 0;
+                                            t.visual_total = total_s;
+                                            t.detail = format!("分镜生图 0/{total_s}");
+                                        });
+                                        let vs = Arc::new(VisualScheduler::new(
+                                            Arc::clone(&orch.repo),
+                                            img_cache,
+                                            orch.catalog.clone(),
+                                            img_cli,
+                                            pdir,
+                                        ));
+                                        let tr_v = Arc::clone(&tr_map);
+                                        let em_v = Arc::clone(&emit);
+                                        let cid_v = ch.id.clone();
+                                        let vsum = vs
+                                            .generate_chapter_visuals(
+                                                book_c.clone(),
+                                                ch.clone(),
+                                                shots,
+                                                Arc::clone(&gate),
+                                                false,
+                                                Some(Arc::new(move |done, total| {
+                                                    if let Some(t) = tr_v.lock().get_mut(&cid_v) {
+                                                        t.visual_done = done;
+                                                        t.visual_total = total;
+                                                        t.detail = format!("分镜生图 {done}/{total}");
+                                                    }
+                                                    em_v();
+                                                })),
+                                            )
+                                            .await;
+                                        update_track(&|t| {
+                                            t.visual_done = vsum.done_shots;
+                                            t.visual_total = vsum.total_shots;
+                                            t.visual_status = if vsum.failed_shots == 0 {
+                                                "done".to_string()
+                                            } else if vsum.done_shots > 0 {
+                                                "partial".to_string()
+                                            } else {
+                                                "failed".to_string()
+                                            };
+                                        });
+                                        visual_tail_note = if vsum.failed_shots == 0 {
+                                            format!(
+                                                " · 出图 {}/{}",
+                                                vsum.done_shots, vsum.total_shots
+                                            )
                                         } else {
-                                            "partial".to_string()
+                                            format!(
+                                                " · 出图 {}/{}（{}失败）",
+                                                vsum.done_shots,
+                                                vsum.total_shots,
+                                                vsum.failed_shots
+                                            )
                                         };
-                                    });
+                                    }
                                 }
+                            } else {
+                                let err_s = orch.image_client_error.clone().unwrap_or_else(|| {
+                                    "生图客户端未就绪（请检查设置页生图 API 与代理）".to_string()
+                                });
+                                let _ = orch.repo.update_chapter_outputs(
+                                    &ch.id,
+                                    None,
+                                    None,
+                                    None,
+                                    Some("failed"),
+                                );
+                                update_track(&|t| {
+                                    t.visual_status = "failed".to_string();
+                                    t.detail = err_s.clone();
+                                });
+                                visual_tail_note = format!(" · {err_s}");
                             }
                         }
 
@@ -1195,7 +1296,7 @@ impl PipelineOrchestrator {
                             t.progress_done = 1;
                             t.progress_total = 1;
                             t.detail = format!(
-                                "完成 · {:.1}s · {:.1} LUFS",
+                                "完成 · {:.1}s · {:.1} LUFS{visual_tail_note}",
                                 ares.duration_sec, ares.integrated_lufs
                             );
                         });

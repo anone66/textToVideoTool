@@ -137,8 +137,8 @@ impl ProjectRepository {
                     bgm_mode, default_bgm_id, bgm_volume_db, export_dir,
                     enable_visual_pipeline, image_profile_id, visual_style_preset,
                     visual_style_prompt, visual_negative_prompt, aspect_ratio, shot_granularity,
-                    schema_version, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                    character_sheet_mode, schema_version, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     author=excluded.author,
@@ -156,6 +156,7 @@ impl ProjectRepository {
                     visual_negative_prompt=excluded.visual_negative_prompt,
                     aspect_ratio=excluded.aspect_ratio,
                     shot_granularity=excluded.shot_granularity,
+                    character_sheet_mode=excluded.character_sheet_mode,
                     schema_version=excluded.schema_version,
                     updated_at=excluded.updated_at
                 "#,
@@ -177,6 +178,11 @@ impl ProjectRepository {
                     book.visual_negative_prompt,
                     book.aspect_ratio,
                     book.shot_granularity.as_str(),
+                    if book.character_sheet_mode.trim().is_empty() {
+                        "body_base"
+                    } else {
+                        book.character_sheet_mode.trim()
+                    },
                     book.schema_version,
                     book.created_at,
                     book.updated_at,
@@ -195,7 +201,7 @@ impl ProjectRepository {
                     .get::<_, Option<String>>("shot_granularity")
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| "smart".to_string());
+                    .unwrap_or_else(|| "on_demand".to_string());
                 Ok(Book {
                     id: row.get("id")?,
                     title: row.get("title")?,
@@ -241,6 +247,12 @@ impl ProjectRepository {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "16:9".to_string()),
                     shot_granularity: ShotGranularity::from_str(&gran_str).unwrap_or_default(),
+                    character_sheet_mode: row
+                        .get::<_, Option<String>>("character_sheet_mode")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "body_base".to_string()),
                     schema_version: row.get("schema_version")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,

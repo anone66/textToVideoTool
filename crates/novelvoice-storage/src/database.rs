@@ -255,7 +255,8 @@ impl ProjectDatabase {
             ("visual_style_prompt", "TEXT DEFAULT ''"),
             ("visual_negative_prompt", "TEXT DEFAULT ''"),
             ("aspect_ratio", "TEXT NOT NULL DEFAULT '16:9'"),
-            ("shot_granularity", "TEXT NOT NULL DEFAULT 'smart'"),
+            ("shot_granularity", "TEXT NOT NULL DEFAULT 'on_demand'"),
+            ("character_sheet_mode", "TEXT NOT NULL DEFAULT 'body_base'"),
         ] {
             Self::ensure_column(conn, "book", col, def)?;
         }

@@ -413,7 +413,13 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn format_ref_caption(idx: usize, label: &str) -> String {
-    if let Some(name) = label.strip_prefix("character:") {
+    if let Some(name) = label.strip_prefix("character_body:") {
+        format!(
+            "【参考图 {} - 角色「{}」全身素体体态参考图：请严格保持该角色的五官相貌、脸型、发型发色、肤色与身高胖瘦体态比例一致；衣物服饰请完全按照下方剧情画面描述重新穿搭，切勿照搬参考图中的素色打底服】",
+            idx + 1,
+            name
+        )
+    } else if let Some(name) = label.strip_prefix("character:") {
         format!(
             "【参考图 {} - 角色「{}」固定定妆照：请严格保持该角色的面部五官、发型发色与标志性服饰风格一致】",
             idx + 1,

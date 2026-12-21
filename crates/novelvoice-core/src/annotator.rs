@@ -1,8 +1,8 @@
 //! 角色抽取、LLM 单句批标注与 100% 原文零改动保真校验。
 
 use novelvoice_domain::{
-    AgeGroup, AnnotationSettings, Chapter, Character, Gender, Segment, SegmentType, UsageLog,
-    ValidationState,
+    AgeGroup, AnnotationSettings, Chapter, Character, Gender, Segment, SegmentType, StoryboardShot,
+    UsageLog, ValidationState,
 };
 use novelvoice_infra::ResourceCatalog;
 use regex::Regex;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::control::TaskControlGate;
 use crate::llm_client::{ChatMessage, LlmCallMeta, LlmClient, LlmError};
+use crate::storyboard::{VisualTriggerItem, build_shots_from_visual_triggers};
 
 fn bracket_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -327,6 +328,7 @@ pub type ChunkProgressHook = Arc<dyn Fn(usize, usize, i64, i64, i64) + Send + Sy
 pub struct AnnotationResult {
     pub segments: Vec<Segment>,
     pub new_characters: Vec<Character>,
+    pub visual_shots: Vec<StoryboardShot>,
     pub summary: String,
     pub usage_logs: Vec<UsageLog>,
     pub cancelled: bool,
@@ -569,7 +571,7 @@ impl NovelAnnotator {
         let messages = vec![
             ChatMessage {
                 role: "system".to_string(),
-                content: "你是专业的动漫角色设定师。请根据小说节选与角色基础资料，为每个缺少外貌设定的角色补全简明、具体、便于生图模型保持一致的视觉外貌与标志性服饰描述（发型发色、脸型气质、体型、常穿服饰与配饰，<=60字）。若原文未明写外貌，请结合小说时代背景与角色身份性格合理设计固定形象。只输出严格 JSON：{\"appearances\":[{\"id\":\"角色id\",\"appearance_prompt\":\"外貌设定\"}]}".to_string(),
+                content: "你是专业的动漫角色设定师。请根据小说节选与角色基础资料，为每个缺少外貌设定的角色补全简明、具体、便于生成全身素体体态参考图与后续多镜头保持一致的永久外貌与身材体态设定（身高比例、骨架与体型胖瘦、肤色、脸型五官、瞳色、发型发色与核心气质，<=70字）。若原文未明写外貌，请结合小说时代背景与角色身份性格合理设计固定形象。只输出严格 JSON：{\"appearances\":[{\"id\":\"角色id\",\"appearance_prompt\":\"外貌与体态设定\"}]}".to_string(),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -686,7 +688,10 @@ impl NovelAnnotator {
             .collect()
     }
 
-    fn build_annotate_system_prompt(&self) -> Result<String, LlmError> {
+    fn build_annotate_system_prompt(
+        &self,
+        enable_on_demand_visual: bool,
+    ) -> Result<String, LlmError> {
         let template = self
             .catalog
             .load_prompt("segment_annotate")
@@ -705,12 +710,44 @@ impl NovelAnnotator {
         let mut moods: Vec<_> = self.catalog.bgm_moods().into_iter().collect();
         moods.sort();
 
+        let (visual_schema, visual_rules) = if enable_on_demand_visual {
+            (
+                r#"
+  "visual_triggers": [
+    {
+      "segment_id": "触发新画面的起始片段id",
+      "scene_change": true,
+      "location": "场景地点（<=20字）",
+      "time_weather": "时间/天气/光照（<=20字）",
+      "shot_type": "景别与机位（如：全景、中景、特写）",
+      "characters": ["出场角色标准名（最多3个；无人物空镜填[]）"],
+      "visual_prompt": "60~140字中文画面描写（含环境光影、人物当下具体服饰穿搭、动作神态与氛围，不含文字水印）"
+    }
+  ],"#,
+                r#"
+
+9. 【按需画面触发 visual_triggers（宁少勿滥，由你自主判断是否有必要出图）】
+   - 仅当本批文本中出现以下情况时才向 `visual_triggers` 添加条目：
+     a) 较大的环境/地点/时间天气切换（换场景、进入新空间、日夜变化、回忆切入）；
+     b) 重要角色首次亮相、显著换装或关键状态变化；
+     c) 极具视觉张力的名场面、关键动作或高潮氛围转折；
+     d) 若本批是本章第 1 块（第 1/N 块），建议在开篇首句产出 1 张开场环境建立图。
+   - 若本批全程延续同一场景且只是平稳对话/心理铺垫，**严禁硬凑，直接输出 `"visual_triggers": []`**。
+   - `scene_change`：换了新场景填 `true`，在同一场景内补关键特写/动作填 `false`。
+   - `visual_prompt` 必须明确描写人物此刻剧情中的**具体服装穿着**与动作神态（因为角色固定参考图仅用于锁定相貌与身材体态），严禁出现字幕、对话气泡或文字水印要求。"#,
+            )
+        } else {
+            ("", "")
+        };
+
         Ok(template
             .replace("{DENSITY_HINT}", density_hint(&self.settings.density))
             .replace("{EMOTIONS}", &emotions.join(", "))
             .replace("{SFX}", &sfx.join(", "))
             .replace("{SCOPED_TAGS}", &scoped_str)
-            .replace("{BGM_MOODS}", &moods.join(", ")))
+            .replace("{BGM_MOODS}", &moods.join(", "))
+            .replace("{VISUAL_ANNOTATION_JSON_SCHEMA}", visual_schema)
+            .replace("{VISUAL_ANNOTATION_RULES}", visual_rules))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -723,6 +760,7 @@ impl NovelAnnotator {
         prev_summary: &str,
         prev_chapter_tail: &str,
         auto_confirm_new_roles: bool,
+        enable_on_demand_visual: bool,
         llm_semaphore: Arc<Semaphore>,
         control_gate: Option<Arc<TaskControlGate>>,
         on_chunk_progress: Option<ChunkProgressHook>,
@@ -736,13 +774,14 @@ impl NovelAnnotator {
             return Ok(AnnotationResult {
                 segments: segments.to_vec(),
                 new_characters: Vec::new(),
+                visual_shots: Vec::new(),
                 summary: String::new(),
                 usage_logs: Vec::new(),
                 cancelled: false,
             });
         }
 
-        let system_prompt = Arc::new(self.build_annotate_system_prompt()?);
+        let system_prompt = Arc::new(self.build_annotate_system_prompt(enable_on_demand_visual)?);
         let role_bible = Arc::new(format_role_bible(characters));
         let mut prev_lines = Vec::new();
         if !prev_summary.trim().is_empty() {
@@ -804,6 +843,7 @@ impl NovelAnnotator {
             handles.push(tokio::spawn(async move {
                 let mut batch_results: HashMap<String, (Value, String, ValidationState, HashMap<String, Value>)> =
                     HashMap::new();
+                let mut batch_visual_triggers: Vec<VisualTriggerItem> = Vec::new();
                 let mut batch_usage = Vec::new();
                 let mut batch_summary = String::new();
                 let mut pending = batch;
@@ -985,6 +1025,74 @@ impl NovelAnnotator {
                         }
                     }
 
+                    if enable_on_demand_visual {
+                        if let Some(arr) = data.get("visual_triggers").and_then(Value::as_array) {
+                            for vt in arr {
+                                let seg_id = vt
+                                    .get("segment_id")
+                                    .or_else(|| vt.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                let prompt = vt
+                                    .get("visual_prompt")
+                                    .or_else(|| vt.get("prompt"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim();
+                                if seg_id.is_empty() || prompt.is_empty() {
+                                    continue;
+                                }
+                                if batch_visual_triggers
+                                    .iter()
+                                    .any(|existing| existing.segment_id == seg_id)
+                                {
+                                    continue;
+                                }
+                                let chars_vec = vt
+                                    .get("characters")
+                                    .or_else(|| vt.get("character_ids"))
+                                    .and_then(Value::as_array)
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(String::from)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                batch_visual_triggers.push(VisualTriggerItem {
+                                    segment_id: seg_id.to_string(),
+                                    scene_change: vt
+                                        .get("scene_change")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true),
+                                    location: vt
+                                        .get("location")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string(),
+                                    time_weather: vt
+                                        .get("time_weather")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string(),
+                                    shot_type: vt
+                                        .get("shot_type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("中景")
+                                        .trim()
+                                        .to_string(),
+                                    characters: chars_vec,
+                                    visual_prompt: prompt.to_string(),
+                                });
+                            }
+                        }
+                    }
+
                     let mut returned_by_id = HashMap::new();
                     if let Some(arr) = data.get("segments").and_then(Value::as_array) {
                         for item in arr {
@@ -1035,7 +1143,14 @@ impl NovelAnnotator {
                     }
                 }
 
-                Ok((b_idx, batch_results, batch_usage, batch_summary, was_cancelled))
+                Ok((
+                    b_idx,
+                    batch_results,
+                    batch_visual_triggers,
+                    batch_usage,
+                    batch_summary,
+                    was_cancelled,
+                ))
             }));
         }
 
@@ -1045,7 +1160,7 @@ impl NovelAnnotator {
             let res = handle
                 .await
                 .map_err(|e| LlmError::new(format!("并发标注任务异常：{e}"), None, false))??;
-            if res.4 {
+            if res.5 {
                 any_cancelled = true;
             }
             outputs.push(res);
@@ -1062,6 +1177,7 @@ impl NovelAnnotator {
             segments.iter().cloned().map(|s| (s.id.clone(), s)).collect();
         let mut working_chars = characters.to_vec();
         let mut new_characters = Vec::new();
+        let mut all_visual_triggers: Vec<VisualTriggerItem> = Vec::new();
         let mut usage_logs = Vec::new();
         let mut summary_parts = Vec::new();
 
@@ -1069,7 +1185,10 @@ impl NovelAnnotator {
         let valid_sfx = self.catalog.sfx();
         let valid_moods = self.catalog.bgm_moods();
 
-        for ((_, result_map, b_usage, b_sum, _), (batch, _, _)) in outputs.into_iter().zip(batch_specs) {
+        for ((_, result_map, b_triggers, b_usage, b_sum, _), (batch, _, _)) in
+            outputs.into_iter().zip(batch_specs)
+        {
+            all_visual_triggers.extend(b_triggers);
             usage_logs.extend(b_usage);
             if !b_sum.is_empty() {
                 summary_parts.push(b_sum);
@@ -1227,10 +1346,21 @@ impl NovelAnnotator {
             .filter_map(|s| seg_map.remove(&s.id))
             .collect();
         let chapter_summary: String = summary_parts.join(" ").chars().take(160).collect();
+        let visual_shots = if enable_on_demand_visual {
+            build_shots_from_visual_triggers(
+                &chapter.id,
+                &ordered_segments,
+                &all_visual_triggers,
+                &working_chars,
+            )
+        } else {
+            Vec::new()
+        };
 
         Ok(AnnotationResult {
             segments: ordered_segments,
             new_characters,
+            visual_shots,
             summary: chapter_summary,
             usage_logs,
             cancelled: any_cancelled,

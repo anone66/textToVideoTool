@@ -31,16 +31,36 @@ pub struct StoryboardPlanResult {
 
 pub type StoryboardChunkHook = Arc<dyn Fn(usize, usize, i64, i64) + Send + Sync>;
 
-/// 根据项目全局画风与角色资料构造标准定妆照生成提示词。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VisualTriggerItem {
+    pub segment_id: String,
+    pub scene_change: bool,
+    pub location: String,
+    pub time_weather: String,
+    pub shot_type: String,
+    pub characters: Vec<String>,
+    pub visual_prompt: String,
+}
+
+/// 根据项目全局画风与角色资料构造固定角色参考图提示词（支持全身素体体态参考图 / 标准着装定妆照）。
 pub fn build_character_sheet_prompt(
     catalog: &ResourceCatalog,
     book: &Book,
     character: &Character,
 ) -> (String, String) {
     let style = catalog.resolve_visual_style_prompt(&book.visual_style_preset, &book.visual_style_prompt);
-    let template = catalog.load_prompt("character_sheet").unwrap_or_else(|_| {
-        "请生成标准正面单人角色定妆照。画风：{VISUAL_STYLE}；角色：{NAME}（{GENDER}/{AGE_GROUP}）；性格：{PERSONALITY}；外貌：{APPEARANCE}。纯色浅灰背景，无文字水印。{NEGATIVE_CLAUSE}".to_string()
-    });
+    let is_costumed = book.character_sheet_mode.trim().eq_ignore_ascii_case("costumed");
+    let template = if is_costumed {
+        catalog.load_prompt("character_sheet").unwrap_or_else(|_| {
+            "请生成标准正面单人角色定妆照。画风：{VISUAL_STYLE}；角色：{NAME}（{GENDER}/{AGE_GROUP}）；性格：{PERSONALITY}；外貌：{APPEARANCE}。纯色浅灰背景，无文字水印。{NEGATIVE_CLAUSE}".to_string()
+        })
+    } else {
+        catalog
+            .load_prompt("character_sheet_body_base")
+            .unwrap_or_else(|_| {
+                "请生成单人正面全身素体体态参考图。画风：{VISUAL_STYLE}；角色：{NAME}（{GENDER}/{AGE_GROUP}）；性格：{PERSONALITY}；体型相貌：{APPEARANCE}。仅穿极简纯色无花纹贴身基础打底服以清晰呈现身高比例、身材胖瘦体态与五官相貌，纯色浅灰棚拍背景，无文字水印。{NEGATIVE_CLAUSE}".to_string()
+            })
+    };
     let gender_zh = match character.gender {
         novelvoice_domain::Gender::Male => "男性",
         novelvoice_domain::Gender::Female => "女性",
@@ -54,17 +74,28 @@ pub fn build_character_sheet_prompt(
         novelvoice_domain::AgeGroup::Elder => "老年",
     };
     let appearance = if character.appearance_prompt.trim().is_empty() {
-        format!(
-            "符合「{}」身份气质的{}{}形象，五官清晰辨识度高，穿着整洁合体",
-            character.name, age_zh, gender_zh
-        )
+        if is_costumed {
+            format!(
+                "符合「{}」身份气质的{}{}形象，五官清晰辨识度高，穿着整洁合体",
+                character.name, age_zh, gender_zh
+            )
+        } else {
+            format!(
+                "符合「{}」身份气质的{}{}身形体态，比例匀称清晰，面部五官精致辨识度高",
+                character.name, age_zh, gender_zh
+            )
+        }
     } else {
         character.appearance_prompt.trim().to_string()
     };
     let neg_clause = if book.visual_negative_prompt.trim().is_empty() {
         String::new()
     } else {
-        format!("5. 避免出现：{}", book.visual_negative_prompt.trim())
+        format!(
+            "{}. 避免出现：{}",
+            if is_costumed { 5 } else { 6 },
+            book.visual_negative_prompt.trim()
+        )
     };
     let prompt = template
         .replace("{VISUAL_STYLE}", &style)
@@ -86,8 +117,11 @@ pub fn build_character_sheet_prompt(
 
 fn granularity_rule_text(granularity: ShotGranularity) -> &'static str {
     match granularity {
+        ShotGranularity::OnDemand => {
+            "【按需关键帧模式（推荐）】严格克制出图数量！只有在发生明显环境/地点/时间天气切换、重要人物首次登场或明显换装、或者出现极具画面感的关键动作/情绪高潮名场面时，才切出新镜头；同一场景下的连续日常对话、心理铺垫必须合并归属到同一个大镜头中（整章通常仅产 2~6 张高价值过程图，本批若全程延续同一场景且无重大视觉变化，请全部合并为 1 个镜头）。"
+        }
         ShotGranularity::Smart => {
-            "【智能分镜模式（默认）】按场景切换、动作推进、对话焦点变化与时长节奏合理合并相邻片段：通常每 2~5 条连续片段或约 6~15 秒合并为 1 个镜头；遇重要动作/情绪转折/换景可单句成镜，禁止过度细碎（不要每句短对话都单独切镜）。"
+            "【智能密集分镜模式】按场景切换、动作推进、对话焦点变化与时长节奏合理合并相邻片段：通常每 2~5 条连续片段或约 6~15 秒合并为 1 个镜头；遇重要动作/情绪转折/换景可单句成镜，禁止过度细碎。"
         }
         ShotGranularity::Paragraph => {
             "【按段落一图模式】输入片段已标注 `para_key`，请严格将同一 `para_key` 下的所有连续片段合并为恰好 1 个镜头，不同 `para_key` 拆为不同镜头。"
@@ -96,6 +130,153 @@ fn granularity_rule_text(granularity: ShotGranularity) -> &'static str {
             "【严格每句一图模式】必须为输入【待规划片段】中的每一条片段单独输出 1 个镜头（每个 shot 的 `segment_ids` 长度严格为 1），同时严格维护同场景 `scene_id` 与 `use_prev_scene_ref` 以保持连续性。"
         }
     }
+}
+
+/// 将 LLM 批注阶段按需产出的稀疏 `visual_triggers` 转换为有序连续的章节分镜表：
+/// - 每个触发点从其所在片段持续展示至下一个触发点之前；
+/// - 首个触发点自动吸收章节开头至下一触发点前的所有片段，避免视频前段黑屏；
+/// - 若模型判断整章均无必要出图（`triggers` 为空），返回空列表。
+pub fn build_shots_from_visual_triggers(
+    chapter_id: &str,
+    segments: &[Segment],
+    triggers: &[VisualTriggerItem],
+    characters: &[Character],
+) -> Vec<StoryboardShot> {
+    let speakable: Vec<&Segment> = segments
+        .iter()
+        .filter(|s| !matches!(s.seg_type, SegmentType::SceneBreak | SegmentType::Title))
+        .collect();
+    if speakable.is_empty() || triggers.is_empty() {
+        return Vec::new();
+    }
+
+    let pos_by_id: HashMap<&str, usize> = speakable
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+
+    let mut valid_char_ids: HashSet<String> = HashSet::new();
+    let mut name_to_id: HashMap<String, String> = HashMap::new();
+    for ch in characters {
+        if ch.is_special {
+            continue;
+        }
+        valid_char_ids.insert(ch.id.clone());
+        name_to_id.insert(ch.name.trim().to_string(), ch.id.clone());
+        for al in &ch.aliases {
+            let t = al.trim();
+            if !t.is_empty() {
+                name_to_id.insert(t.to_string(), ch.id.clone());
+            }
+        }
+    }
+
+    // 映射到片段位置并按章节顺序排序去重
+    let mut positioned: Vec<(usize, &VisualTriggerItem)> = Vec::new();
+    let mut seen_pos: HashSet<usize> = HashSet::new();
+    for tr in triggers {
+        if tr.visual_prompt.trim().is_empty() {
+            continue;
+        }
+        if let Some(&pos) = pos_by_id.get(tr.segment_id.trim()) {
+            if seen_pos.insert(pos) {
+                positioned.push((pos, tr));
+            }
+        }
+    }
+    if positioned.is_empty() {
+        return Vec::new();
+    }
+    positioned.sort_by_key(|(pos, _)| *pos);
+
+    let mut shots = Vec::with_capacity(positioned.len());
+    let mut scene_num = 0usize;
+    let mut last_location = String::new();
+    let mut last_time_weather = String::new();
+
+    for (i, (pos, tr)) in positioned.iter().enumerate() {
+        let start_idx = if i == 0 { 0 } else { *pos };
+        let end_idx = if i + 1 < positioned.len() {
+            positioned[i + 1].0
+        } else {
+            speakable.len()
+        };
+        if end_idx <= start_idx {
+            continue;
+        }
+        let seg_ids: Vec<String> = speakable[start_idx..end_idx]
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+
+        let loc = tr.location.trim().to_string();
+        let tw = tr.time_weather.trim().to_string();
+        let loc_changed = !loc.is_empty() && !last_location.is_empty() && loc != last_location;
+        let is_new_scene = i == 0 || tr.scene_change || loc_changed;
+        if is_new_scene {
+            scene_num += 1;
+        }
+        if !loc.is_empty() {
+            last_location = loc.clone();
+        }
+        if !tw.is_empty() {
+            last_time_weather = tw.clone();
+        }
+
+        let mut char_ids: Vec<String> = Vec::new();
+        for raw in &tr.characters {
+            let key = raw.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let resolved = if valid_char_ids.contains(key) {
+                Some(key.to_string())
+            } else {
+                name_to_id.get(key).cloned()
+            };
+            if let Some(cid) = resolved {
+                if !char_ids.contains(&cid) {
+                    char_ids.push(cid);
+                }
+            }
+            if char_ids.len() >= 3 {
+                break;
+            }
+        }
+
+        shots.push(StoryboardShot {
+            id: format!("shot_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+            chapter_id: chapter_id.to_string(),
+            shot_index: shots.len() as i32,
+            scene_id: format!("sc_{:03}", scene_num.max(1)),
+            segment_ids: seg_ids,
+            start_ms: 0,
+            end_ms: 0,
+            location: if loc.is_empty() {
+                last_location.clone()
+            } else {
+                loc
+            },
+            time_weather: if tw.is_empty() {
+                last_time_weather.clone()
+            } else {
+                tw
+            },
+            shot_type: if tr.shot_type.trim().is_empty() {
+                "中景".to_string()
+            } else {
+                tr.shot_type.trim().to_string()
+            },
+            character_ids: char_ids,
+            visual_prompt: tr.visual_prompt.trim().to_string(),
+            use_prev_scene_ref: !is_new_scene,
+            status: ShotStatus::Pending,
+            ..Default::default()
+        });
+    }
+
+    shots
 }
 
 fn align_shots_locally(
@@ -681,5 +862,84 @@ mod tests {
         // narrator 被过滤，且角色上限为 3
         assert_eq!(shots[0].character_ids, vec!["char_a", "char_b", "char_c"]);
         assert_eq!(next.scene_id, "sc_001");
+    }
+
+    #[test]
+    fn builds_sparse_on_demand_shots_from_llm_triggers_and_body_base_sheet() {
+        let segs = vec![
+            Segment {
+                id: "c1-p1-s1".into(),
+                chapter_id: "c1".into(),
+                seq_order: 0,
+                seg_type: SegmentType::Narration,
+                raw_text: "雨夜深巷，灯笼摇曳。".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "c1-p1-s2".into(),
+                chapter_id: "c1".into(),
+                seq_order: 1,
+                seg_type: SegmentType::Dialogue,
+                raw_text: "谁在那里？".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "c1-p2-s1".into(),
+                chapter_id: "c1".into(),
+                seq_order: 2,
+                seg_type: SegmentType::Narration,
+                raw_text: "画面切至金碧辉煌的议事大殿。".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "c1-p2-s2".into(),
+                chapter_id: "c1".into(),
+                seq_order: 3,
+                seg_type: SegmentType::Dialogue,
+                raw_text: "今夜必分胜负。".into(),
+                ..Default::default()
+            },
+        ];
+        let chars = vec![Character {
+            id: "char_lin".into(),
+            name: "林风".into(),
+            aliases: vec!["风哥".into()],
+            appearance_prompt: "身高182cm清瘦挺拔，剑眉星目，黑发束冠".into(),
+            ..Default::default()
+        }];
+        let triggers = vec![
+            VisualTriggerItem {
+                segment_id: "c1-p1-s2".into(),
+                scene_change: true,
+                location: "青石深巷".into(),
+                time_weather: "雨夜".into(),
+                shot_type: "全景".into(),
+                characters: vec!["风哥".into()],
+                visual_prompt: "雨夜青石深巷，林风身披黑色斗篷伫立灯下".into(),
+            },
+            VisualTriggerItem {
+                segment_id: "c1-p2-s1".into(),
+                scene_change: true,
+                location: "议事大殿".into(),
+                time_weather: "烛火通明".into(),
+                shot_type: "大远景".into(),
+                characters: vec!["林风".into()],
+                visual_prompt: "金碧辉煌的议事大殿内，林风换上青色锦袍步入厅中".into(),
+            },
+        ];
+
+        let shots = build_shots_from_visual_triggers("c1", &segs, &triggers, &chars);
+        assert_eq!(shots.len(), 2);
+        // 首镜自动覆盖开头片段，防止章节前段黑屏
+        assert_eq!(shots[0].segment_ids, vec!["c1-p1-s1", "c1-p1-s2"]);
+        assert_eq!(shots[0].scene_id, "sc_001");
+        assert!(!shots[0].use_prev_scene_ref);
+        assert_eq!(shots[0].character_ids, vec!["char_lin"]);
+        assert_eq!(shots[1].segment_ids, vec!["c1-p2-s1", "c1-p2-s2"]);
+        assert_eq!(shots[1].scene_id, "sc_002");
+        assert!(!shots[1].use_prev_scene_ref);
+
+        // 空触发点应返回空（尊重 LLM 判断无需出图）
+        assert!(build_shots_from_visual_triggers("c1", &segs, &[], &chars).is_empty());
     }
 }
