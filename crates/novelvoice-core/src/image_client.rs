@@ -412,6 +412,31 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// 宽容解析生图接口 JSON 响应：自动去除 UTF-8 BOM / 保活空白，并兼容部分代理/CDN 返回的 SSE `data: {...}` 包装。
+pub fn parse_image_json_lenient(body: &str) -> Result<Value, serde_json::Error> {
+    let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            for line in trimmed.lines().rev() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("data:") {
+                    let payload = rest.trim();
+                    if payload.is_empty() || payload == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                        if v.is_object() {
+                            return Ok(v);
+                        }
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
 fn format_ref_caption(idx: usize, label: &str) -> String {
     if let Some(name) = label.strip_prefix("character_body:") {
         format!(
@@ -669,9 +694,19 @@ impl ImageClient {
             ));
         }
 
+        let min_timeout = if profile.api_format == ImageApiFormat::OpenaiImages
+            && is_pipi_profile(&profile)
+        {
+            300
+        } else {
+            30
+        };
         let builder = reqwest::Client::builder()
+            .user_agent("NovelVoice-Studio/2.1")
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(profile.timeout_sec.max(30)));
+            .timeout(Duration::from_secs(profile.timeout_sec.max(min_timeout)))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_keepalive_interval(Duration::from_secs(15));
         let builder = resolved_proxy.apply_to_reqwest(builder).map_err(|e| {
             ImageError::new(e, ImageErrorKind::Network, None, false)
         })?;
@@ -932,9 +967,31 @@ impl ImageClient {
             )
         })?;
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let raw_bytes = resp.bytes().await.map_err(|e| {
+            ImageError::new(
+                format!("读取 Gemini 生图响应正文失败（HTTP {status}，可能是超时或连接被代理/上游中断）：{e}"),
+                ImageErrorKind::Network,
+                Some(status),
+                true,
+            )
+        })?;
+        let body = String::from_utf8_lossy(&raw_bytes).into_owned();
         if status >= 400 {
             return Err(classify_http_error(status, &body));
+        }
+        if body.trim().is_empty() {
+            return Err(ImageError::new(
+                format!("Gemini 生图服务返回空响应体（HTTP {status}，Content-Type: {ct}；可能是代理中断或上游超时）"),
+                ImageErrorKind::Network,
+                Some(status),
+                true,
+            ));
         }
         let (bytes, mime_type, ext, model, revised_prompt) =
             parse_gemini_image_response(&body, &self.profile.model)?;
@@ -986,6 +1043,10 @@ impl ImageClient {
         let mut rb = self.client.post(url);
         if !self.api_key.is_empty() {
             rb = rb.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+        if pipi_caps.is_some() {
+            // 使用同一 request_id 作为 Idempotency-Key，防止网络抖动重试导致重复扣费
+            rb = rb.header("Idempotency-Key", request_id);
         }
         for (k, v) in &self.profile.extra_headers {
             rb = rb.header(k, v);
@@ -1067,11 +1128,56 @@ impl ImageClient {
         })?;
 
         let status = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let req_id_hdr = resp
+            .headers()
+            .get("x-request-id")
+            .or_else(|| resp.headers().get("cf-ray"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let raw_bytes = resp.bytes().await.map_err(|e| {
+            let id_hint = if req_id_hdr.is_empty() {
+                String::new()
+            } else {
+                format!("，request_id={req_id_hdr}")
+            };
+            ImageError::new(
+                format!(
+                    "读取生图响应正文中断（HTTP {status}{id_hint}；通常是生成耗时较长导致连接被代理/Cloudflare 重置或超时）：{e}"
+                ),
+                ImageErrorKind::Network,
+                Some(status),
+                true,
+            )
+        })?;
+
+        // 兼容直接返回二进制图片流的生图服务（Content-Type: image/*）
+        if status < 400
+            && content_type.to_ascii_lowercase().starts_with("image/")
+            && is_likely_image_bytes(&raw_bytes, Some(&content_type))
+        {
+            let (mime, ext) = detect_image_mime_and_ext(&raw_bytes);
+            return Ok(ImageGenResponse {
+                bytes: raw_bytes.to_vec(),
+                mime_type: mime.to_string(),
+                ext: ext.to_string(),
+                model: self.profile.model.clone(),
+                latency_ms: 0,
+                revised_prompt: None,
+            });
+        }
+
+        let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         // 皮皮智绘 502 / 504 上游超时若返回 task_id，优先轮询 /api/v1/tasks/{task_id} 避免重复扣费
         if matches!(status, 502 | 504) {
-            if let Ok(err_json) = serde_json::from_str::<Value>(&body) {
+            if let Ok(err_json) = parse_image_json_lenient(&body) {
                 if let Some(task_id) = extract_task_id(&err_json) {
                     return self
                         .poll_pipi_task(
@@ -1090,9 +1196,34 @@ impl ImageClient {
         if status >= 400 {
             return Err(classify_http_error(status, &body));
         }
-        let parsed: Value = serde_json::from_str(&body).map_err(|e| {
+
+        if body.trim().is_empty() {
+            let id_hint = if req_id_hdr.is_empty() {
+                String::new()
+            } else {
+                format!("，request_id={req_id_hdr}")
+            };
+            return Err(ImageError::new(
+                format!(
+                    "生图服务返回空响应体（HTTP {status}，Content-Type: {content_type}{id_hint}，0 字节；可能是上游超时断连或代理中途关闭连接，可适当调大单图超时后重试）"
+                ),
+                ImageErrorKind::Network,
+                Some(status),
+                true,
+            ));
+        }
+
+        let parsed: Value = parse_image_json_lenient(&body).map_err(|e| {
+            let preview: String = body.trim().chars().take(180).collect();
+            let id_hint = if req_id_hdr.is_empty() {
+                String::new()
+            } else {
+                format!("，request_id={req_id_hdr}")
+            };
             ImageError::new(
-                format!("生图响应非合法 JSON：{e}"),
+                format!(
+                    "生图响应非合法 JSON（HTTP {status}，Content-Type: {content_type}{id_hint}）：{e}；响应片段：{preview}"
+                ),
                 ImageErrorKind::Protocol,
                 Some(status),
                 false,
@@ -1482,5 +1613,17 @@ mod tests {
         let e403 = classify_http_error(403, r#"{"detail":"account not bound"}"#);
         assert_eq!(e403.kind, ImageErrorKind::Auth);
         assert!(!e403.retryable);
+
+        // BOM、保活空白与 SSE data: 行宽容 JSON 解析
+        let padded = "\u{feff}   \n\n  {\"data\":[{\"url\":\"https://img.pipiwangcom.com/a.png\"}]}  ";
+        assert!(parse_image_json_lenient(padded).is_ok());
+        let sse = "data: {\"status\":\"running\"}\n\ndata: {\"data\":[{\"url\":\"https://img.pipiwangcom.com/b.png\"}]}\n\ndata: [DONE]\n";
+        let sse_val = parse_image_json_lenient(sse).unwrap();
+        assert_eq!(
+            extract_openai_image_source(&sse_val),
+            Some(OpenAiImageSource::Url(
+                "https://img.pipiwangcom.com/b.png".into()
+            ))
+        );
     }
 }

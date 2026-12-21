@@ -2237,6 +2237,39 @@ fn apply_update_zip_impl(
 }
 
 #[tauri::command]
+fn write_binary_file_chunk(
+    path: String,
+    chunk_base64: String,
+    append: bool,
+) -> Result<usize, String> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+
+    let dest = PathBuf::from(path.trim());
+    if dest.as_os_str().is_empty() {
+        return Err("导出文件路径为空".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+        }
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk_base64.trim())
+        .map_err(|e| format!("解码视频数据块失败：{e}"))?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(append)
+        .truncate(!append)
+        .open(&dest)
+        .map_err(|e| format!("打开导出文件失败（{}）：{e}", dest.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("写入导出文件失败：{e}"))?;
+    Ok(bytes.len())
+}
+
+#[tauri::command]
 fn apply_local_update_zip(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -2321,6 +2354,7 @@ pub fn run() {
             run_chapter_visuals,
             export_chapters_bundle,
             export_jianying_drafts,
+            write_binary_file_chunk,
             check_update,
             apply_local_update_zip,
             download_and_apply_update,

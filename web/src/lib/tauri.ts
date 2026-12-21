@@ -1,6 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AppConfig,
@@ -69,6 +69,15 @@ export async function pickFile(filters: { name: string; extensions: string[] }[]
 export async function pickDirectory(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openDialog({ multiple: false, directory: true });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickSaveFile(
+  defaultPath: string,
+  filters: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await saveDialog({ defaultPath, filters });
   return typeof selected === "string" ? selected : null;
 }
 
@@ -227,6 +236,11 @@ export const api = {
   }) => invoke<ChapterBundleResult[]>("export_chapters_bundle", args),
   exportJianyingDrafts: (args: { chapterIds: string[]; destinationRoot: string }) =>
     invoke<JianyingDraftExportResult[]>("export_jianying_drafts", args),
+  writeBinaryFileChunk: (args: {
+    path: string;
+    chunkBase64: string;
+    append: boolean;
+  }) => invoke<number>("write_binary_file_chunk", args),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyLocalUpdateZip: (zipPath: string) =>
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),

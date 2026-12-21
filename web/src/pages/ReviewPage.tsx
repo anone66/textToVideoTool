@@ -8,6 +8,7 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Maximize2,
   Merge,
   Play,
   RefreshCw,
@@ -15,10 +16,13 @@ import {
   Scissors,
   Sparkles,
   Subtitles,
+  Video,
   Volume2,
+  X,
 } from "lucide-react";
 import { UiSelect, UiSwitch } from "@/components/ui";
-import { api, toAssetUrl } from "@/lib/tauri";
+import { api, pickSaveFile, toAssetUrl } from "@/lib/tauri";
+import { exportChapterToMp4 } from "@/lib/videoExporter";
 import { useAppStore } from "@/store/useAppStore";
 import type { Chapter, ChapterTimeline, Segment, StoryboardShot } from "@/types/models";
 
@@ -54,6 +58,10 @@ export function ReviewPage() {
   const [synthBusyId, setSynthBusyId] = useState<string | null>(null);
   const [visualBusy, setVisualBusy] = useState(false);
   const [redrawBusyId, setRedrawBusyId] = useState<string | null>(null);
+  const [videoExporting, setVideoExporting] = useState(false);
+  const [videoProgress, setVideoProgress] = useState<{ stage: string; percent: number } | null>(null);
+  const [videoBurnSubtitles, setVideoBurnSubtitles] = useState(true);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [imgBust, setImgBust] = useState(0);
   const [previewMap, setPreviewMap] = useState<Record<string, string>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -370,6 +378,43 @@ export function ReviewPage() {
     }
   };
 
+  const handleExportVideo = async () => {
+    if (!chapter || !chapter.export_path) {
+      notify("warning", "请先完成本章音频合成后再导出视频");
+      return;
+    }
+    const safeTitle = chapter.title.replace(/[\\/:*?"<>|]/g, "_").trim() || "chapter";
+    const defaultName = `${String(chapter.chapter_index).padStart(3, "0")}_${safeTitle}.mp4`;
+    const savePath = await pickSaveFile(defaultName, [
+      { name: "MP4 视频文件", extensions: ["mp4"] },
+    ]);
+    if (!savePath) return;
+
+    setVideoExporting(true);
+    setVideoProgress({ stage: "正在准备导出...", percent: 2 });
+    try {
+      const res = await exportChapterToMp4({
+        audioPath: chapter.export_path,
+        shots,
+        cues: timeline?.cues ?? [],
+        aspectRatio: activeProject.book.aspect_ratio || "16:9",
+        includeSubtitles: videoBurnSubtitles,
+        outputPath: savePath,
+        onProgress: (stage, percent) => setVideoProgress({ stage, percent }),
+      });
+      const sizeMb = (res.bytesWritten / 1024 / 1024).toFixed(2);
+      notify(
+        "success",
+        `已导出视频（${res.width}×${res.height} · ${sizeMb} MB · ${res.framesEncoded} 帧）：${res.outputPath}`
+      );
+    } catch (err) {
+      notify("error", `导出 MP4 视频失败：${String(err)}`);
+    } finally {
+      setVideoExporting(false);
+      setTimeout(() => setVideoProgress(null), 2500);
+    }
+  };
+
   const selectedShotIdx = shotDraft ? shots.findIndex((s) => s.id === shotDraft.id) : -1;
 
   return (
@@ -414,13 +459,42 @@ export function ReviewPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {chapter?.export_path && (
-            <button
-              onClick={handlePlayWholeChapter}
-              className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-border)] px-3 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)]"
-            >
-              <Play className="h-3.5 w-3.5 text-[var(--nv-primary)]" />
-              边听边看
-            </button>
+            <>
+              <button
+                onClick={handlePlayWholeChapter}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-border)] px-3 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)]"
+              >
+                <Play className="h-3.5 w-3.5 text-[var(--nv-primary)]" />
+                边听边看
+              </button>
+              <button
+                onClick={handleExportVideo}
+                disabled={videoExporting}
+                title="将本章成品音频 + 分镜画面 + 独立底部字幕直接合成为标准 MP4 视频（内置 WebCodecs，无需 FFmpeg）"
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-primary)]/40 bg-[var(--nv-primary-soft)]/50 px-3 py-1.5 text-xs font-medium text-[var(--nv-primary)] transition hover:bg-[var(--nv-primary)] hover:text-white disabled:opacity-50"
+              >
+                {videoExporting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Video className="h-3.5 w-3.5" />
+                )}
+                {videoExporting
+                  ? `导出中 ${videoProgress?.percent ?? 0}%`
+                  : "导出 MP4 视频"}
+              </button>
+              <label
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-2.5 py-1.5 text-[11px] text-[var(--nv-text-muted)] cursor-pointer select-none"
+                title="导出视频时在画面下方独立字幕区烧录同步字幕（不遮挡图片）"
+              >
+                <input
+                  type="checkbox"
+                  checked={videoBurnSubtitles}
+                  onChange={(e) => setVideoBurnSubtitles(e.target.checked)}
+                  className="accent-[var(--nv-primary)]"
+                />
+                <span>带字幕</span>
+              </label>
+            </>
           )}
           <button
             onClick={handleExportSubtitles}
@@ -473,6 +547,21 @@ export function ReviewPage() {
       </div>
 
       {/* 主体内容 */}
+      {videoProgress && (
+        <div className="flex items-center gap-3 border-b border-[var(--nv-border)] bg-[var(--nv-primary-soft)]/40 px-6 py-2 text-xs">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--nv-primary)]" />
+          <span className="font-medium text-[var(--nv-primary)]">{videoProgress.stage}</span>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--nv-border)]">
+            <div
+              className="h-full rounded-full bg-[var(--nv-primary)] transition-all duration-200"
+              style={{ width: `${videoProgress.percent}%` }}
+            />
+          </div>
+          <span className="tabular-nums font-mono text-[11px] text-[var(--nv-text-muted)]">
+            {videoProgress.percent}%
+          </span>
+        </div>
+      )}
       {loading ? (
         <div className="flex flex-1 items-center justify-center text-sm text-[var(--nv-text-muted)]">
           正在加载章节数据...
@@ -742,29 +831,69 @@ export function ReviewPage() {
                 </div>
               </div>
 
-              {/* 画面预览框 + 实时字幕叠层 */}
-              <div className="relative overflow-hidden rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] aspect-video flex items-center justify-center">
-                {shotDraft.image_path && shotDraft.status === "done" ? (
-                  <img
-                    src={toAssetUrl(shotDraft.image_path, `${imgBust}_${shotDraft.updated_at}`)}
-                    alt={`镜头 ${shotDraft.shot_index + 1}`}
-                    className="h-full w-full object-contain"
-                  />
-                ) : (
-                  <div className="flex flex-col items-center gap-2 px-4 text-center text-xs text-[var(--nv-text-muted)]">
-                    <ImageIcon className="h-8 w-8 opacity-40" />
-                    <span>
-                      {shotDraft.status === "failed"
-                        ? "生图失败（已跳过，可修改提示词后点「单镜重绘」）"
-                        : "尚未生成画面"}
+              {/* 画面预览框（禁止 flex 压缩裁切，独立底部字幕区绝不遮挡画面） */}
+              <div className="shrink-0 overflow-hidden rounded-2xl border border-[var(--nv-border)] bg-[#0b0e14]">
+                <div
+                  className={`relative flex w-full items-center justify-center bg-[#0b0e14] ${
+                    activeProject.book.aspect_ratio === "9:16"
+                      ? "h-[360px]"
+                      : activeProject.book.aspect_ratio === "1:1"
+                        ? "h-[340px]"
+                        : activeProject.book.aspect_ratio === "4:3"
+                          ? "aspect-[4/3] max-h-[340px]"
+                          : "aspect-video"
+                  }`}
+                >
+                  {shotDraft.image_path && shotDraft.status === "done" ? (
+                    <>
+                      <img
+                        src={toAssetUrl(shotDraft.image_path, `${imgBust}_${shotDraft.updated_at}`)}
+                        alt={`镜头 ${shotDraft.shot_index + 1}`}
+                        onClick={() =>
+                          setLightboxUrl(
+                            toAssetUrl(shotDraft.image_path, `${imgBust}_${shotDraft.updated_at}`)
+                          )
+                        }
+                        title="点击放大查看原图"
+                        className="h-full w-full cursor-zoom-in object-contain"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightboxUrl(
+                            toAssetUrl(shotDraft.image_path, `${imgBust}_${shotDraft.updated_at}`)
+                          )
+                        }
+                        title="查看大图"
+                        className="absolute right-2.5 top-2.5 rounded-lg bg-black/55 p-1.5 text-white/85 backdrop-blur-xs transition hover:bg-black/80 hover:text-white"
+                      >
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <div className="flex flex-col items-center gap-2 px-4 text-center text-xs text-slate-400">
+                      <ImageIcon className="h-8 w-8 opacity-40" />
+                      <span>
+                        {shotDraft.status === "failed"
+                          ? "生图失败（已跳过，可修改提示词后点「单镜重绘」）"
+                          : "尚未生成画面"}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 独立底部字幕栏：位于图片正下方，绝不遮挡画面 */}
+                <div className="flex min-h-[44px] items-center justify-center border-t border-white/10 bg-[#11141c] px-4 py-2 text-center text-xs leading-relaxed">
+                  {playingCue ? (
+                    <span className="font-medium text-slate-100">{playingCue.text}</span>
+                  ) : (
+                    <span className="text-[11px] text-slate-500">
+                      {isPlayingCurrentChapter
+                        ? "（停顿 / 过渡中）"
+                        : "点击顶部「边听边看」同步播放音频与实时字幕"}
                     </span>
-                  </div>
-                )}
-                {playingCue && (
-                  <div className="absolute bottom-3 left-4 right-4 rounded-lg bg-black/70 px-3 py-1.5 text-center text-xs font-medium text-white backdrop-blur-xs">
-                    {playingCue.text}
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
 
               {shotDraft.error_message && (
@@ -868,6 +997,29 @@ export function ReviewPage() {
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* 大图预览灯箱 */}
+      {lightboxUrl && (
+        <div
+          onClick={() => setLightboxUrl(null)}
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/85 p-6 backdrop-blur-xs"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute right-5 top-5 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+            title="关闭预览"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="分镜原图预览"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
+          />
         </div>
       )}
     </div>
