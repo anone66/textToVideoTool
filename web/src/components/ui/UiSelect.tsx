@@ -53,18 +53,20 @@ export function UiSelect({
       disabled={disabled}
     >
       <Select.Trigger
-        className={`group inline-flex items-center justify-between border border-[var(--nv-border)] font-medium text-[var(--nv-text)] outline-none transition duration-150 hover:border-[var(--nv-primary)]/60 focus:border-[var(--nv-primary)] focus:ring-2 focus:ring-[var(--nv-primary)]/20 data-[state=open]:border-[var(--nv-primary)] data-[state=open]:ring-2 data-[state=open]:ring-[var(--nv-primary)]/20 disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${bgClass} ${className}`}
+        className={`group inline-flex max-w-full items-center justify-between border border-[var(--nv-border)] font-medium text-[var(--nv-text)] outline-none transition duration-150 hover:border-[var(--nv-primary)]/60 focus:border-[var(--nv-primary)] focus:ring-2 focus:ring-[var(--nv-primary)]/20 data-[state=open]:border-[var(--nv-primary)] data-[state=open]:ring-2 data-[state=open]:ring-[var(--nv-primary)]/20 disabled:cursor-not-allowed disabled:opacity-50 ${SIZE_CLASSES[size]} ${bgClass} ${className}`}
       >
-        <span className="flex min-w-0 items-center gap-2 truncate">
+        <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
           {selectedOption?.dotColor && (
             <span
               className="h-2 w-2 shrink-0 rounded-full"
               style={{ backgroundColor: selectedOption.dotColor }}
             />
           )}
-          <Select.Value placeholder={placeholder}>
-            {selectedOption?.label ?? placeholder}
-          </Select.Value>
+          <span className="min-w-0 flex-1 truncate text-left">
+            <Select.Value placeholder={placeholder}>
+              {selectedOption?.label ?? placeholder}
+            </Select.Value>
+          </span>
         </span>
         <Select.Icon className="shrink-0 text-[var(--nv-text-muted)] transition-transform duration-150 group-data-[state=open]:rotate-180 group-data-[state=open]:text-[var(--nv-primary)]">
           <ChevronDown className={size === "md" ? "h-4 w-4" : "h-3.5 w-3.5"} />
@@ -101,7 +103,7 @@ export function UiSelect({
                     <div className="min-w-0">
                       <Select.ItemText>{opt.label}</Select.ItemText>
                       {opt.description && (
-                        <div className="truncate text-[11px] font-normal text-[var(--nv-text-muted)]">
+                        <div className="mt-0.5 whitespace-normal text-[11px] font-normal leading-snug text-[var(--nv-text-muted)]">
                           {opt.description}
                         </div>
                       )}

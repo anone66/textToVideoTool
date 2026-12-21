@@ -469,11 +469,12 @@ export function ChaptersPage() {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-5">
-            <div className="space-y-1">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="min-w-0 space-y-1">
               <span className="block font-medium text-[var(--nv-text-muted)]">全局画风预设</span>
               <UiSelect
                 size="sm"
+                className="w-full"
                 value={activeProject.book.visual_style_preset || "chinese_anime"}
                 onValueChange={(presetId) => {
                   const styleObj = bootstrap?.visual_styles?.find((s) => s.id === presetId);
@@ -492,54 +493,81 @@ export function ChaptersPage() {
               />
             </div>
 
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <span className="block font-medium text-[var(--nv-text-muted)]">画面比例</span>
               <UiSelect
                 size="sm"
+                className="w-full"
                 value={activeProject.book.aspect_ratio || "16:9"}
                 onValueChange={(v) => void updateBookVisual({ aspect_ratio: v })}
                 options={[
-                  { value: "16:9", label: "16:9 横屏（1920×1080）" },
-                  { value: "9:16", label: "9:16 竖屏（1080×1920）" },
-                  { value: "4:3", label: "4:3 复古（1440×1080）" },
-                  { value: "1:1", label: "1:1 方图（1080×1080）" },
+                  { value: "16:9", label: "16:9 横屏", description: "1920×1080 标准横屏视频" },
+                  { value: "9:16", label: "9:16 竖屏", description: "1080×1920 抖音/短视频竖屏" },
+                  { value: "4:3", label: "4:3 复古", description: "1440×1080 经典比例" },
+                  { value: "1:1", label: "1:1 方图", description: "1080×1080 方形画面" },
                 ]}
               />
             </div>
 
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <span className="block font-medium text-[var(--nv-text-muted)]">过程图触发策略</span>
               <UiSelect
                 size="sm"
+                className="w-full"
                 value={activeProject.book.shot_granularity || "on_demand"}
                 onValueChange={(v) =>
                   void updateBookVisual({ shot_granularity: v as ShotGranularity })
                 }
                 options={[
-                  { value: "on_demand", label: "LLM 按需触发（推荐，环境大变/必要时出图）" },
-                  { value: "smart", label: "智能密集分镜（约 6~15s 一图）" },
-                  { value: "paragraph", label: "按自然段一图" },
-                  { value: "segment", label: "严格每句一图" },
+                  {
+                    value: "on_demand",
+                    label: "LLM 按需触发（推荐）",
+                    description: "仅环境大变、重要人物登场或名场面时出图",
+                  },
+                  {
+                    value: "smart",
+                    label: "智能密集分镜",
+                    description: "按节奏约每 6~15 秒合并一镜",
+                  },
+                  {
+                    value: "paragraph",
+                    label: "按自然段一图",
+                    description: "每个自然段生成一张画面",
+                  },
+                  {
+                    value: "segment",
+                    label: "严格每句一图",
+                    description: "每条台词/旁白单独出图",
+                  },
                 ]}
               />
             </div>
 
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <span className="block font-medium text-[var(--nv-text-muted)]">角色参考图模式</span>
               <UiSelect
                 size="sm"
+                className="w-full"
                 value={activeProject.book.character_sheet_mode || "body_base"}
                 onValueChange={(v) =>
                   void updateBookVisual({ character_sheet_mode: v as CharacterSheetMode })
                 }
                 options={[
-                  { value: "body_base", label: "全身素体体态参考（推荐，便于自由换装）" },
-                  { value: "costumed", label: "标准着装定妆照（固定常服）" },
+                  {
+                    value: "body_base",
+                    label: "全身素体体态参考（推荐）",
+                    description: "极简纯色打底，锁定身材相貌，分镜按剧情换装",
+                  },
+                  {
+                    value: "costumed",
+                    label: "标准着装定妆照",
+                    description: "固定常服立绘",
+                  },
                 ]}
               />
             </div>
 
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1 sm:col-span-2 lg:col-span-4">
               <span className="block font-medium text-[var(--nv-text-muted)]">自定义画风提示词</span>
               <div className="flex gap-1.5">
                 <input
@@ -549,7 +577,7 @@ export function ChaptersPage() {
                       void updateBookVisual({ visual_style_prompt: e.target.value });
                     }
                   }}
-                  placeholder="留空自动使用预设画风"
+                  placeholder="留空自动使用预设画风（修改后失焦自动保存）"
                   className="w-full rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-[var(--nv-primary)]"
                 />
                 <span className="inline-flex items-center px-1 text-[var(--nv-text-muted)]" title="失焦自动保存">
