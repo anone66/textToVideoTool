@@ -1,18 +1,24 @@
 import { useEffect, useState } from "react";
 import {
+  Image as ImageIcon,
   Layers,
   Loader2,
+  Lock,
   Play,
+  RefreshCw,
   Save,
   Search,
   ShieldCheck,
+  Sparkles,
   Star,
+  Unlock,
+  Upload,
   UserCheck,
   Users,
   Volume2,
 } from "lucide-react";
 import { UiSlider } from "@/components/ui";
-import { api } from "@/lib/tauri";
+import { api, pickFile, toAssetUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 import type {
   AuditionVoicePayload,
@@ -55,6 +61,10 @@ export function RolesPage() {
   const [voiceNameInput, setVoiceNameInput] = useState("");
   const [speedInput, setSpeedInput] = useState(1.0);
   const [dirInput, setDirInput] = useState("");
+  const [appearanceInput, setAppearanceInput] = useState("");
+  const [sheetBusyId, setSheetBusyId] = useState<string | null>(null);
+  const [batchVisualBusy, setBatchVisualBusy] = useState(false);
+  const [imgBust, setImgBust] = useState(0);
 
   // 全局兜底音色池表单
   const [narratorVoiceId, setNarratorVoiceId] = useState("");
@@ -94,7 +104,8 @@ export function RolesPage() {
     setVoiceNameInput(va?.voice_name ?? "");
     setSpeedInput(va?.speed ?? 1.0);
     setDirInput(va?.default_direction ?? "");
-  }, [currentChar?.id, activeProject?.book.updated_at]);
+    setAppearanceInput(currentChar.appearance_prompt ?? "");
+  }, [currentChar?.id, currentChar?.appearance_prompt, activeProject?.book.updated_at]);
 
   const handleSaveAssignment = async () => {
     if (!currentChar) return;
@@ -109,10 +120,122 @@ export function RolesPage() {
     };
     try {
       await api.saveVoiceAssignment(va);
+      if (appearanceInput.trim() !== (currentChar.appearance_prompt ?? "").trim()) {
+        await api.saveCharacter({
+          ...currentChar,
+          appearance_prompt: appearanceInput.trim(),
+        });
+      }
       await refreshActiveProject();
-      notify("success", `已保存「${currentChar.name}」的配音绑定`);
+      notify("success", `已保存「${currentChar.name}」的配音与外观设定`);
     } catch (err) {
       notify("error", `保存失败：${String(err)}`);
+    }
+  };
+
+  const handleSaveAppearanceOnly = async () => {
+    if (!currentChar) return;
+    try {
+      await api.saveCharacter({
+        ...currentChar,
+        appearance_prompt: appearanceInput.trim(),
+      });
+      await refreshActiveProject();
+      notify("success", `已保存「${currentChar.name}」的外貌设定`);
+    } catch (err) {
+      notify("error", `保存外貌失败：${String(err)}`);
+    }
+  };
+
+  const handleGenerateSheet = async (force: boolean) => {
+    if (!currentChar) return;
+    setSheetBusyId(currentChar.id);
+    try {
+      if (appearanceInput.trim() !== (currentChar.appearance_prompt ?? "").trim()) {
+        await api.saveCharacter({
+          ...currentChar,
+          appearance_prompt: appearanceInput.trim(),
+        });
+      }
+      await api.generateCharacterSheet(currentChar.id, force);
+      setImgBust((v) => v + 1);
+      await refreshActiveProject();
+      notify("success", `已生成「${currentChar.name}」的固定角色定妆照`);
+    } catch (err) {
+      notify("error", `生成定妆照失败：${String(err)}`);
+    } finally {
+      setSheetBusyId(null);
+    }
+  };
+
+  const handleUploadSheet = async () => {
+    if (!currentChar) return;
+    const picked = await pickFile([
+      { name: "角色定妆照图片", extensions: ["png", "jpg", "jpeg", "webp"] },
+    ]);
+    if (!picked) return;
+    setSheetBusyId(currentChar.id);
+    try {
+      await api.uploadCharacterRefImage(currentChar.id, picked);
+      setImgBust((v) => v + 1);
+      await refreshActiveProject();
+      notify("success", `已上传并锁定「${currentChar.name}」的固定参考图`);
+    } catch (err) {
+      notify("error", `上传参考图失败：${String(err)}`);
+    } finally {
+      setSheetBusyId(null);
+    }
+  };
+
+  const handleToggleLockSheet = async () => {
+    if (!currentChar) return;
+    try {
+      await api.saveCharacter({
+        ...currentChar,
+        ref_image_locked: !currentChar.ref_image_locked,
+      });
+      await refreshActiveProject();
+    } catch (err) {
+      notify("error", `切换锁定状态失败：${String(err)}`);
+    }
+  };
+
+  const handleExtractAppearances = async () => {
+    setBatchVisualBusy(true);
+    try {
+      const count = await api.extractMissingAppearances();
+      await refreshActiveProject();
+      notify(
+        "success",
+        count > 0 ? `已为 ${count} 个角色自动补全外貌与服饰设定` : "所有具名角色均已有外貌设定"
+      );
+    } catch (err) {
+      notify("error", `补全外貌设定失败：${String(err)}`);
+    } finally {
+      setBatchVisualBusy(false);
+    }
+  };
+
+  const handleBatchSheets = async () => {
+    setBatchVisualBusy(true);
+    try {
+      const res = await api.batchGenerateCharacterSheets(false);
+      setImgBust((v) => v + 1);
+      await refreshActiveProject();
+      if (res.total === 0) {
+        notify("info", "所有主要/配角均已有定妆照或已锁定");
+      } else if (res.failed > 0) {
+        notify(
+          "warning",
+          `批量生成定妆照完成：成功 ${res.succeeded}/${res.total}，失败 ${res.failed}`
+        );
+      } else {
+        notify("success", `已批量生成 ${res.succeeded} 张角色固定定妆照`);
+      }
+    } catch (err) {
+      notify("error", `批量生成定妆照失败：${String(err)}`);
+    } finally {
+      setBatchVisualBusy(false);
     }
   };
 
@@ -407,11 +530,38 @@ export function RolesPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs text-[var(--nv-text-muted)]">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--nv-text-muted)]">
+          {viewTab === "roles" && activeProject && (
+            <>
+              <button
+                onClick={handleExtractAppearances}
+                disabled={batchVisualBusy}
+                className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-border)] px-2.5 py-1.5 text-xs font-medium text-[var(--nv-text)] hover:border-[var(--nv-primary)] disabled:opacity-40"
+              >
+                {batchVisualBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-[var(--nv-primary)]" />
+                )}
+                补全缺失外貌
+              </button>
+              <button
+                onClick={handleBatchSheets}
+                disabled={batchVisualBusy}
+                className="inline-flex items-center gap-1 rounded-xl bg-[var(--nv-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--nv-primary)] hover:bg-[var(--nv-primary)] hover:text-white disabled:opacity-40"
+              >
+                {batchVisualBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ImageIcon className="h-3.5 w-3.5" />
+                )}
+                批量生成主配角定妆照
+              </button>
+            </>
+          )}
           <ShieldCheck className="h-4 w-4 text-[var(--nv-primary)]" />
           <span>
-            旁白兜底：{narratorVoiceId ? `${narratorVoiceId.slice(0, 10)}…` : "未设置"} · 通用兜底池：
-            {parseIdList(defaultPool).length} 个
+            旁白兜底：{narratorVoiceId ? `${narratorVoiceId.slice(0, 10)}…` : "未设置"}
           </span>
         </div>
       </div>
@@ -593,10 +743,18 @@ export function RolesPage() {
                         : "hover:bg-[var(--nv-canvas)]"
                     }`}
                   >
-                    <span
-                      className="h-3 w-3 shrink-0 rounded-full"
-                      style={{ backgroundColor: c.color_hex || "#3B5BDB" }}
-                    />
+                    {c.ref_image_path && !c.is_special ? (
+                      <img
+                        src={toAssetUrl(c.ref_image_path, imgBust)}
+                        alt={c.name}
+                        className="h-8 w-8 shrink-0 rounded-lg object-cover border border-[var(--nv-border)]"
+                      />
+                    ) : (
+                      <span
+                        className="h-3 w-3 shrink-0 rounded-full"
+                        style={{ backgroundColor: c.color_hex || "#3B5BDB" }}
+                      />
+                    )}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate text-sm font-medium">{c.name}</span>
@@ -734,6 +892,108 @@ export function RolesPage() {
                       className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                     />
                   </label>
+                </div>
+              </section>
+            )}
+
+            {currentChar && !currentChar.is_special && (
+              <section className="rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ImageIcon className="h-4 w-4 text-[var(--nv-primary)]" />
+                    <h3 className="text-sm font-semibold">固定角色定妆照（多镜头一致性参考图）</h3>
+                    {currentChar.ref_image_locked && (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-600">
+                        已锁定
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() => handleGenerateSheet(Boolean(currentChar.ref_image_path))}
+                      disabled={sheetBusyId !== null}
+                      className="inline-flex items-center gap-1 rounded-xl bg-[var(--nv-primary)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--nv-primary-hover)] disabled:opacity-50"
+                    >
+                      {sheetBusyId === currentChar.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      {currentChar.ref_image_path ? "重绘定妆照" : "生成定妆照"}
+                    </button>
+                    <button
+                      onClick={handleUploadSheet}
+                      disabled={sheetBusyId !== null}
+                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-border)] px-3 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)] disabled:opacity-50"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      上传本地图
+                    </button>
+                    {currentChar.ref_image_path && (
+                      <button
+                        onClick={handleToggleLockSheet}
+                        className="inline-flex items-center gap-1 rounded-xl border border-[var(--nv-border)] px-2.5 py-1.5 text-xs font-medium text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)] hover:text-[var(--nv-text)]"
+                      >
+                        {currentChar.ref_image_locked ? (
+                          <>
+                            <Unlock className="h-3.5 w-3.5" />
+                            解锁
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="h-3.5 w-3.5" />
+                            锁定
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-[156px_1fr]">
+                  <div className="flex h-48 w-full items-center justify-center overflow-hidden rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)]">
+                    {currentChar.ref_image_path ? (
+                      <img
+                        src={toAssetUrl(currentChar.ref_image_path, imgBust)}
+                        alt={`${currentChar.name} 定妆照`}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex flex-col items-center gap-1.5 px-3 text-center text-[11px] text-[var(--nv-text-muted)]">
+                        <ImageIcon className="h-6 w-6 opacity-40" />
+                        <span>尚未设置固定参考图</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col justify-between space-y-2">
+                    <label className="space-y-1 text-xs">
+                      <span className="font-medium text-[var(--nv-text-muted)]">
+                        外貌与标志服饰设定（生图与分镜自动继承，建议写清发型发色、五官气质与常穿衣物）
+                      </span>
+                      <textarea
+                        rows={4}
+                        value={appearanceInput}
+                        onChange={(e) => setAppearanceInput(e.target.value)}
+                        placeholder="例如：二十岁出头清瘦青年，黑发高束以青布发带固定，剑眉星目，身着洗得发白的玄色窄袖长衫，腰佩一柄无鞘铁剑..."
+                        className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-2 text-xs leading-relaxed outline-none focus:border-[var(--nv-primary)]"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[11px] text-[var(--nv-danger)] truncate">
+                        {currentChar.ref_image_error
+                          ? `上次生成失败：${currentChar.ref_image_error}`
+                          : ""}
+                      </div>
+                      <button
+                        onClick={handleSaveAppearanceOnly}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--nv-border)] px-3 py-1 text-xs font-medium hover:border-[var(--nv-primary)]"
+                      >
+                        <Save className="h-3 w-3" />
+                        仅保存外貌
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </section>
             )}

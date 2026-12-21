@@ -19,6 +19,7 @@
       "age_group": "young",
       "personality": "简短性格描述（<=20字）",
       "speech_style": "说话口吻特点（<=20字）",
+      "appearance_prompt": "外貌与标志服饰视觉设定（发型发色、气质身材、常穿衣着，<=50字；原文未提可结合时代身份合理补全）",
       "importance": "main"
     }
   ]

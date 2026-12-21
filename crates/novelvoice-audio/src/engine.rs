@@ -2,6 +2,7 @@
 
 use novelvoice_domain::{
     AudioExportSettings, BgmMode, Chapter, Clip, ClipStatus, MasteringPreset, Segment, SegmentType,
+    SubtitleCue, SubtitleSettings, TimelineEntry,
 };
 use rayon::prelude::*;
 use regex::Regex;
@@ -15,7 +16,10 @@ use crate::dsp::{
     TARGET_SAMPLE_RATE, level_clip_rms_in_place, master_ebu_r128_two_pass, mix_bgm_with_ducking,
     resample_stereo, trim_silence_and_fade,
 };
-use crate::encode::{AudioMetadata, encode_mp3, encode_wav};
+use crate::encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_lyrics_tags};
+use crate::subtitle::{
+    allocate_clip_group_timings, build_subtitle_cues, write_lrc_file, write_srt_file,
+};
 
 fn invalid_win_filename_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -158,12 +162,20 @@ impl Default for AudioMixPlan {
 pub struct AssembleResult {
     pub output_path: PathBuf,
     pub duration_sec: f64,
+    pub duration_ms: u64,
     pub integrated_lufs: f64,
     pub true_peak_dbtp: f64,
+    pub timeline_entries: Vec<TimelineEntry>,
+    pub subtitle_cues: Vec<SubtitleCue>,
+    pub srt_path: Option<PathBuf>,
+    pub lrc_path: Option<PathBuf>,
 }
 
 enum TimelineItem {
-    Clip(PathBuf),
+    ClipGroup {
+        clip_path: PathBuf,
+        segment_indices: Vec<usize>,
+    },
     SilenceMs(u32),
 }
 
@@ -182,6 +194,31 @@ impl AudioEngine {
         meta: &AudioMetadata,
         thread_budget: Option<usize>,
     ) -> Result<AssembleResult, AudioError> {
+        Self::assemble_chapter_with_subtitles(
+            segments,
+            clips_by_segment,
+            output_path,
+            export_settings,
+            mix_plan,
+            meta,
+            thread_budget,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_chapter_with_subtitles(
+        segments: &[Segment],
+        clips_by_segment: &HashMap<String, Clip>,
+        output_path: &Path,
+        export_settings: &AudioExportSettings,
+        mix_plan: Option<&AudioMixPlan>,
+        meta: &AudioMetadata,
+        thread_budget: Option<usize>,
+        speaker_names: Option<&HashMap<String, String>>,
+        subtitle_settings: Option<&SubtitleSettings>,
+    ) -> Result<AssembleResult, AudioError> {
         let default_plan = AudioMixPlan {
             bgm_volume_db: export_settings.bgm_default_volume_db,
             fade_in_sec: export_settings.bgm_fade_in_sec,
@@ -192,7 +229,7 @@ impl AudioEngine {
         };
         let plan = mix_plan.unwrap_or(&default_plan);
 
-        // 1. 构建章节时间轴（片段 + 停顿）
+        // 1. 构建章节时间轴（片段组 + 停顿）
         let mut timeline: Vec<TimelineItem> = Vec::new();
         let mut unique_clips: Vec<PathBuf> = Vec::new();
         let mut seen_clips: HashSet<PathBuf> = HashSet::new();
@@ -209,7 +246,10 @@ impl AudioEngine {
                 if clip.status == ClipStatus::Done && !clip.file_path.is_empty() {
                     let src = PathBuf::from(&clip.file_path);
                     if src.is_file() && fs::metadata(&src).map(|m| m.len() > 0).unwrap_or(false) {
-                        timeline.push(TimelineItem::Clip(src.clone()));
+                        timeline.push(TimelineItem::ClipGroup {
+                            clip_path: src.clone(),
+                            segment_indices: vec![idx],
+                        });
                         if seen_clips.insert(src.clone()) {
                             unique_clips.push(src);
                         }
@@ -218,7 +258,13 @@ impl AudioEngine {
                 } else if clip.status == ClipStatus::Skipped
                     && clip.cache_key.starts_with("merged:")
                 {
-                    // 连续合并从属句，不重复追加音频
+                    // 连续合并从属句：归属到当前 Leader ClipGroup，便于精确加权时间轴切分
+                    if let Some(TimelineItem::ClipGroup {
+                        segment_indices, ..
+                    }) = timeline.last_mut()
+                    {
+                        segment_indices.push(idx);
+                    }
                 } else {
                     active_merged_leader.clear();
                 }
@@ -311,12 +357,12 @@ impl AudioEngine {
             clip_buffers.insert(path, buf);
         }
 
-        // 3. 精确样本级拼接人声轨
+        // 3. 精确样本级拼接人声轨 + 采样级时间轴记录
         let mut total_samples_est = 0usize;
         for item in &timeline {
             match item {
-                TimelineItem::Clip(p) => {
-                    if let Some(b) = clip_buffers.get(p) {
+                TimelineItem::ClipGroup { clip_path, .. } => {
+                    if let Some(b) = clip_buffers.get(clip_path) {
                         total_samples_est += b.samples.len();
                     }
                 }
@@ -327,17 +373,42 @@ impl AudioEngine {
             }
         }
 
+        let empty_names = HashMap::new();
+        let names_map = speaker_names.unwrap_or(&empty_names);
         let mut voice_samples = Vec::with_capacity(total_samples_est);
+        let mut cursor_frames: u64 = 0;
+        let mut timeline_entries: Vec<TimelineEntry> = Vec::new();
+
         for item in &timeline {
             match item {
-                TimelineItem::Clip(p) => {
-                    if let Some(b) = clip_buffers.get(p) {
+                TimelineItem::ClipGroup {
+                    clip_path,
+                    segment_indices,
+                } => {
+                    if let Some(b) = clip_buffers.get(clip_path) {
+                        let start_ms =
+                            ((cursor_frames as f64) * 1000.0 / (TARGET_SAMPLE_RATE as f64)).round()
+                                as u64;
+                        let frames = (b.samples.len() / 2) as u64;
                         voice_samples.extend_from_slice(&b.samples);
+                        cursor_frames += frames;
+                        let end_ms =
+                            ((cursor_frames as f64) * 1000.0 / (TARGET_SAMPLE_RATE as f64)).round()
+                                as u64;
+                        let group_segs: Vec<&Segment> = segment_indices
+                            .iter()
+                            .filter_map(|&i| segments.get(i))
+                            .collect();
+                        let mut allocated =
+                            allocate_clip_group_timings(&group_segs, start_ms, end_ms, names_map);
+                        timeline_entries.append(&mut allocated);
                     }
                 }
                 TimelineItem::SilenceMs(ms) => {
                     let sil = AudioBufferF32::silence(TARGET_SAMPLE_RATE, *ms);
+                    let frames = (sil.samples.len() / 2) as u64;
                     voice_samples.extend_from_slice(&sil.samples);
+                    cursor_frames += frames;
                 }
             }
         }
@@ -375,19 +446,51 @@ impl AudioEngine {
         let (final_lufs, final_tp_db) =
             master_ebu_r128_two_pass(&mut master_buf, -16.0, -1.5, apply_r128)?;
 
-        // 6. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV）
+        // 6. 生成单屏字幕条目
+        let default_sub = SubtitleSettings::default();
+        let eff_sub = subtitle_settings.unwrap_or(&default_sub);
+        let subtitle_cues = build_subtitle_cues(&timeline_entries, eff_sub);
+
+        // 7. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV）
         let duration_sec = master_buf.duration_sec();
+        let duration_ms = (duration_sec * 1000.0).round().max(0.0) as u64;
         let fmt = export_settings.format.to_ascii_lowercase();
         match fmt.as_str() {
             "wav" => encode_wav(&master_buf, output_path)?,
-            _ => encode_mp3(&master_buf, output_path, eff_bitrate, Some(meta))?,
+            _ => {
+                encode_mp3(&master_buf, output_path, eff_bitrate, Some(meta))?;
+                if subtitle_settings.is_some_and(|s| s.embed_mp3_lyrics) {
+                    let _ = write_mp3_lyrics_tags(output_path, &subtitle_cues, meta);
+                }
+            }
+        }
+
+        // 8. 伴随音频同步落盘 .srt / .lrc
+        let mut srt_path = None;
+        let mut lrc_path = None;
+        if let Some(sub_cfg) = subtitle_settings {
+            if sub_cfg.export_srt && !subtitle_cues.is_empty() {
+                let p = output_path.with_extension("srt");
+                write_srt_file(&subtitle_cues, &p)?;
+                srt_path = Some(p);
+            }
+            if sub_cfg.export_lrc && !subtitle_cues.is_empty() {
+                let p = output_path.with_extension("lrc");
+                write_lrc_file(&subtitle_cues, meta, &p)?;
+                lrc_path = Some(p);
+            }
         }
 
         Ok(AssembleResult {
             output_path: output_path.to_path_buf(),
             duration_sec,
+            duration_ms,
             integrated_lufs: final_lufs,
             true_peak_dbtp: final_tp_db,
+            timeline_entries,
+            subtitle_cues,
+            srt_path,
+            lrc_path,
         })
     }
 }
@@ -431,6 +534,24 @@ pub fn batch_export_chapters_structured(
         let dst = target_dir.join(&audio_filename);
         fs::copy(src, &dst)?;
         exported.push(dst);
+
+        // 若同目录存在同名字幕文件（.srt / .lrc），一并随音频导出
+        for sub_ext in ["srt", "lrc"] {
+            let explicit_path = if sub_ext == "srt" {
+                &ch.subtitle_srt_path
+            } else {
+                &ch.subtitle_lrc_path
+            };
+            let sub_src = if !explicit_path.is_empty() && Path::new(explicit_path).is_file() {
+                PathBuf::from(explicit_path)
+            } else {
+                src.with_extension(sub_ext)
+            };
+            if sub_src.is_file() {
+                let sub_dst = target_dir.join(format!("{folder_name}.{sub_ext}"));
+                let _ = fs::copy(&sub_src, &sub_dst);
+            }
+        }
 
         if include_text_file {
             let text_body = if !ch.clean_text.is_empty() {

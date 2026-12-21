@@ -1,15 +1,22 @@
 //! NovelVoice Studio v2.0 Tauri v2 桌面宿主应用：全量 IPC Commands 与实时事件推送。
 
-use novelvoice_audio::{batch_export_chapters_structured, probe_duration_fast};
+use novelvoice_audio::{
+    AudioMetadata, BundleExportOptions, ChapterBundleResult, JianyingDraftExportResult,
+    align_shots_to_timeline, batch_export_chapters_structured, build_subtitle_cues,
+    export_chapter_bundle, export_chapter_jianying_draft, probe_duration_fast, write_lrc_file,
+    write_srt_file,
+};
 use novelvoice_core::{
     ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, FishAudioClient,
-    FishRequestEvent, FishVoiceModel, LlmClient, LlmRequestEvent, RenderedPayload,
-    SynthesizeRequest, drafts_to_chapters, extract_reference_id, import_txt_file,
+    FishRequestEvent, FishVoiceModel, ImageClient, ImageRequestEvent, LlmClient, LlmRequestEvent,
+    NovelAnnotator, RenderedPayload, StoryboardDirector, SynthesizeRequest,
+    detect_image_mime_and_ext, drafts_to_chapters, extract_reference_id, import_txt_file,
     render_segment_for_fish, resolve_voice_for_character,
 };
 use novelvoice_domain::{
-    APP_VERSION, AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, Character, Clip,
-    DictEntry, ProjectSummary, Segment, VoiceAssignment, VoiceBookmark, WorkflowMode, utc_now_iso,
+    APP_VERSION, AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline,
+    Character, Clip, DictEntry, ProjectSummary, Segment, ShotStatus, StoryboardShot,
+    VoiceAssignment, VoiceBookmark, WorkflowMode, utc_now_iso,
 };
 use novelvoice_infra::{
     ConfigStore, PortablePaths, ProxyProbeResult, ProxyTarget, ResolvedProxy, ResourceCatalog,
@@ -18,10 +25,11 @@ use novelvoice_infra::{
     write_windows_deferred_update_script,
 };
 use novelvoice_pipeline::{
-    PipelineOrchestrator, PipelineProgressSnapshot, QueueRunMeta, TaskControlGate,
+    PipelineOrchestrator, PipelineProgressSnapshot, QueueRunMeta, TaskControlGate, VisualScheduler,
+    VisualSummary,
 };
 use novelvoice_storage::{
-    ClipCache, ClipCacheKeyInput, ProjectManager, ProjectRepository, UsageSummary,
+    ClipCache, ClipCacheKeyInput, ImageCache, ProjectManager, ProjectRepository, UsageSummary,
     compute_clip_cache_key,
 };
 use parking_lot::Mutex;
@@ -53,6 +61,7 @@ pub struct AppState {
     pub queue_order: Mutex<Vec<String>>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
     pub fish_traces: Mutex<Vec<FishRequestEvent>>,
+    pub image_traces: Mutex<Vec<ImageRequestEvent>>,
     _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
@@ -75,6 +84,7 @@ impl AppState {
             queue_order: Mutex::new(Vec::new()),
             llm_traces: Mutex::new(Vec::new()),
             fish_traces: Mutex::new(Vec::new()),
+            image_traces: Mutex::new(Vec::new()),
             _log_guard: log_guard,
         }
     }
@@ -115,6 +125,8 @@ pub struct BootstrapInfo {
     pub secrets_decryption_failed: bool,
     pub fish_models: Vec<Value>,
     pub llm_presets: Vec<Value>,
+    pub image_presets: Vec<Value>,
+    pub visual_styles: Vec<Value>,
     pub fish_tags: Value,
     pub projects: Vec<ProjectSummary>,
     pub bgm_tracks: Vec<BgmTrack>,
@@ -133,6 +145,9 @@ fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> Result<BootstrapInfo, 
     for p in &config.llm_profiles {
         secrets_status.insert(p.secret_key_name.clone(), secrets.has(&p.secret_key_name));
     }
+    for p in &config.image_profiles {
+        secrets_status.insert(p.secret_key_name.clone(), secrets.has(&p.secret_key_name));
+    }
     let decryption_failed = secrets.decryption_failed;
     drop(secrets);
 
@@ -149,6 +164,8 @@ fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> Result<BootstrapInfo, 
         secrets_decryption_failed: decryption_failed,
         fish_models: state.catalog.fish_models(),
         llm_presets: state.catalog.llm_presets(),
+        image_presets: state.catalog.image_presets(),
+        visual_styles: state.catalog.visual_styles(),
         fish_tags: state.catalog.fish_tags_data.clone(),
         projects,
         bgm_tracks: state.config_store.load_bgm_tracks(),
@@ -748,6 +765,8 @@ pub struct ReviewChapterData {
     pub chapter: Chapter,
     pub segments: Vec<Segment>,
     pub clips: Vec<Clip>,
+    pub timeline: Option<ChapterTimeline>,
+    pub shots: Vec<StoryboardShot>,
 }
 
 #[tauri::command]
@@ -762,10 +781,18 @@ fn get_chapter_review_data(
         .ok_or_else(|| "找不到该章节".to_string())?;
     let segments = repo.list_segments(&chapter_id).map_err(|e| e.to_string())?;
     let clips = repo.list_clips(&chapter_id).map_err(|e| e.to_string())?;
+    let timeline = repo
+        .get_chapter_timeline(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    let shots = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
     Ok(ReviewChapterData {
         chapter,
         segments,
         clips,
+        timeline,
+        shots,
     })
 }
 
@@ -1100,8 +1127,38 @@ async fn start_pipeline(
     .ok()
     .map(Arc::new);
 
-    let clip_cache = ClipCache::open(state.paths.project_dir(&book.id).join("cache").join("clips"));
+    let project_dir = state.paths.project_dir(&book.id);
+    let clip_cache = ClipCache::open(project_dir.join("cache").join("clips"));
+    let image_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
     let bgm_tracks = state.config_store.load_bgm_tracks();
+
+    let image_client = if book.enable_visual_pipeline {
+        let img_profile = cfg.find_image_profile(&book.image_profile_id);
+        let img_key = state.secrets.lock().get(&img_profile.secret_key_name);
+        let app_for_img = app.clone();
+        let state_for_img = Arc::clone(state.inner());
+        let qid_for_img = queue_id.clone();
+        ImageClient::new(
+            img_profile,
+            img_key,
+            cfg.proxy.clone(),
+            Some(Arc::new(move |mut ev| {
+                ev.queue_id = qid_for_img.clone();
+                {
+                    let mut traces = state_for_img.image_traces.lock();
+                    if traces.len() >= 300 {
+                        traces.remove(0);
+                    }
+                    traces.push(ev.clone());
+                }
+                let _ = app_for_img.emit("image:trace", &ev);
+            })),
+        )
+        .ok()
+        .map(Arc::new)
+    } else {
+        None
+    };
 
     let orchestrator = Arc::new(PipelineOrchestrator {
         repo: Arc::new(repo),
@@ -1111,6 +1168,9 @@ async fn start_pipeline(
         bgm_tracks,
         llm_client,
         fish_client,
+        image_client,
+        image_cache: Some(image_cache),
+        project_dir: Some(project_dir),
     });
 
     let gate = TaskControlGate::new(None);
@@ -1276,7 +1336,13 @@ fn remove_queue(state: State<'_, Arc<AppState>>, queue_id: String) -> Result<(),
     state.queue_order.lock().retain(|id| id != &queue_id);
     state.llm_traces.lock().retain(|ev| ev.queue_id != queue_id);
     state.fish_traces.lock().retain(|ev| ev.queue_id != queue_id);
+    state.image_traces.lock().retain(|ev| ev.queue_id != queue_id);
     Ok(())
+}
+
+#[tauri::command]
+fn get_image_traces(state: State<'_, Arc<AppState>>) -> Vec<ImageRequestEvent> {
+    state.image_traces.lock().clone()
 }
 
 #[tauri::command]
@@ -1327,15 +1393,26 @@ fn clear_traces(
                 list.clear();
             }
         }
+        "image" => {
+            let mut list = state.image_traces.lock();
+            if let Some(qid) = qid_filter {
+                list.retain(|ev| ev.queue_id != qid);
+            } else {
+                list.clear();
+            }
+        }
         _ => {
             let mut l = state.llm_traces.lock();
             let mut f = state.fish_traces.lock();
+            let mut im = state.image_traces.lock();
             if let Some(qid) = qid_filter {
                 l.retain(|ev| ev.queue_id != qid);
                 f.retain(|ev| ev.queue_id != qid);
+                im.retain(|ev| ev.queue_id != qid);
             } else {
                 l.clear();
                 f.clear();
+                im.clear();
             }
         }
     }
@@ -1397,6 +1474,696 @@ async fn test_fish_connection(
     )
     .map_err(|e| e.to_string())?;
     client.test_connection().await.map_err(|e| e.to_string())
+}
+
+// ==================== 字幕、角色定妆照、分镜出图与素材包/剪映导出 ====================
+
+fn build_image_client_for_app(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    profile_id: Option<&str>,
+) -> Result<Arc<ImageClient>, String> {
+    let cfg = state.config.lock().clone();
+    let profile = match profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => cfg.find_image_profile(id),
+        None => cfg.active_image_profile(),
+    };
+    let api_key = state.secrets.lock().get(&profile.secret_key_name);
+    let app_c = app.clone();
+    let state_c = Arc::clone(state);
+    ImageClient::new(
+        profile,
+        api_key,
+        cfg.proxy,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_c.image_traces.lock();
+                if traces.len() >= 300 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_c.emit("image:trace", &ev);
+        })),
+    )
+    .map(Arc::new)
+    .map_err(|e| e.to_string())
+}
+
+fn build_llm_client_for_app(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    book_llm_profile_id: Option<&str>,
+) -> Result<Arc<LlmClient>, String> {
+    let cfg = state.config.lock().clone();
+    let profile = book_llm_profile_id
+        .and_then(|id| cfg.llm_profiles.iter().find(|p| p.id == id).cloned())
+        .unwrap_or_else(|| cfg.active_llm_profile());
+    let api_key = state.secrets.lock().get(&profile.secret_key_name);
+    let app_c = app.clone();
+    let state_c = Arc::clone(state);
+    LlmClient::new(
+        profile,
+        api_key,
+        state.catalog.clone(),
+        cfg.proxy,
+        Some(Arc::new(move |ev| {
+            {
+                let mut traces = state_c.llm_traces.lock();
+                if traces.len() >= 400 {
+                    traces.remove(0);
+                }
+                traces.push(ev.clone());
+            }
+            let _ = app_c.emit("llm:trace", &ev);
+        })),
+        None,
+    )
+    .map(Arc::new)
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_image_connection(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile_id: Option<String>,
+) -> Result<(bool, String), String> {
+    let client = build_image_client_for_app(&app, state.inner(), profile_id.as_deref())?;
+    match client.test_connection().await {
+        Ok((ms, bytes)) => Ok((
+            true,
+            format!(
+                "生图连通成功！模型 {} · 耗时 {}ms · 返回 {:.1} KB",
+                client.profile.model,
+                ms,
+                bytes as f64 / 1024.0
+            ),
+        )),
+        Err(e) => Ok((false, e.to_string())),
+    }
+}
+
+#[tauri::command]
+fn get_chapter_timeline(
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+) -> Result<Option<ChapterTimeline>, String> {
+    let (_, repo) = state.open_active_repo()?;
+    repo.get_chapter_timeline(&chapter_id)
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportSubtitleResult {
+    pub srt_path: String,
+    pub lrc_path: String,
+    pub cues_count: usize,
+}
+
+#[tauri::command]
+fn export_chapter_subtitles(
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+) -> Result<ExportSubtitleResult, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let chapter = repo
+        .get_chapter(&chapter_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该章节".to_string())?;
+    let mut tl = repo
+        .get_chapter_timeline(&chapter_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "该章节暂无时间轴数据，请先合成并导出本章音频。".to_string())?;
+
+    let sub_cfg = state.config.lock().subtitle.clone();
+    let cues = build_subtitle_cues(&tl.entries, &sub_cfg);
+    if cues.is_empty() {
+        return Err("没有可导出的有效字幕条目".to_string());
+    }
+    tl.cues = cues.clone();
+    repo.save_chapter_timeline(&tl).map_err(|e| e.to_string())?;
+
+    let base_audio = if !chapter.export_path.is_empty() {
+        std::path::PathBuf::from(&chapter.export_path)
+    } else {
+        std::path::PathBuf::from(&book.export_dir).join(format!(
+            "{:03}_{}.mp3",
+            chapter.chapter_index,
+            novelvoice_audio::sanitize_filename(&chapter.title, 80)
+        ))
+    };
+    let meta = AudioMetadata {
+        book_title: book.title,
+        author: book.author,
+        chapter_title: chapter.title,
+        track_no: chapter.chapter_index.max(1) as u32,
+    };
+
+    let mut srt_str = String::new();
+    let mut lrc_str = String::new();
+    if sub_cfg.export_srt {
+        let p = base_audio.with_extension("srt");
+        write_srt_file(&cues, &p).map_err(|e| e.to_string())?;
+        srt_str = p.to_string_lossy().to_string();
+    }
+    if sub_cfg.export_lrc {
+        let p = base_audio.with_extension("lrc");
+        write_lrc_file(&cues, &meta, &p).map_err(|e| e.to_string())?;
+        lrc_str = p.to_string_lossy().to_string();
+    }
+    if sub_cfg.embed_mp3_lyrics
+        && base_audio.is_file()
+        && base_audio
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+    {
+        let _ = novelvoice_audio::write_mp3_lyrics_tags(&base_audio, &cues, &meta);
+    }
+
+    let _ = repo.update_chapter_outputs(&chapter_id, Some(&srt_str), Some(&lrc_str), None, None);
+
+    Ok(ExportSubtitleResult {
+        srt_path: srt_str,
+        lrc_path: lrc_str,
+        cues_count: cues.len(),
+    })
+}
+
+#[tauri::command]
+async fn extract_missing_appearances(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let chars = repo.list_characters().map_err(|e| e.to_string())?;
+    let missing: Vec<Character> = chars
+        .into_iter()
+        .filter(|c| !c.is_special && c.appearance_prompt.trim().is_empty())
+        .collect();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let chapters: Vec<Chapter> = repo
+        .list_chapters()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .take(3)
+        .collect();
+    let llm = build_llm_client_for_app(&app, state.inner(), Some(&book.llm_profile_id))?;
+    let annot_cfg = state.config.lock().annotation.clone();
+    let annotator = NovelAnnotator::new(state.catalog.clone(), annot_cfg);
+    let (map, logs) = annotator
+        .extract_missing_appearances(&chapters, &missing, &llm, 12000, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    for ul in &logs {
+        let _ = repo.add_usage_log(ul);
+    }
+    let mut updated = 0usize;
+    for (cid, desc) in map {
+        if repo
+            .update_character_visual(&cid, Some(&desc), None, None, None, None)
+            .is_ok()
+        {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn generate_character_sheet(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    character_id: String,
+    force: bool,
+) -> Result<Character, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let ch = repo
+        .get_character(&character_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该角色".to_string())?;
+    let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
+    let pdir = state.paths.project_dir(&book.id);
+    let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
+    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+    sched.generate_character_sheet(&book, &ch, force, None).await
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchSheetResult {
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+#[tauri::command]
+async fn batch_generate_character_sheets(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    include_minor: bool,
+) -> Result<BatchSheetResult, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let chars = repo.list_characters().map_err(|e| e.to_string())?;
+    let targets: Vec<Character> = chars
+        .into_iter()
+        .filter(|c| {
+            !c.is_special
+                && !c.ref_image_locked
+                && (include_minor || c.importance != "minor")
+                && (c.ref_image_path.is_empty() || !Path::new(&c.ref_image_path).is_file())
+        })
+        .collect();
+    let total = targets.len();
+    if total == 0 {
+        return Ok(BatchSheetResult {
+            total: 0,
+            succeeded: 0,
+            failed: 0,
+            errors: Vec::new(),
+        });
+    }
+    let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
+    let pdir = state.paths.project_dir(&book.id);
+    let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
+    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut errors = Vec::new();
+    for ch in targets {
+        match sched.generate_character_sheet(&book, &ch, false, None).await {
+            Ok(_) => succeeded += 1,
+            Err(e) => {
+                failed += 1;
+                errors.push(format!("{}：{e}", ch.name));
+            }
+        }
+    }
+    Ok(BatchSheetResult {
+        total,
+        succeeded,
+        failed,
+        errors,
+    })
+}
+
+#[tauri::command]
+fn upload_character_ref_image(
+    state: State<'_, Arc<AppState>>,
+    character_id: String,
+    source_path: String,
+) -> Result<Character, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let mut ch = repo
+        .get_character(&character_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该角色".to_string())?;
+    let src = Path::new(&source_path);
+    if !src.is_file() {
+        return Err("找不到所选图片文件".to_string());
+    }
+    let bytes = fs::read(src).map_err(|e| format!("读取图片失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("图片文件为空".to_string());
+    }
+    let (_, ext) = detect_image_mime_and_ext(&bytes);
+    let dir = state.paths.project_character_images_dir(&book.id);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建角色图片目录失败：{e}"))?;
+    let dst = dir.join(format!("{}.{ext}", ch.id));
+    fs::write(&dst, &bytes).map_err(|e| format!("写入角色图片失败：{e}"))?;
+
+    let path_str = dst.to_string_lossy().to_string();
+    repo.update_character_visual(
+        &ch.id,
+        None,
+        Some(&path_str),
+        Some("manual"),
+        Some(""),
+        Some(true),
+    )
+    .map_err(|e| e.to_string())?;
+    ch.ref_image_path = path_str;
+    ch.ref_image_status = "manual".to_string();
+    ch.ref_image_error.clear();
+    ch.ref_image_locked = true;
+    Ok(ch)
+}
+
+#[tauri::command]
+fn list_chapter_shots(
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+) -> Result<Vec<StoryboardShot>, String> {
+    let (_, repo) = state.open_active_repo()?;
+    repo.list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn plan_chapter_storyboard(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+    force_replan: bool,
+) -> Result<Vec<StoryboardShot>, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let existing = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    if !force_replan && !existing.is_empty() {
+        return Ok(existing);
+    }
+    let chapter = repo
+        .get_chapter(&chapter_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该章节".to_string())?;
+    let segments = repo.list_segments(&chapter_id).map_err(|e| e.to_string())?;
+    if segments.is_empty() {
+        return Err("本章尚未完成配音切分与标注，请先运行标注或全流程。".to_string());
+    }
+    let chars = repo.list_characters().map_err(|e| e.to_string())?;
+    let timeline = repo
+        .get_chapter_timeline(&chapter_id)
+        .map_err(|e| e.to_string())?;
+
+    let _ = repo.update_chapter_outputs(&chapter_id, None, None, None, Some("planning"));
+    let llm = build_llm_client_for_app(&app, state.inner(), Some(&book.llm_profile_id))?;
+    let director = StoryboardDirector::new(state.catalog.clone());
+    let plan_res = director
+        .plan_chapter(
+            &book,
+            &chapter,
+            &segments,
+            &chars,
+            timeline.as_ref(),
+            &llm,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            let _ = repo.update_chapter_outputs(&chapter_id, None, None, None, Some("failed"));
+            e.to_string()
+        })?;
+
+    for ul in &plan_res.usage_logs {
+        let _ = repo.add_usage_log(ul);
+    }
+    repo.replace_chapter_shots(&chapter_id, &plan_res.shots)
+        .map_err(|e| e.to_string())?;
+    let _ = repo.update_chapter_outputs(&chapter_id, None, None, None, Some("planned"));
+    Ok(plan_res.shots)
+}
+
+#[tauri::command]
+fn update_storyboard_shot(
+    state: State<'_, Arc<AppState>>,
+    mut shot: StoryboardShot,
+) -> Result<StoryboardShot, String> {
+    let (_, repo) = state.open_active_repo()?;
+    shot.edited_by_user = true;
+    repo.upsert_shot(&shot).map_err(|e| e.to_string())?;
+    Ok(shot)
+}
+
+#[tauri::command]
+fn split_storyboard_shot(
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+    shot_id: String,
+    split_before_segment_id: String,
+) -> Result<Vec<StoryboardShot>, String> {
+    let (_, repo) = state.open_active_repo()?;
+    let mut shots = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    let Some(pos) = shots.iter().position(|s| s.id == shot_id) else {
+        return Err("找不到待拆分的分镜".to_string());
+    };
+    let target = shots[pos].clone();
+    let Some(seg_pos) = target
+        .segment_ids
+        .iter()
+        .position(|id| id == &split_before_segment_id)
+    else {
+        return Err("找不到拆分点对应的片段".to_string());
+    };
+    if seg_pos == 0 || seg_pos >= target.segment_ids.len() {
+        return Err("无法在镜头首句之前拆分".to_string());
+    }
+    let left_segs = target.segment_ids[..seg_pos].to_vec();
+    let right_segs = target.segment_ids[seg_pos..].to_vec();
+
+    let mut left = target.clone();
+    left.segment_ids = left_segs;
+    left.edited_by_user = true;
+
+    let mut right = target;
+    right.segment_ids = right_segs;
+    right.use_prev_scene_ref = true;
+    right.image_path.clear();
+    right.cache_key.clear();
+    right.status = ShotStatus::Pending;
+    right.error_message.clear();
+    right.edited_by_user = true;
+
+    shots[pos] = left;
+    shots.insert(pos + 1, right);
+
+    for (idx, s) in shots.iter_mut().enumerate() {
+        s.shot_index = idx as i32;
+        s.id = format!("shot_{chapter_id}_{idx:04}");
+    }
+    if let Ok(Some(tl)) = repo.get_chapter_timeline(&chapter_id) {
+        align_shots_to_timeline(&mut shots, &tl.entries, tl.duration_ms);
+    }
+    repo.replace_chapter_shots(&chapter_id, &shots)
+        .map_err(|e| e.to_string())?;
+    Ok(shots)
+}
+
+#[tauri::command]
+fn merge_storyboard_shots(
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+    shot_id_a: String,
+    shot_id_b: String,
+) -> Result<Vec<StoryboardShot>, String> {
+    let (_, repo) = state.open_active_repo()?;
+    let mut shots = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    let Some(pos_a) = shots.iter().position(|s| s.id == shot_id_a) else {
+        return Err("找不到待合并的第一个镜头".to_string());
+    };
+    let Some(pos_b) = shots.iter().position(|s| s.id == shot_id_b) else {
+        return Err("找不到待合并的第二个镜头".to_string());
+    };
+    if pos_a.abs_diff(pos_b) != 1 {
+        return Err("仅支持合并相邻的两个镜头".to_string());
+    }
+    let (first, second) = if pos_a < pos_b {
+        (pos_a, pos_b)
+    } else {
+        (pos_b, pos_a)
+    };
+    let removed = shots.remove(second);
+    let target = &mut shots[first];
+    target.segment_ids.extend(removed.segment_ids);
+    for cid in removed.character_ids {
+        if !target.character_ids.contains(&cid) && target.character_ids.len() < 3 {
+            target.character_ids.push(cid);
+        }
+    }
+    target.edited_by_user = true;
+
+    for (idx, s) in shots.iter_mut().enumerate() {
+        s.shot_index = idx as i32;
+        s.id = format!("shot_{chapter_id}_{idx:04}");
+    }
+    if let Ok(Some(tl)) = repo.get_chapter_timeline(&chapter_id) {
+        align_shots_to_timeline(&mut shots, &tl.entries, tl.duration_ms);
+    }
+    repo.replace_chapter_shots(&chapter_id, &shots)
+        .map_err(|e| e.to_string())?;
+    Ok(shots)
+}
+
+#[tauri::command]
+async fn generate_single_shot_image(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+    shot_id: String,
+    force: bool,
+) -> Result<StoryboardShot, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let chapter = repo
+        .get_chapter(&chapter_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该章节".to_string())?;
+    let shots = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    let pos = shots
+        .iter()
+        .position(|s| s.id == shot_id)
+        .ok_or_else(|| "找不到该分镜".to_string())?;
+    let shot = shots[pos].clone();
+
+    // 回溯同场景前序最近一张成功分镜图作为环境参考
+    let prev_ref = if shot.use_prev_scene_ref {
+        shots[..pos]
+            .iter()
+            .rev()
+            .take_while(|s| s.scene_id == shot.scene_id)
+            .find(|s| {
+                s.status == ShotStatus::Done
+                    && !s.image_path.is_empty()
+                    && Path::new(&s.image_path).is_file()
+            })
+            .map(|s| std::path::PathBuf::from(&s.image_path))
+    } else {
+        None
+    };
+
+    let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
+    let pdir = state.paths.project_dir(&book.id);
+    let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
+    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+    let (updated, _) = sched
+        .generate_single_shot(&book, &chapter, &shot, prev_ref.as_deref(), force, None)
+        .await
+        .map_err(|(msg, _)| msg)?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn run_chapter_visuals(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    chapter_id: String,
+    force_replan: bool,
+    bypass_cache: bool,
+) -> Result<VisualSummary, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let chapter = repo
+        .get_chapter(&chapter_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该章节".to_string())?;
+
+    let mut shots = repo
+        .list_chapter_shots(&chapter_id)
+        .map_err(|e| e.to_string())?;
+    if force_replan || shots.is_empty() {
+        let segments = repo.list_segments(&chapter_id).map_err(|e| e.to_string())?;
+        if segments.is_empty() {
+            return Err("本章尚未完成配音切分与标注，请先运行标注。".to_string());
+        }
+        let chars = repo.list_characters().map_err(|e| e.to_string())?;
+        let timeline = repo
+            .get_chapter_timeline(&chapter_id)
+            .map_err(|e| e.to_string())?;
+        let _ = repo.update_chapter_outputs(&chapter_id, None, None, None, Some("planning"));
+        let llm = build_llm_client_for_app(&app, state.inner(), Some(&book.llm_profile_id))?;
+        let director = StoryboardDirector::new(state.catalog.clone());
+        let plan_res = director
+            .plan_chapter(
+                &book,
+                &chapter,
+                &segments,
+                &chars,
+                timeline.as_ref(),
+                &llm,
+                None,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        for ul in &plan_res.usage_logs {
+            let _ = repo.add_usage_log(ul);
+        }
+        repo.replace_chapter_shots(&chapter_id, &plan_res.shots)
+            .map_err(|e| e.to_string())?;
+        shots = plan_res.shots;
+    }
+
+    let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
+    let pdir = state.paths.project_dir(&book.id);
+    let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
+    let sched = Arc::new(VisualScheduler::new(
+        Arc::new(repo),
+        img_cache,
+        state.catalog.clone(),
+        img_cli,
+        pdir,
+    ));
+    let gate = TaskControlGate::new(None);
+    let summary = sched
+        .generate_chapter_visuals(book, chapter, shots, gate, bypass_cache, None)
+        .await;
+    Ok(summary)
+}
+
+#[tauri::command]
+fn export_chapters_bundle(
+    state: State<'_, Arc<AppState>>,
+    chapter_ids: Vec<String>,
+    destination_root: String,
+    options: BundleExportOptions,
+) -> Result<Vec<ChapterBundleResult>, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let sub_cfg = state.config.lock().subtitle.clone();
+    let dest = Path::new(&destination_root);
+    let mut results = Vec::new();
+    for cid in &chapter_ids {
+        let Some(ch) = repo.get_chapter(cid).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let tl = repo.get_chapter_timeline(cid).map_err(|e| e.to_string())?;
+        let shots = repo.list_chapter_shots(cid).map_err(|e| e.to_string())?;
+        let res = export_chapter_bundle(&book, &ch, tl.as_ref(), &shots, &sub_cfg, dest, &options)
+            .map_err(|e| e.to_string())?;
+        if let Some(ref tp) = res.timeline_json_path {
+            let _ = repo.update_chapter_outputs(
+                cid,
+                None,
+                None,
+                Some(&tp.to_string_lossy()),
+                None,
+            );
+        }
+        results.push(res);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+fn export_jianying_drafts(
+    state: State<'_, Arc<AppState>>,
+    chapter_ids: Vec<String>,
+    destination_root: String,
+) -> Result<Vec<JianyingDraftExportResult>, String> {
+    let (book, repo) = state.open_active_repo()?;
+    let sub_cfg = state.config.lock().subtitle.clone();
+    let dest = Path::new(&destination_root);
+    let mut results = Vec::new();
+    for cid in &chapter_ids {
+        let Some(ch) = repo.get_chapter(cid).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let tl = repo.get_chapter_timeline(cid).map_err(|e| e.to_string())?;
+        let shots = repo.list_chapter_shots(cid).map_err(|e| e.to_string())?;
+        let res =
+            export_chapter_jianying_draft(&book, &ch, tl.as_ref(), &shots, &sub_cfg, dest)
+                .map_err(|e| e.to_string())?;
+        results.push(res);
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -1530,11 +2297,28 @@ pub fn run() {
             control_pipeline,
             remove_queue,
             get_pipeline_state,
+            get_image_traces,
             clear_traces,
             inspect_proxy_routes,
             probe_proxy,
             test_llm_connection,
             test_fish_connection,
+            test_image_connection,
+            get_chapter_timeline,
+            export_chapter_subtitles,
+            extract_missing_appearances,
+            generate_character_sheet,
+            batch_generate_character_sheets,
+            upload_character_ref_image,
+            list_chapter_shots,
+            plan_chapter_storyboard,
+            update_storyboard_shot,
+            split_storyboard_shot,
+            merge_storyboard_shots,
+            generate_single_shot_image,
+            run_chapter_visuals,
+            export_chapters_bundle,
+            export_jianying_drafts,
             check_update,
             apply_local_update_zip,
             download_and_apply_update,

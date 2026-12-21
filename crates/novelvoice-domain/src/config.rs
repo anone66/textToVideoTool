@@ -219,11 +219,108 @@ impl Default for AudioExportSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SubtitleSettings {
+    /// 章节母带导出时自动生成 .srt 字幕（默认开启）
+    pub export_srt: bool,
+    /// 章节母带导出时自动生成 .lrc 字幕（默认关闭）
+    pub export_lrc: bool,
+    /// 导出 MP3 时写入 ID3v2.3 同步/非同步歌词帧（SYLT + USLT，默认关闭）
+    pub embed_mp3_lyrics: bool,
+    /// 对白是否显示「角色名：」前缀（默认 false，纯原文）
+    pub include_speaker_prefix: bool,
+    /// 单屏字幕期望最大字符数，超出按标点二次分屏（默认 20）
+    pub max_chars_per_cue: usize,
+    /// 单屏字幕最短展示时长（毫秒，默认 450）
+    pub min_cue_duration_ms: u64,
+    /// 启用字幕时自动关闭短句合并换取句级毫秒精确（默认 false）
+    pub disable_merge_for_exact_timing: bool,
+}
+
+impl Default for SubtitleSettings {
+    fn default() -> Self {
+        Self {
+            export_srt: true,
+            export_lrc: false,
+            embed_mp3_lyrics: false,
+            include_speaker_prefix: false,
+            max_chars_per_cue: 20,
+            min_cue_duration_ms: 450,
+            disable_merge_for_exact_timing: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageApiFormat {
+    /// Google Gemini 原生多模态生图（/models/{model}:generateContent，原生多参考图 inlineData）
+    #[default]
+    GeminiImage,
+    /// OpenAI Images 兼容协议（无参考图 /images/generations；有参考图 /images/edits multipart 多图）
+    OpenaiImages,
+    /// 预留：火山引擎豆包 Seedream
+    DoubaoSeedream,
+    /// 预留：阿里通义万相 Wanx
+    DashscopeWanx,
+}
+
+impl ImageApiFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::GeminiImage => "gemini_image",
+            Self::OpenaiImages => "openai_images",
+            Self::DoubaoSeedream => "doubao_seedream",
+            Self::DashscopeWanx => "dashscope_wanx",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageProfile {
+    pub id: String,
+    pub name: String,
+    pub preset_id: String,
+    pub api_format: ImageApiFormat,
+    pub base_url: String,
+    pub model: String,
+    pub secret_key_name: String,
+    pub timeout_sec: u64,
+    pub max_retries: u32,
+    pub concurrency: usize,
+    pub output_format: String,
+    pub quality: String,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl Default for ImageProfile {
+    fn default() -> Self {
+        Self {
+            id: "gemini_image_default".to_string(),
+            name: "Google Gemini 多模态生图".to_string(),
+            preset_id: "gemini_image".to_string(),
+            api_format: ImageApiFormat::GeminiImage,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model: "gemini-2.5-flash-image".to_string(),
+            secret_key_name: "image_gemini_default".to_string(),
+            timeout_sec: 120,
+            max_retries: 2,
+            concurrency: 2,
+            output_format: "png".to_string(),
+            quality: String::new(),
+            extra_headers: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProxySettings {
     /// "system" | "none" | "custom"
     pub mode: String,
     pub llm_proxy: String,
     pub fish_proxy: String,
+    pub image_proxy: String,
 }
 
 impl Default for ProxySettings {
@@ -232,6 +329,7 @@ impl Default for ProxySettings {
             mode: "system".to_string(),
             llm_proxy: String::new(),
             fish_proxy: String::new(),
+            image_proxy: String::new(),
         }
     }
 }
@@ -302,8 +400,11 @@ pub struct AppConfig {
     pub disclaimer_accepted: bool,
     pub active_llm_profile_id: String,
     pub llm_profiles: Vec<LlmProfile>,
+    pub active_image_profile_id: String,
+    pub image_profiles: Vec<ImageProfile>,
     pub fish: FishSettings,
     pub audio: AudioExportSettings,
+    pub subtitle: SubtitleSettings,
     pub proxy: ProxySettings,
     pub voice_pool: VoicePoolConfig,
     pub annotation: AnnotationSettings,
@@ -325,8 +426,11 @@ impl Default for AppConfig {
             disclaimer_accepted: false,
             active_llm_profile_id: "deepseek_default".to_string(),
             llm_profiles: vec![LlmProfile::default()],
+            active_image_profile_id: "gemini_image_default".to_string(),
+            image_profiles: vec![ImageProfile::default()],
             fish: FishSettings::default(),
             audio: AudioExportSettings::default(),
+            subtitle: SubtitleSettings::default(),
             proxy: ProxySettings::default(),
             voice_pool: VoicePoolConfig::default(),
             annotation: AnnotationSettings::default(),
@@ -345,6 +449,24 @@ impl AppConfig {
             .or_else(|| self.llm_profiles.first())
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn active_image_profile(&self) -> ImageProfile {
+        self.image_profiles
+            .iter()
+            .find(|p| p.id == self.active_image_profile_id)
+            .or_else(|| self.image_profiles.first())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn find_image_profile(&self, id: &str) -> ImageProfile {
+        if !id.trim().is_empty() {
+            if let Some(found) = self.image_profiles.iter().find(|p| p.id == id) {
+                return found.clone();
+            }
+        }
+        self.active_image_profile()
     }
 }
 

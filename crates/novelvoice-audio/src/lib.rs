@@ -4,6 +4,9 @@ pub mod decode;
 pub mod dsp;
 pub mod encode;
 pub mod engine;
+pub mod export_bundle;
+pub mod jianying;
+pub mod subtitle;
 
 pub use decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo, probe_duration_fast};
 pub use dsp::{
@@ -11,10 +14,20 @@ pub use dsp::{
     measure_loudness_lufs_and_true_peak, mix_bgm_with_ducking, resample_stereo,
     trim_silence_and_fade,
 };
-pub use encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_id3_tags};
+pub use encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_id3_tags, write_mp3_lyrics_tags};
 pub use engine::{
     AssembleResult, AudioEngine, AudioMixPlan, batch_export_chapters_structured,
     default_worker_threads, resolve_worker_threads, sanitize_filename,
+};
+pub use export_bundle::{
+    BundleExportOptions, ChapterBundleResult, canvas_dimensions_for_aspect_ratio,
+    export_chapter_bundle,
+};
+pub use jianying::{JianyingDraftExportResult, export_chapter_jianying_draft};
+pub use subtitle::{
+    align_shots_to_timeline, allocate_clip_group_timings, build_subtitle_cues, clean_subtitle_text,
+    format_lrc, format_lrc_timestamp, format_srt, format_srt_timestamp, speech_weight,
+    write_lrc_file, write_srt_file,
 };
 
 #[cfg(test)]
@@ -169,5 +182,41 @@ mod tests {
         assert_eq!(tag.album(), Some("雪中测试传"));
         assert_eq!(tag.artist(), Some("测试作者"));
         assert_eq!(tag.track(), Some(1));
+
+        // 验证带字幕与 ID3 内嵌歌词的完整导出
+        let out_mp3_sub = tmp.path().join("001_第一章_sub.mp3");
+        let mut spk_names = HashMap::new();
+        spk_names.insert("narrator".to_string(), "旁白".to_string());
+        spk_names.insert("char_1".to_string(), "徐凤年".to_string());
+        let sub_cfg = novelvoice_domain::SubtitleSettings {
+            export_srt: true,
+            export_lrc: true,
+            embed_mp3_lyrics: true,
+            include_speaker_prefix: true,
+            max_chars_per_cue: 20,
+            ..Default::default()
+        };
+        let res_sub = AudioEngine::assemble_chapter_with_subtitles(
+            &segments,
+            &clips,
+            &out_mp3_sub,
+            &settings,
+            Some(&plan),
+            &meta,
+            Some(2),
+            Some(&spk_names),
+            Some(&sub_cfg),
+        )
+        .expect("带字幕母带导出应成功");
+        assert_eq!(res_sub.timeline_entries.len(), 2);
+        assert!(res_sub.timeline_entries[0].start_ms >= 280);
+        assert!(res_sub.timeline_entries[1].start_ms > res_sub.timeline_entries[0].end_ms);
+        assert!(res_sub.srt_path.as_ref().unwrap().is_file());
+        assert!(res_sub.lrc_path.as_ref().unwrap().is_file());
+        let srt_body = std::fs::read_to_string(res_sub.srt_path.as_ref().unwrap()).unwrap();
+        assert!(srt_body.contains("徐凤年："));
+        let tag_sub = Tag::read_from_path(&out_mp3_sub).unwrap();
+        assert!(tag_sub.synchronised_lyrics().next().is_some());
+        assert!(tag_sub.lyrics().next().is_some());
     }
 }

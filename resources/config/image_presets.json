@@ -1,0 +1,53 @@
+{
+  "default_preset_id": "gemini_image",
+  "presets": [
+    {
+      "id": "gemini_image",
+      "name": "Google Gemini 多模态生图（推荐，原生多参考图）",
+      "api_format": "gemini_image",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "default_model": "gemini-2.5-flash-image",
+      "models": [
+        "gemini-2.5-flash-image",
+        "gemini-3-pro-image-preview",
+        "gemini-2.0-flash-preview-image-generation"
+      ],
+      "supports_reference_images": true
+    },
+    {
+      "id": "openai_images",
+      "name": "OpenAI Images / 兼容中转（gpt-image-1 多图参考）",
+      "api_format": "openai_images",
+      "base_url": "https://api.openai.com/v1",
+      "default_model": "gpt-image-1",
+      "models": [
+        "gpt-image-1",
+        "gpt-image-1-mini",
+        "gpt-image-1.5"
+      ],
+      "supports_reference_images": true
+    },
+    {
+      "id": "doubao_seedream",
+      "name": "火山引擎豆包 Seedream（预留协议）",
+      "api_format": "doubao_seedream",
+      "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "default_model": "doubao-seedream-3-0-t2i-250415",
+      "models": [
+        "doubao-seedream-3-0-t2i-250415"
+      ],
+      "supports_reference_images": true
+    },
+    {
+      "id": "dashscope_wanx",
+      "name": "阿里通义万相 Wanx（预留协议）",
+      "api_format": "dashscope_wanx",
+      "base_url": "https://dashscope.aliyuncs.com/api/v1",
+      "default_model": "wanx2.1-t2i-turbo",
+      "models": [
+        "wanx2.1-t2i-turbo"
+      ],
+      "supports_reference_images": true
+    }
+  ]
+}

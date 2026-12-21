@@ -130,6 +130,100 @@ impl ClipCache {
     }
 }
 
+/// 计算本地文件内容的 SHA-256 十六进制摘要（用于参考图变更检测与缓存失效）。
+pub fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
+    let bytes = fs::read(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageCacheKeyInput<'a> {
+    pub api_format: &'a str,
+    pub model: &'a str,
+    pub aspect_ratio: &'a str,
+    pub quality: &'a str,
+    pub visual_style_prompt: &'a str,
+    pub negative_prompt: &'a str,
+    pub prompt: &'a str,
+    /// 有序参考图标识及内容哈希（label, sha256）
+    pub reference_hashes: &'a [(String, String)],
+}
+
+pub fn compute_image_cache_key(input: &ImageCacheKeyInput<'_>) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        input.api_format,
+        input.model,
+        input.aspect_ratio,
+        input.quality,
+        input.visual_style_prompt,
+        input.negative_prompt,
+        input.prompt,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    for (label, h) in input.reference_hashes {
+        hasher.update(label.as_bytes());
+        hasher.update(b"=");
+        hasher.update(h.as_bytes());
+        hasher.update(b"\x1e");
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// 分镜与定妆照图片内容寻址缓存（SHA-256 分桶存储，原子写入）。
+#[derive(Debug, Clone)]
+pub struct ImageCache {
+    pub cache_root: PathBuf,
+}
+
+impl ImageCache {
+    pub fn open(cache_root: impl AsRef<Path>) -> Self {
+        let root = cache_root.as_ref().to_path_buf();
+        let _ = fs::create_dir_all(&root);
+        Self { cache_root: root }
+    }
+
+    pub fn path_for(&self, cache_key: &str, ext: &str) -> PathBuf {
+        let prefix = &cache_key[..cache_key.len().min(2)];
+        let clean_ext = ext.trim_start_matches('.');
+        self.cache_root
+            .join(prefix)
+            .join(format!("{cache_key}.{clean_ext}"))
+    }
+
+    pub fn get_any_ext(&self, cache_key: &str) -> Option<PathBuf> {
+        for ext in ["png", "jpg", "jpeg", "webp"] {
+            let p = self.path_for(cache_key, ext);
+            if fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn put_bytes(&self, cache_key: &str, image_bytes: &[u8], ext: &str) -> std::io::Result<PathBuf> {
+        let path = self.path_for(cache_key, ext);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean_ext = ext.trim_start_matches('.');
+        let tmp = path.with_extension(format!("{clean_ext}.tmp"));
+        fs::write(&tmp, image_bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    pub fn delete_all_ext(&self, cache_key: &str) {
+        for ext in ["png", "jpg", "jpeg", "webp"] {
+            let _ = fs::remove_file(self.path_for(cache_key, ext));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

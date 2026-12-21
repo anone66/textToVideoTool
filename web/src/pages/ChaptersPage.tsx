@@ -1,20 +1,25 @@
 import { useMemo, useRef, useState } from "react";
 import {
   CheckSquare,
+  Clapperboard,
   Download,
   FileEdit,
+  FolderArchive,
+  Image as ImageIcon,
   ListChecks,
   Play,
   RefreshCw,
   RotateCcw,
+  Save,
   Sparkles,
   Square,
+  Subtitles,
   X,
 } from "lucide-react";
-import { UiSelect } from "@/components/ui";
+import { UiSelect, UiSwitch } from "@/components/ui";
 import { api, pickDirectory } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import type { ChapterStatus, WorkflowMode } from "@/types/models";
+import type { ChapterStatus, ShotGranularity, WorkflowMode } from "@/types/models";
 
 const STATUS_META: Record<ChapterStatus, { label: string; tone: string }> = {
   raw: { label: "未处理", tone: "bg-slate-500/10 text-slate-500" },
@@ -33,6 +38,7 @@ const STATUS_META: Record<ChapterStatus, { label: string; tone: string }> = {
 export function ChaptersPage() {
   const {
     activeProject,
+    bootstrap,
     searchQuery,
     refreshActiveProject,
     openReviewChapter,
@@ -49,6 +55,7 @@ export function ChaptersPage() {
   const [rangeStart, setRangeStart] = useState<string>("");
   const [rangeEnd, setRangeEnd] = useState<string>("");
   const [busy, setBusy] = useState(false);
+  const [showVisualBar, setShowVisualBar] = useState(false);
   const lastClickedIdxRef = useRef<number | null>(null);
 
   const chapters = activeProject?.chapters ?? [];
@@ -208,11 +215,86 @@ export function ChaptersPage() {
         nestedChapterDirs: true,
         includeTextFile: false,
       });
-      notify("success", `已结构化导出 ${count} 章成品音频至：${dir}`);
+      notify("success", `已结构化导出 ${count} 章成品音频（含同步字幕）至：${dir}`);
     } catch (err) {
       notify("error", `导出失败：${String(err)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleExportBundle = async () => {
+    const targetIds =
+      selected.size > 0
+        ? Array.from(selected)
+        : chapters.filter((c) => c.status === "done").map((c) => c.id);
+    if (targetIds.length === 0) {
+      notify("warning", "请先勾选章节或先完成至少一章音频合成");
+      return;
+    }
+    const dest = await pickDirectory();
+    if (!dest) return;
+    setBusy(true);
+    try {
+      const res = await api.exportChaptersBundle({
+        chapterIds: targetIds,
+        destinationRoot: dest,
+        options: {
+          include_srt: true,
+          include_lrc: true,
+          include_text_file: true,
+          include_images: true,
+          include_timeline_json: true,
+        },
+      });
+      const totalImgs = res.reduce((acc, r) => acc + r.exported_images, 0);
+      notify(
+        "success",
+        `已导出 ${res.length} 章图文素材包（含 timeline.json、字幕与 ${totalImgs} 张分镜图）`
+      );
+    } catch (err) {
+      notify("error", `导出素材包失败：${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportJianying = async () => {
+    const targetIds =
+      selected.size > 0
+        ? Array.from(selected)
+        : chapters.filter((c) => c.status === "done").map((c) => c.id);
+    if (targetIds.length === 0) {
+      notify("warning", "请先勾选章节或先完成至少一章音频合成");
+      return;
+    }
+    const dest = await pickDirectory();
+    if (!dest) return;
+    setBusy(true);
+    try {
+      const res = await api.exportJianyingDrafts({
+        chapterIds: targetIds,
+        destinationRoot: dest,
+      });
+      const missingCount = res.reduce((acc, r) => acc + r.missing_shot_ids.length, 0);
+      notify(
+        "success",
+        `已生成 ${res.length} 个剪映专业版草稿目录${missingCount > 0 ? `（${missingCount} 个缺失镜头已自动无缝延展防黑屏）` : ""}，直接复制到剪映 Drafts 目录即可打开`
+      );
+    } catch (err) {
+      notify("error", `导出剪映草稿失败：${String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateBookVisual = async (patch: Partial<typeof activeProject.book>) => {
+    if (!activeProject) return;
+    try {
+      await api.updateBook({ ...activeProject.book, ...patch });
+      await refreshActiveProject();
+    } catch (err) {
+      notify("error", `保存项目视觉设定失败：${String(err)}`);
     }
   };
 
@@ -302,7 +384,36 @@ export function ChaptersPage() {
             className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-3 py-2 text-xs font-medium transition hover:border-[var(--nv-primary)]"
           >
             <Download className="h-3.5 w-3.5" />
-            批量导出 MP3
+            导出音频+字幕
+          </button>
+          <button
+            onClick={handleExportBundle}
+            disabled={busy}
+            title="导出音频 + .srt/.lrc + 分镜图片序列 + timeline.json"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-3 py-2 text-xs font-medium transition hover:border-[var(--nv-primary)]"
+          >
+            <FolderArchive className="h-3.5 w-3.5" />
+            导出素材包
+          </button>
+          <button
+            onClick={handleExportJianying}
+            disabled={busy}
+            title="生成可直接复制到剪映专业版 Drafts 目录的草稿（音轨 + 图片轨 + 字幕轨）"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-primary)]/40 bg-[var(--nv-primary-soft)]/50 px-3 py-2 text-xs font-medium text-[var(--nv-primary)] transition hover:bg-[var(--nv-primary)] hover:text-white"
+          >
+            <Clapperboard className="h-3.5 w-3.5" />
+            导出剪映草稿
+          </button>
+          <button
+            onClick={() => setShowVisualBar((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition ${
+              activeProject.book.enable_visual_pipeline || showVisualBar
+                ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                : "border-[var(--nv-border)] text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)]"
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
+            分镜视觉{activeProject.book.enable_visual_pipeline ? " · 已开启" : ""}
           </button>
           <button
             onClick={() => refreshActiveProject()}
@@ -313,6 +424,105 @@ export function ChaptersPage() {
           </button>
         </div>
       </div>
+
+      {/* 项目级视觉画风与分镜配置折叠条 */}
+      {showVisualBar && (
+        <div className="border-b border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-6 py-3.5 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="font-semibold text-sm">全书视觉画风与分镜设置</span>
+              <div className="flex items-center gap-2 rounded-full border border-[var(--nv-border)] bg-[var(--nv-surface)] px-3 py-1">
+                <span className="text-[11px] text-[var(--nv-text-muted)]">
+                  自动流水线启用分镜出图
+                </span>
+                <UiSwitch
+                  checked={Boolean(activeProject.book.enable_visual_pipeline)}
+                  onCheckedChange={(checked) =>
+                    void updateBookVisual({ enable_visual_pipeline: checked })
+                  }
+                />
+              </div>
+            </div>
+            <span className="text-[11px] text-[var(--nv-text-muted)]">
+              关闭时零额外 Token；也可随时在「审校页 → 分镜视图」按单章手动规划与出图
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+            <div className="space-y-1">
+              <span className="block font-medium text-[var(--nv-text-muted)]">全局画风预设</span>
+              <UiSelect
+                size="sm"
+                value={activeProject.book.visual_style_preset || "chinese_anime"}
+                onValueChange={(presetId) => {
+                  const styleObj = bootstrap?.visual_styles?.find((s) => s.id === presetId);
+                  void updateBookVisual({
+                    visual_style_preset: presetId,
+                    visual_style_prompt: styleObj?.prompt ?? activeProject.book.visual_style_prompt,
+                    visual_negative_prompt:
+                      styleObj?.negative_prompt ?? activeProject.book.visual_negative_prompt,
+                  });
+                }}
+                options={(
+                  bootstrap?.visual_styles ?? [
+                    { id: "chinese_anime", name: "国风仙侠厚涂", prompt: "", negative_prompt: "" },
+                  ]
+                ).map((s) => ({ value: s.id, label: s.name }))}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <span className="block font-medium text-[var(--nv-text-muted)]">画面比例</span>
+              <UiSelect
+                size="sm"
+                value={activeProject.book.aspect_ratio || "16:9"}
+                onValueChange={(v) => void updateBookVisual({ aspect_ratio: v })}
+                options={[
+                  { value: "16:9", label: "16:9 横屏（1920×1080）" },
+                  { value: "9:16", label: "9:16 竖屏（1080×1920）" },
+                  { value: "4:3", label: "4:3 复古（1440×1080）" },
+                  { value: "1:1", label: "1:1 方图（1080×1080）" },
+                ]}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <span className="block font-medium text-[var(--nv-text-muted)]">分镜出图粒度</span>
+              <UiSelect
+                size="sm"
+                value={activeProject.book.shot_granularity || "smart"}
+                onValueChange={(v) =>
+                  void updateBookVisual({ shot_granularity: v as ShotGranularity })
+                }
+                options={[
+                  { value: "smart", label: "智能分镜（推荐，约 6~15s 一图）" },
+                  { value: "paragraph", label: "按自然段一图" },
+                  { value: "segment", label: "严格每句一图" },
+                ]}
+              />
+            </div>
+
+            <div className="space-y-1">
+              <span className="block font-medium text-[var(--nv-text-muted)]">自定义画风提示词</span>
+              <div className="flex gap-1.5">
+                <input
+                  defaultValue={activeProject.book.visual_style_prompt}
+                  onBlur={(e) => {
+                    if (e.target.value !== activeProject.book.visual_style_prompt) {
+                      void updateBookVisual({ visual_style_prompt: e.target.value });
+                    }
+                  }}
+                  placeholder="留空自动使用预设画风"
+                  className="w-full rounded-lg border border-[var(--nv-border)] bg-[var(--nv-surface)] px-2.5 py-1.5 text-xs outline-none focus:border-[var(--nv-primary)]"
+                />
+                <span className="inline-flex items-center px-1 text-[var(--nv-text-muted)]" title="失焦自动保存">
+                  <Save className="h-3.5 w-3.5" />
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 章节范围快速勾选条 */}
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--nv-border)] bg-[var(--nv-canvas)]/60 px-6 py-2.5 text-xs">
@@ -457,10 +667,40 @@ export function ChaptersPage() {
               <span className="pr-4 text-right text-xs tabular-nums text-[var(--nv-text-muted)]">
                 {ch.char_count.toLocaleString()}
               </span>
-              <div>
+              <div className="flex flex-wrap items-center gap-1">
                 <span className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${meta.tone}`}>
                   {meta.label}
                 </span>
+                {ch.subtitle_srt_path && (
+                  <span
+                    title="已生成精准字幕"
+                    className="inline-flex items-center rounded-full bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-600"
+                  >
+                    <Subtitles className="h-2.5 w-2.5 mr-0.5" />
+                    SRT
+                  </span>
+                )}
+                {ch.visual_status && ch.visual_status !== "none" && (
+                  <span
+                    title={`分镜状态：${ch.visual_status}`}
+                    className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                      ch.visual_status === "done"
+                        ? "bg-emerald-500/12 text-emerald-600"
+                        : ch.visual_status === "partial"
+                          ? "bg-amber-500/15 text-amber-600"
+                          : "bg-indigo-500/12 text-indigo-500"
+                    }`}
+                  >
+                    <ImageIcon className="h-2.5 w-2.5 mr-0.5" />
+                    {ch.visual_status === "done"
+                      ? "配图完成"
+                      : ch.visual_status === "partial"
+                        ? "部分缺图"
+                        : ch.visual_status === "planned"
+                          ? "已分镜"
+                          : "出图中"}
+                  </span>
+                )}
               </div>
               <div className="flex items-center justify-end gap-1.5">
                 {ch.status === "done" && ch.export_path && (

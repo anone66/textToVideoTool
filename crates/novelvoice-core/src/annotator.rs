@@ -503,10 +503,19 @@ impl NovelAnnotator {
                         .chars()
                         .take(40)
                         .collect(),
+                    appearance_prompt: item
+                        .get("appearance_prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect(),
                     importance,
                     is_special: false,
                     is_confirmed: true,
                     color_hex: pick_color(name),
+                    ..Default::default()
                 };
                 existing_names.insert(name.to_string());
                 new_chars.push(ch);
@@ -514,6 +523,101 @@ impl NovelAnnotator {
         }
 
         Ok((new_chars, vec![usage]))
+    }
+
+    /// 为已有但缺少 `appearance_prompt` 的角色批量补全外貌与服饰设定（用于旧项目无痛升级）。
+    pub async fn extract_missing_appearances(
+        &self,
+        chapters: &[Chapter],
+        missing_chars: &[Character],
+        llm_client: &LlmClient,
+        max_chars_input: usize,
+        control_gate: Option<Arc<TaskControlGate>>,
+    ) -> Result<(HashMap<String, String>, Vec<UsageLog>), LlmError> {
+        if missing_chars.is_empty() {
+            return Ok((HashMap::new(), Vec::new()));
+        }
+        let mut excerpt_parts = Vec::new();
+        let mut used = 0usize;
+        for ch in chapters {
+            let body = if ch.clean_text.is_empty() {
+                &ch.raw_text
+            } else {
+                &ch.clean_text
+            };
+            let remain = max_chars_input.saturating_sub(used);
+            if remain == 0 {
+                break;
+            }
+            let slice: String = body.chars().take(remain).collect();
+            let took = slice.chars().count();
+            excerpt_parts.push(format!("【{}】\n{slice}", ch.title));
+            used += took;
+        }
+        let role_list: Vec<Value> = missing_chars
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "name": c.name,
+                    "gender": c.gender.as_str(),
+                    "age_group": c.age_group.as_str(),
+                    "personality": c.personality,
+                })
+            })
+            .collect();
+        let messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是专业的动漫角色设定师。请根据小说节选与角色基础资料，为每个缺少外貌设定的角色补全简明、具体、便于生图模型保持一致的视觉外貌与标志性服饰描述（发型发色、脸型气质、体型、常穿服饰与配饰，<=60字）。若原文未明写外貌，请结合小说时代背景与角色身份性格合理设计固定形象。只输出严格 JSON：{\"appearances\":[{\"id\":\"角色id\",\"appearance_prompt\":\"外貌设定\"}]}".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: format!(
+                    "【待补全角色】\n{}\n\n【小说节选】\n{}",
+                    serde_json::to_string(&role_list).unwrap_or_else(|_| "[]".into()),
+                    excerpt_parts.join("\n\n")
+                ),
+            },
+        ];
+        let _inflight = control_gate.as_ref().map(|g| g.track_llm_inflight(""));
+        let (data, resp) = llm_client
+            .chat_json(
+                &messages,
+                None,
+                LlmCallMeta {
+                    step_label: format!("补全 {} 个角色外貌设定", missing_chars.len()),
+                    stage: "role_appearance".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        drop(_inflight);
+
+        let mut map = HashMap::new();
+        if let Some(arr) = data.get("appearances").and_then(Value::as_array) {
+            for item in arr {
+                let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                let desc = item
+                    .get("appearance_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !id.is_empty() && !desc.is_empty() {
+                    map.insert(id.to_string(), desc.chars().take(120).collect());
+                }
+            }
+        }
+        let usage = UsageLog {
+            provider: "llm".to_string(),
+            model: resp.model,
+            chapter_id: chapters.first().map(|c| c.id.clone()).unwrap_or_default(),
+            input_units: resp.prompt_tokens,
+            cached_units: resp.cached_tokens,
+            output_units: resp.completion_tokens,
+            ..Default::default()
+        };
+        Ok((map, vec![usage]))
     }
 
     pub fn batch_segments_with_spans(
@@ -1030,10 +1134,19 @@ impl NovelAnnotator {
                                 .chars()
                                 .take(40)
                                 .collect(),
+                            appearance_prompt: meta
+                                .and_then(|m| m.get("appearance_prompt"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(120)
+                                .collect(),
                             importance: "minor".to_string(),
                             is_special: false,
                             is_confirmed: auto_confirm_new_roles,
                             color_hex: pick_color(&name),
+                            ..Default::default()
                         };
                         speaker_id = new_char.id.clone();
                         working_chars.push(new_char.clone());

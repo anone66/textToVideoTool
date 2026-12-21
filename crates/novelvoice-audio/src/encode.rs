@@ -1,7 +1,9 @@
 //! 高品质音频编码器（权威 LAME MP3 / 16-bit TPDF 抖动 WAV）与 ID3v2.3 标签写入。
 
+use id3::frame::{Lyrics, SynchronisedLyrics, SynchronisedLyricsType, TimestampFormat};
 use id3::{Tag, TagLike, Version};
 use mp3lame_encoder::{Bitrate, Builder, InterleavedPcm, Quality};
+use novelvoice_domain::SubtitleCue;
 use std::fs::{self, File};
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -162,4 +164,40 @@ pub fn write_mp3_id3_tags(mp3_path: &Path, meta: &AudioMetadata) -> Result<(), A
     }
     tag.write_to_path(mp3_path, Version::Id3v23)
         .map_err(|e| AudioError::Message(format!("写入 ID3 标签失败：{e}")))
+}
+
+/// 将字幕作为 ID3v2.3 同步歌词（SYLT）+ 非同步 LRC 文本（USLT）内嵌写入 MP3。
+pub fn write_mp3_lyrics_tags(
+    mp3_path: &Path,
+    cues: &[SubtitleCue],
+    meta: &AudioMetadata,
+) -> Result<(), AudioError> {
+    if cues.is_empty() {
+        return Ok(());
+    }
+    let mut tag = Tag::read_from_path(mp3_path).unwrap_or_else(|_| Tag::new());
+
+    // 1. SYLT（标准同步时间戳帧）
+    let sylt_content: Vec<(u32, String)> = cues
+        .iter()
+        .map(|c| (c.start_ms.min(u32::MAX as u64) as u32, c.text.clone()))
+        .collect();
+    tag.add_frame(SynchronisedLyrics {
+        lang: "zho".to_string(),
+        timestamp_format: TimestampFormat::Ms,
+        content_type: SynchronisedLyricsType::Lyrics,
+        description: "NovelVoice Subtitles".to_string(),
+        content: sylt_content,
+    });
+
+    // 2. USLT（兼容主流国产播放器识别内嵌 LRC 文本）
+    let lrc_text = crate::subtitle::format_lrc(cues, meta);
+    tag.add_frame(Lyrics {
+        lang: "zho".to_string(),
+        description: String::new(),
+        text: lrc_text,
+    });
+
+    tag.write_to_path(mp3_path, Version::Id3v23)
+        .map_err(|e| AudioError::Message(format!("写入 MP3 内嵌歌词标签失败：{e}")))
 }

@@ -24,6 +24,8 @@ pub struct ResourceCatalog {
     pub fish_models_data: Value,
     pub fish_tags_data: Value,
     pub llm_presets_data: Value,
+    pub image_presets_data: Value,
+    pub visual_styles_data: Value,
     pub chapter_patterns_data: Value,
 }
 
@@ -32,12 +34,18 @@ impl ResourceCatalog {
         let fish_models_data = Self::load_json(&paths.resources_dir, "fish_models.json")?;
         let fish_tags_data = Self::load_json(&paths.resources_dir, "fish_tags.json")?;
         let llm_presets_data = Self::load_json(&paths.resources_dir, "llm_presets.json")?;
+        let image_presets_data = Self::load_json(&paths.resources_dir, "image_presets.json")
+            .unwrap_or_else(|_| serde_json::json!({ "presets": [] }));
+        let visual_styles_data = Self::load_json(&paths.resources_dir, "visual_styles.json")
+            .unwrap_or_else(|_| serde_json::json!({ "styles": [] }));
         let chapter_patterns_data = Self::load_json(&paths.resources_dir, "chapter_patterns.json")?;
         Ok(Self {
             paths,
             fish_models_data,
             fish_tags_data,
             llm_presets_data,
+            image_presets_data,
+            visual_styles_data,
             chapter_patterns_data,
         })
     }
@@ -122,6 +130,35 @@ impl ResourceCatalog {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn image_presets(&self) -> Vec<Value> {
+        self.image_presets_data
+            .get("presets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn visual_styles(&self) -> Vec<Value> {
+        self.visual_styles_data
+            .get("styles")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_visual_style_prompt(&self, preset_id: &str, custom_prompt: &str) -> String {
+        let trimmed = custom_prompt.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        self.visual_styles()
+            .iter()
+            .find(|s| s.get("id").and_then(Value::as_str) == Some(preset_id))
+            .and_then(|s| s.get("prompt").and_then(Value::as_str))
+            .unwrap_or("精致国风动漫厚涂插画，电影级光影构图，人物面部精致稳定，色彩浓郁细腻，无文字水印")
+            .to_string()
     }
 
     pub fn ad_patterns(&self) -> Vec<String> {

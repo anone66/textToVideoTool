@@ -5,20 +5,28 @@ import {
   ExternalLink,
   Globe,
   Headphones,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   RefreshCw,
   Save,
   Sliders,
   Sparkles,
+  Subtitles,
   Upload,
 } from "lucide-react";
 import { UiSelect, UiSwitch } from "@/components/ui";
 import { api, openExternalUrl, pickFile } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
-import type { AppConfig, LlmApiFormat, MasteringPreset } from "@/types/models";
+import type {
+  AppConfig,
+  ImageApiFormat,
+  ImageProfile,
+  LlmApiFormat,
+  MasteringPreset,
+} from "@/types/models";
 
-type SettingsTab = "llm" | "fish" | "audio" | "proxy" | "update";
+type SettingsTab = "llm" | "image" | "fish" | "audio" | "proxy" | "update";
 
 function previewLlmEndpoint(baseUrl: string, apiFormat: LlmApiFormat, model: string): string {
   const base = baseUrl.trim().replace(/\/+$/, "");
@@ -62,6 +70,7 @@ export function SettingsPage() {
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [llmKey, setLlmKey] = useState("");
+  const [imageKey, setImageKey] = useState("");
   const [fishKey, setFishKey] = useState("");
   const [testMsg, setTestMsg] = useState("");
   const [busy, setBusy] = useState(false);
@@ -78,6 +87,55 @@ export function SettingsPage() {
   const activeProfile =
     draft.llm_profiles.find((p) => p.id === draft.active_llm_profile_id) ??
     draft.llm_profiles[0];
+
+  const defaultImageProfile: ImageProfile = {
+    id: "gemini_image_default",
+    name: "Google Gemini 多模态生图",
+    preset_id: "gemini_image",
+    api_format: "gemini_image",
+    base_url: "https://generativelanguage.googleapis.com/v1beta",
+    model: "gemini-2.5-flash-image",
+    secret_key_name: "image_gemini_default",
+    timeout_sec: 120,
+    max_retries: 2,
+    concurrency: 2,
+    output_format: "png",
+    quality: "",
+    extra_headers: {},
+  };
+
+  const activeImageProfile =
+    draft.image_profiles?.find((p) => p.id === draft.active_image_profile_id) ??
+    draft.image_profiles?.[0] ??
+    defaultImageProfile;
+
+  const updateImageProfile = (patch: Partial<ImageProfile>) => {
+    const existing = draft.image_profiles?.length ? draft.image_profiles : [defaultImageProfile];
+    setDraft({
+      ...draft,
+      active_image_profile_id: activeImageProfile.id,
+      image_profiles: existing.map((p) =>
+        p.id === activeImageProfile.id ? { ...p, ...patch } : p
+      ),
+    });
+  };
+
+  const subtitleCfg = draft.subtitle ?? {
+    export_srt: true,
+    export_lrc: false,
+    embed_mp3_lyrics: false,
+    include_speaker_prefix: false,
+    max_chars_per_cue: 20,
+    min_cue_duration_ms: 450,
+    disable_merge_for_exact_timing: false,
+  };
+
+  const updateSubtitle = (patch: Partial<typeof subtitleCfg>) => {
+    setDraft({
+      ...draft,
+      subtitle: { ...subtitleCfg, ...patch },
+    });
+  };
 
   const updateProfile = (patch: Partial<typeof activeProfile>) => {
     setDraft({
@@ -139,6 +197,10 @@ export function SettingsPage() {
         await api.setSecret(activeProfile.secret_key_name, llmKey.trim());
         setLlmKey("");
       }
+      if (imageKey.trim()) {
+        await api.setSecret(activeImageProfile.secret_key_name, imageKey.trim());
+        setImageKey("");
+      }
       if (fishKey.trim()) {
         await api.setSecret(draft.fish.secret_key_name, fishKey.trim());
         setFishKey("");
@@ -175,6 +237,22 @@ export function SettingsPage() {
       const [, msg] = await api.testFishConnection();
       setTestMsg(msg);
       notify("success", msg);
+    } catch (err) {
+      setTestMsg(`失败：${String(err)}`);
+      notify("error", String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestImage = async () => {
+    setBusy(true);
+    setTestMsg("正在测试生图 API 连通性（会生成 1 张极简测试图）...");
+    try {
+      await handleSaveAll();
+      const [ok, msg] = await api.testImageConnection(activeImageProfile.id);
+      setTestMsg(msg);
+      notify(ok ? "success" : "error", msg);
     } catch (err) {
       setTestMsg(`失败：${String(err)}`);
       notify("error", String(err));
@@ -236,8 +314,9 @@ export function SettingsPage() {
   };
 
   const tabs: { id: SettingsTab; label: string; icon: typeof Sliders }[] = [
-    { id: "audio", label: "广播级音频母带", icon: Headphones },
-    { id: "llm", label: "大模型服务商", icon: Sparkles },
+    { id: "audio", label: "音频母带与字幕", icon: Headphones },
+    { id: "llm", label: "文本大模型服务商", icon: Sparkles },
+    { id: "image", label: "生图模型（分镜/角色）", icon: ImageIcon },
     { id: "fish", label: "Fish Audio 合成", icon: KeyRound },
     { id: "proxy", label: "网络代理与诊断", icon: Globe },
     { id: "update", label: "无损程序更新", icon: RefreshCw },
@@ -397,6 +476,109 @@ export function SettingsPage() {
                     })
                   }
                 />
+              </div>
+            </div>
+
+            {/* 音频字幕导出配置 */}
+            <div className="pt-3 border-t border-[var(--nv-border)] space-y-3">
+              <div className="flex items-center gap-2">
+                <Subtitles className="h-4 w-4 text-[var(--nv-primary)]" />
+                <h3 className="text-sm font-semibold">精准音频字幕导出（采样级时间轴）</h3>
+              </div>
+              <p className="text-xs text-[var(--nv-text-muted)]">
+                导出音频时自动基于采样游标采集时间轴，无需事后语音识别即可精准生成 .srt / .lrc 字幕与剪映字幕轨。
+              </p>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">同步导出 .srt 字幕（推荐）</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      剪映 / PR / 视频播放器通用标准字幕格式
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={subtitleCfg.export_srt}
+                    onCheckedChange={(checked) => updateSubtitle({ export_srt: checked })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">同步导出 .lrc 滚动歌词</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      听书播放器与音乐播放器同步滚动字幕
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={subtitleCfg.export_lrc}
+                    onCheckedChange={(checked) => updateSubtitle({ export_lrc: checked })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">MP3 内嵌 ID3 歌词标签</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      同时写入 SYLT 同步帧与 USLT LRC 文本
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={subtitleCfg.embed_mp3_lyrics}
+                    onCheckedChange={(checked) => updateSubtitle({ embed_mp3_lyrics: checked })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">对白显示「角色名：」前缀</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      默认纯原文；开启后仅在角色对白首屏加前缀
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={subtitleCfg.include_speaker_prefix}
+                    onCheckedChange={(checked) =>
+                      updateSubtitle({ include_speaker_prefix: checked })
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">启用字幕时关闭短句合并</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      关闭后每句独立合成（毫秒绝对精确，但 Fish 请求略增）
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={subtitleCfg.disable_merge_for_exact_timing}
+                    onCheckedChange={(checked) =>
+                      updateSubtitle({ disable_merge_for_exact_timing: checked })
+                    }
+                  />
+                </div>
+
+                <label className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3 text-sm">
+                  <div>
+                    <div className="font-medium">单屏最大字数（超长按标点分屏）</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      建议 16~24 字，避免视频字幕过长换行
+                    </div>
+                  </div>
+                  <input
+                    type="number"
+                    min={8}
+                    max={60}
+                    value={subtitleCfg.max_chars_per_cue}
+                    onChange={(e) =>
+                      updateSubtitle({
+                        max_chars_per_cue: Math.max(8, Number(e.target.value) || 20),
+                      })
+                    }
+                    className="w-16 rounded-lg border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-2 py-1 text-center text-xs tabular-nums"
+                  />
+                </label>
               </div>
             </div>
           </div>
@@ -589,6 +771,165 @@ export function SettingsPage() {
           </div>
         )}
 
+        {tab === "image" && (
+          <div className="max-w-2xl space-y-5">
+            <div>
+              <h2 className="text-base font-semibold">
+                生图模型服务商（支持多参考图保持角色与场景一致）
+              </h2>
+              <p className="mt-1 text-xs text-[var(--nv-text-muted)]">
+                首批原生支持 Google Gemini 多模态生图（generateContent 传多张角色/场景参考图）与 OpenAI Images 兼容接口（/images/edits 多图参考），并预留国内豆包 Seedream / 通义万相协议扩展。
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-[var(--nv-text-muted)]">
+                  快速套用生图预设
+                </span>
+                <UiSelect
+                  value={activeImageProfile.preset_id || ""}
+                  onValueChange={(presetId) => {
+                    const found = bootstrap?.image_presets?.find((p) => p.id === presetId);
+                    if (!found) {
+                      updateImageProfile({ preset_id: presetId });
+                      return;
+                    }
+                    updateImageProfile({
+                      preset_id: found.id,
+                      name: found.name,
+                      api_format: found.api_format,
+                      base_url: found.base_url,
+                      model: found.default_model,
+                    });
+                    notify("info", `已套用生图预设「${found.name}」`);
+                  }}
+                  placeholder="选择预设..."
+                  className="w-full"
+                  options={(bootstrap?.image_presets ?? []).map((p) => ({
+                    value: p.id,
+                    label: p.name,
+                    badge: p.api_format === "gemini_image" ? "Gemini" : p.api_format === "openai_images" ? "OpenAI" : "预留",
+                  }))}
+                />
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <span className="block font-medium text-[var(--nv-text-muted)]">
+                  生图协议类型
+                </span>
+                <UiSelect
+                  value={activeImageProfile.api_format || "gemini_image"}
+                  onValueChange={(v) =>
+                    updateImageProfile({ api_format: v as ImageApiFormat })
+                  }
+                  className="w-full"
+                  options={[
+                    {
+                      value: "gemini_image",
+                      label: "Google Gemini 多模态生图",
+                      description: "原生多参考图 inlineData + aspectRatio（最推荐）",
+                    },
+                    {
+                      value: "openai_images",
+                      label: "OpenAI Images 兼容",
+                      description: "无参考图 /images/generations，有参考图 /images/edits",
+                    },
+                    {
+                      value: "doubao_seedream",
+                      label: "火山引擎豆包 Seedream（预留）",
+                      description: "协议预留位",
+                    },
+                    {
+                      value: "dashscope_wanx",
+                      label: "阿里通义万相 Wanx（预留）",
+                      description: "协议预留位",
+                    },
+                  ]}
+                />
+              </div>
+
+              <label className="space-y-1.5 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">API Base URL</span>
+                <input
+                  value={activeImageProfile.base_url}
+                  onChange={(e) => updateImageProfile({ base_url: e.target.value })}
+                  placeholder="https://generativelanguage.googleapis.com/v1beta"
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
+                />
+              </label>
+
+              <label className="space-y-1.5 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">生图模型名称</span>
+                <input
+                  value={activeImageProfile.model}
+                  onChange={(e) => updateImageProfile({ model: e.target.value })}
+                  placeholder="gemini-2.5-flash-image / gpt-image-1"
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
+                />
+              </label>
+
+              <label className="sm:col-span-2 space-y-1.5 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">
+                  生图 API Key（Windows DPAPI 本地加密；
+                  {bootstrap?.secrets_status[activeImageProfile.secret_key_name]
+                    ? "当前已保存，留空不修改"
+                    : "尚未填写"}
+                  ）
+                </span>
+                <input
+                  type="password"
+                  value={imageKey}
+                  onChange={(e) => setImageKey(e.target.value)}
+                  placeholder="AIza... / sk-..."
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
+                />
+              </label>
+
+              <label className="space-y-1.5 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">生图并发数（跨场景）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={activeImageProfile.concurrency}
+                  onChange={(e) =>
+                    updateImageProfile({
+                      concurrency: Math.max(1, Number(e.target.value) || 1),
+                    })
+                  }
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
+                />
+              </label>
+
+              <label className="space-y-1.5 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">单图超时（秒）</span>
+                <input
+                  type="number"
+                  min={30}
+                  max={300}
+                  value={activeImageProfile.timeout_sec}
+                  onChange={(e) =>
+                    updateImageProfile({
+                      timeout_sec: Math.max(30, Number(e.target.value) || 120),
+                    })
+                  }
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
+                />
+              </label>
+            </div>
+
+            <button
+              onClick={handleTestImage}
+              disabled={busy}
+              className="rounded-xl border border-[var(--nv-primary)] px-4 py-2 text-xs font-medium text-[var(--nv-primary)] transition hover:bg-[var(--nv-primary)] hover:text-white disabled:opacity-50"
+            >
+              保存并测试生图连通性
+            </button>
+            {testMsg && <p className="text-xs text-[var(--nv-text-muted)]">{testMsg}</p>}
+          </div>
+        )}
+
         {tab === "fish" && (
           <div className="max-w-2xl space-y-4">
             <h2 className="text-base font-semibold">Fish Audio TTS 与免费模型护栏</h2>
@@ -731,6 +1072,19 @@ export function SettingsPage() {
                     setDraft({ ...draft, proxy: { ...draft.proxy, fish_proxy: e.target.value } })
                   }
                   placeholder="如 http://127.0.0.1:7890"
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm"
+                />
+              </label>
+              <label className="col-span-2 space-y-1 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">
+                  生图 API 独立代理地址（选填，留空自动复用上方 LLM 代理）
+                </span>
+                <input
+                  value={draft.proxy.image_proxy ?? ""}
+                  onChange={(e) =>
+                    setDraft({ ...draft, proxy: { ...draft.proxy, image_proxy: e.target.value } })
+                  }
+                  placeholder="留空则跟随 LLM 代理，如 http://127.0.0.1:7890"
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm"
                 />
               </label>

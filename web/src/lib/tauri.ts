@@ -6,15 +6,22 @@ import type {
   AppConfig,
   AuditionVoicePayload,
   AuditionVoiceResult,
+  BatchSheetResult,
   BgmTrack,
   Book,
   BootstrapInfo,
+  BundleExportOptions,
   Chapter,
+  ChapterBundleResult,
   ChapterDraft,
+  ChapterTimeline,
   Character,
+  ExportSubtitleResult,
   FishRequestEvent,
   FishVoiceModel,
+  ImageRequestEvent,
   ImportPreviewResult,
+  JianyingDraftExportResult,
   LlmRequestEvent,
   PipelineProgressSnapshot,
   ProjectDetail,
@@ -25,7 +32,9 @@ import type {
   ResolvedProxy,
   ReviewChapterData,
   Segment,
+  StoryboardShot,
   UpdateInfo,
+  VisualSummary,
   VoiceAssignment,
   VoiceBookmark,
   WorkflowMode,
@@ -41,6 +50,14 @@ export function toAudioUrl(filePath: string): string {
     return filePath;
   }
   return isTauriRuntime() ? convertFileSrc(filePath) : filePath;
+}
+
+export function toAssetUrl(filePath: string, cacheKey?: string | number): string {
+  const base = toAudioUrl(filePath);
+  if (!base) return "";
+  if (cacheKey === undefined || cacheKey === "") return base;
+  const sep = base.includes("?") ? "&" : "?";
+  return `${base}${sep}v=${encodeURIComponent(String(cacheKey))}`;
 }
 
 export async function pickFile(filters: { name: string; extensions: string[] }[]): Promise<string | null> {
@@ -160,13 +177,56 @@ export const api = {
     invoke<[PipelineProgressSnapshot[], LlmRequestEvent[], FishRequestEvent[]]>(
       "get_pipeline_state"
     ),
-  clearTraces: (target: "llm" | "fish" | "all", queueId?: string | null) =>
+  getImageTraces: () => invoke<ImageRequestEvent[]>("get_image_traces"),
+  clearTraces: (target: "llm" | "fish" | "image" | "all", queueId?: string | null) =>
     invoke<void>("clear_traces", { target, queueId: queueId ?? null }),
 
   inspectProxyRoutes: () => invoke<[ResolvedProxy, ResolvedProxy]>("inspect_proxy_routes"),
   probeProxy: (proxyUrl: string) => invoke<ProxyProbeResult>("probe_proxy", { proxyUrl }),
   testLlmConnection: () => invoke<[boolean, string]>("test_llm_connection"),
   testFishConnection: () => invoke<[boolean, string]>("test_fish_connection"),
+  testImageConnection: (profileId?: string | null) =>
+    invoke<[boolean, string]>("test_image_connection", { profileId: profileId ?? null }),
+
+  getChapterTimeline: (chapterId: string) =>
+    invoke<ChapterTimeline | null>("get_chapter_timeline", { chapterId }),
+  exportChapterSubtitles: (chapterId: string) =>
+    invoke<ExportSubtitleResult>("export_chapter_subtitles", { chapterId }),
+
+  extractMissingAppearances: () => invoke<number>("extract_missing_appearances"),
+  generateCharacterSheet: (characterId: string, force = false) =>
+    invoke<Character>("generate_character_sheet", { characterId, force }),
+  batchGenerateCharacterSheets: (includeMinor = false) =>
+    invoke<BatchSheetResult>("batch_generate_character_sheets", { includeMinor }),
+  uploadCharacterRefImage: (characterId: string, sourcePath: string) =>
+    invoke<Character>("upload_character_ref_image", { characterId, sourcePath }),
+
+  listChapterShots: (chapterId: string) =>
+    invoke<StoryboardShot[]>("list_chapter_shots", { chapterId }),
+  planChapterStoryboard: (chapterId: string, forceReplan = false) =>
+    invoke<StoryboardShot[]>("plan_chapter_storyboard", { chapterId, forceReplan }),
+  updateStoryboardShot: (shot: StoryboardShot) =>
+    invoke<StoryboardShot>("update_storyboard_shot", { shot }),
+  splitStoryboardShot: (chapterId: string, shotId: string, splitBeforeSegmentId: string) =>
+    invoke<StoryboardShot[]>("split_storyboard_shot", {
+      chapterId,
+      shotId,
+      splitBeforeSegmentId,
+    }),
+  mergeStoryboardShots: (chapterId: string, shotIdA: string, shotIdB: string) =>
+    invoke<StoryboardShot[]>("merge_storyboard_shots", { chapterId, shotIdA, shotIdB }),
+  generateSingleShotImage: (chapterId: string, shotId: string, force = true) =>
+    invoke<StoryboardShot>("generate_single_shot_image", { chapterId, shotId, force }),
+  runChapterVisuals: (chapterId: string, forceReplan = false, bypassCache = false) =>
+    invoke<VisualSummary>("run_chapter_visuals", { chapterId, forceReplan, bypassCache }),
+
+  exportChaptersBundle: (args: {
+    chapterIds: string[];
+    destinationRoot: string;
+    options: BundleExportOptions;
+  }) => invoke<ChapterBundleResult[]>("export_chapters_bundle", args),
+  exportJianyingDrafts: (args: { chapterIds: string[]; destinationRoot: string }) =>
+    invoke<JianyingDraftExportResult[]>("export_jianying_drafts", args),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyLocalUpdateZip: (zipPath: string) =>
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),
@@ -181,4 +241,6 @@ export const api = {
     listen<LlmRequestEvent>("llm:trace", (e) => cb(e.payload)),
   onFishTrace: (cb: (ev: FishRequestEvent) => void): Promise<UnlistenFn> =>
     listen<FishRequestEvent>("fish:trace", (e) => cb(e.payload)),
+  onImageTrace: (cb: (ev: ImageRequestEvent) => void): Promise<UnlistenFn> =>
+    listen<ImageRequestEvent>("image:trace", (e) => cb(e.payload)),
 };

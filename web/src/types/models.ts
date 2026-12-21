@@ -19,6 +19,9 @@ export type Gender = "male" | "female" | "unknown";
 export type AgeGroup = "child" | "teen" | "young" | "middle" | "elder";
 export type MasteringPreset = "broadcast" | "fast_pass_through" | "audiophile";
 export type LlmApiFormat = "openai_chat" | "openai_responses" | "anthropic" | "gemini";
+export type ImageApiFormat = "gemini_image" | "openai_images" | "doubao_seedream" | "dashscope_wanx";
+export type ShotGranularity = "smart" | "paragraph" | "segment";
+export type ShotStatus = "pending" | "running" | "done" | "failed" | "skipped";
 
 export interface Book {
   id: string;
@@ -31,6 +34,13 @@ export interface Book {
   default_bgm_id: string;
   bgm_volume_db: number;
   export_dir: string;
+  enable_visual_pipeline: boolean;
+  image_profile_id: string;
+  visual_style_preset: string;
+  visual_style_prompt: string;
+  visual_negative_prompt: string;
+  aspect_ratio: string;
+  shot_granularity: ShotGranularity;
   schema_version: number;
   created_at: string;
   updated_at: string;
@@ -49,6 +59,10 @@ export interface Chapter {
   bgm_mode_override: string;
   bgm_track_override: string;
   export_path: string;
+  subtitle_srt_path: string;
+  subtitle_lrc_path: string;
+  timeline_path: string;
+  visual_status: string;
   error_message: string;
   updated_at: string;
 }
@@ -65,6 +79,11 @@ export interface Character {
   is_special: boolean;
   is_confirmed: boolean;
   color_hex: string;
+  appearance_prompt: string;
+  ref_image_path: string;
+  ref_image_status: string;
+  ref_image_error: string;
+  ref_image_locked: boolean;
 }
 
 export interface VoiceAssignment {
@@ -238,10 +257,37 @@ export interface AudioExportSettings {
   ffmpeg_low_priority: boolean;
 }
 
+export interface SubtitleSettings {
+  export_srt: boolean;
+  export_lrc: boolean;
+  embed_mp3_lyrics: boolean;
+  include_speaker_prefix: boolean;
+  max_chars_per_cue: number;
+  min_cue_duration_ms: number;
+  disable_merge_for_exact_timing: boolean;
+}
+
+export interface ImageProfile {
+  id: string;
+  name: string;
+  preset_id: string;
+  api_format: ImageApiFormat;
+  base_url: string;
+  model: string;
+  secret_key_name: string;
+  timeout_sec: number;
+  max_retries: number;
+  concurrency: number;
+  output_format: string;
+  quality: string;
+  extra_headers: Record<string, string>;
+}
+
 export interface ProxySettings {
   mode: string;
   llm_proxy: string;
   fish_proxy: string;
+  image_proxy: string;
 }
 
 export interface VoicePoolConfig {
@@ -265,8 +311,11 @@ export interface AppConfig {
   disclaimer_accepted: boolean;
   active_llm_profile_id: string;
   llm_profiles: LlmProfile[];
+  active_image_profile_id: string;
+  image_profiles: ImageProfile[];
   fish: FishSettings;
   audio: AudioExportSettings;
+  subtitle: SubtitleSettings;
   proxy: ProxySettings;
   voice_pool: VoicePoolConfig;
   annotation: AnnotationSettings;
@@ -294,6 +343,23 @@ export interface LlmPreset {
   models: string[];
 }
 
+export interface ImagePreset {
+  id: string;
+  name: string;
+  api_format: ImageApiFormat;
+  base_url: string;
+  default_model: string;
+  models: string[];
+  supports_reference_images?: boolean;
+}
+
+export interface VisualStylePreset {
+  id: string;
+  name: string;
+  prompt: string;
+  negative_prompt: string;
+}
+
 export interface BootstrapInfo {
   version: string;
   is_portable_mode: boolean;
@@ -303,6 +369,8 @@ export interface BootstrapInfo {
   secrets_decryption_failed: boolean;
   fish_models: FishModelInfo[];
   llm_presets: LlmPreset[];
+  image_presets: ImagePreset[];
+  visual_styles: VisualStylePreset[];
   fish_tags: {
     emotions?: string[];
     tones?: string[];
@@ -350,10 +418,65 @@ export interface ImportPreviewResult {
   drafts: ChapterDraft[];
 }
 
+export interface TimelineEntry {
+  segment_id: string;
+  seq_order: number;
+  speaker_id: string;
+  speaker_name: string;
+  seg_type: SegmentType;
+  raw_text: string;
+  start_ms: number;
+  end_ms: number;
+  is_estimated_within_merge: boolean;
+}
+
+export interface SubtitleCue {
+  index: number;
+  segment_id: string;
+  speaker_id: string;
+  speaker_name: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
+export interface ChapterTimeline {
+  chapter_id: string;
+  duration_ms: number;
+  entries: TimelineEntry[];
+  cues: SubtitleCue[];
+  audio_signature: string;
+  updated_at: string;
+}
+
+export interface StoryboardShot {
+  id: string;
+  chapter_id: string;
+  shot_index: number;
+  scene_id: string;
+  segment_ids: string[];
+  start_ms: number;
+  end_ms: number;
+  location: string;
+  time_weather: string;
+  shot_type: string;
+  character_ids: string[];
+  visual_prompt: string;
+  use_prev_scene_ref: boolean;
+  image_path: string;
+  cache_key: string;
+  status: ShotStatus;
+  error_message: string;
+  edited_by_user: boolean;
+  updated_at: string;
+}
+
 export interface ReviewChapterData {
   chapter: Chapter;
   segments: Segment[];
   clips: Clip[];
+  timeline: ChapterTimeline | null;
+  shots: StoryboardShot[];
 }
 
 export interface RenderedPayload {
@@ -414,6 +537,9 @@ export interface ChapterStageProgress {
   synth_status: string;
   fish_chars: number;
   export_status: string;
+  visual_done?: number;
+  visual_total?: number;
+  visual_status?: string;
 }
 
 export interface PipelineProgressSnapshot {
@@ -447,6 +573,7 @@ export interface PipelineProgressSnapshot {
   synth_clips_done: number;
   synth_clips_total: number;
   fish_inflight: number;
+  image_inflight?: number;
   fish_chars: number;
   fish_utf8_bytes: number;
   overall_percent: number;
@@ -529,6 +656,78 @@ export interface ProxyProbeResult {
   reachable: boolean;
   latency_ms: number;
   message: string;
+}
+
+export interface ImageRequestEvent {
+  queue_id: string;
+  request_id: string;
+  step_label: string;
+  status: string;
+  model: string;
+  url: string;
+  attempt: number;
+  max_attempts: number;
+  uses_proxy: boolean;
+  proxy_url: string;
+  latency_ms: number;
+  http_status: number | null;
+  chapter_id: string;
+  shot_id: string;
+  character_id: string;
+  ref_count: number;
+  message: string;
+}
+
+export interface ExportSubtitleResult {
+  srt_path: string;
+  lrc_path: string;
+  cues_count: number;
+}
+
+export interface BatchSheetResult {
+  total: number;
+  succeeded: number;
+  failed: number;
+  errors: string[];
+}
+
+export interface VisualSummary {
+  total_shots: number;
+  done_shots: number;
+  cached_hits: number;
+  failed_shots: number;
+  auto_sheets_generated: number;
+  halted_kind: string;
+  halted_reason: string;
+}
+
+export interface BundleExportOptions {
+  include_srt: boolean;
+  include_lrc: boolean;
+  include_text_file: boolean;
+  include_images: boolean;
+  include_timeline_json: boolean;
+}
+
+export interface ChapterBundleResult {
+  chapter_id: string;
+  output_dir: string;
+  audio_path: string | null;
+  srt_path: string | null;
+  lrc_path: string | null;
+  timeline_json_path: string | null;
+  exported_images: number;
+  missing_shots: number;
+}
+
+export interface JianyingDraftExportResult {
+  chapter_id: string;
+  draft_dir: string;
+  draft_name: string;
+  duration_ms: number;
+  image_clips_count: number;
+  subtitle_clips_count: number;
+  missing_shot_ids: string[];
 }
 
 export interface UpdateInfo {

@@ -1,8 +1,9 @@
 //! 项目级 SQLite 仓储（全部 8 表 CRUD）与全局项目管理器。
 
 use novelvoice_domain::{
-    AgeGroup, BgmMode, Book, Chapter, ChapterStatus, Character, Clip, ClipStatus, DictEntry,
-    Gender, PolyphoneItem, ProjectSummary, Segment, SegmentType, UsageLog, ValidationState,
+    AgeGroup, BgmMode, Book, Chapter, ChapterStatus, ChapterTimeline, Character, Clip, ClipStatus,
+    DictEntry, Gender, PolyphoneItem, ProjectSummary, Segment, SegmentType, ShotGranularity,
+    ShotStatus, StoryboardShot, SubtitleCue, TimelineEntry, UsageLog, ValidationState,
     VoiceAssignment, WorkflowMode, utc_now_iso,
 };
 use novelvoice_infra::PortablePaths;
@@ -38,6 +39,7 @@ pub fn builtin_special_characters() -> Vec<Character> {
             is_special: true,
             is_confirmed: true,
             color_hex: "#1A73E8".to_string(),
+            ..Default::default()
         },
         Character {
             id: "unknown_male".to_string(),
@@ -124,14 +126,19 @@ impl ProjectRepository {
 
     pub fn save_book(&self, book: &mut Book) -> Result<(), StorageError> {
         book.updated_at = utc_now_iso();
+        if book.schema_version < 2 {
+            book.schema_version = 2;
+        }
         self.db.with_write(|conn| {
             conn.execute(
                 r#"
                 INSERT INTO book (
                     id, title, author, workflow_mode, llm_profile_id, fish_model,
                     bgm_mode, default_bgm_id, bgm_volume_db, export_dir,
+                    enable_visual_pipeline, image_profile_id, visual_style_preset,
+                    visual_style_prompt, visual_negative_prompt, aspect_ratio, shot_granularity,
                     schema_version, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     author=excluded.author,
@@ -142,6 +149,14 @@ impl ProjectRepository {
                     default_bgm_id=excluded.default_bgm_id,
                     bgm_volume_db=excluded.bgm_volume_db,
                     export_dir=excluded.export_dir,
+                    enable_visual_pipeline=excluded.enable_visual_pipeline,
+                    image_profile_id=excluded.image_profile_id,
+                    visual_style_preset=excluded.visual_style_preset,
+                    visual_style_prompt=excluded.visual_style_prompt,
+                    visual_negative_prompt=excluded.visual_negative_prompt,
+                    aspect_ratio=excluded.aspect_ratio,
+                    shot_granularity=excluded.shot_granularity,
+                    schema_version=excluded.schema_version,
                     updated_at=excluded.updated_at
                 "#,
                 params![
@@ -155,6 +170,13 @@ impl ProjectRepository {
                     book.default_bgm_id,
                     book.bgm_volume_db,
                     book.export_dir,
+                    book.enable_visual_pipeline as i32,
+                    book.image_profile_id,
+                    book.visual_style_preset,
+                    book.visual_style_prompt,
+                    book.visual_negative_prompt,
+                    book.aspect_ratio,
+                    book.shot_granularity.as_str(),
                     book.schema_version,
                     book.created_at,
                     book.updated_at,
@@ -169,6 +191,11 @@ impl ProjectRepository {
             conn.query_row("SELECT * FROM book LIMIT 1", [], |row| {
                 let wf_str: String = row.get("workflow_mode")?;
                 let bgm_str: String = row.get("bgm_mode")?;
+                let gran_str: String = row
+                    .get::<_, Option<String>>("shot_granularity")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "smart".to_string());
                 Ok(Book {
                     id: row.get("id")?,
                     title: row.get("title")?,
@@ -180,6 +207,40 @@ impl ProjectRepository {
                     default_bgm_id: row.get::<_, Option<String>>("default_bgm_id")?.unwrap_or_default(),
                     bgm_volume_db: row.get("bgm_volume_db")?,
                     export_dir: row.get::<_, Option<String>>("export_dir")?.unwrap_or_default(),
+                    enable_visual_pipeline: row
+                        .get::<_, Option<i32>>("enable_visual_pipeline")
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                        != 0,
+                    image_profile_id: row
+                        .get::<_, Option<String>>("image_profile_id")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    visual_style_preset: row
+                        .get::<_, Option<String>>("visual_style_preset")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "chinese_anime".to_string()),
+                    visual_style_prompt: row
+                        .get::<_, Option<String>>("visual_style_prompt")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    visual_negative_prompt: row
+                        .get::<_, Option<String>>("visual_negative_prompt")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    aspect_ratio: row
+                        .get::<_, Option<String>>("aspect_ratio")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "16:9".to_string()),
+                    shot_granularity: ShotGranularity::from_str(&gran_str).unwrap_or_default(),
                     schema_version: row.get("schema_version")?,
                     created_at: row.get("created_at")?,
                     updated_at: row.get("updated_at")?,
@@ -218,6 +279,27 @@ impl ProjectRepository {
                 .get::<_, Option<String>>("bgm_track_override")?
                 .unwrap_or_default(),
             export_path: row.get::<_, Option<String>>("export_path")?.unwrap_or_default(),
+            subtitle_srt_path: row
+                .get::<_, Option<String>>("subtitle_srt_path")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            subtitle_lrc_path: row
+                .get::<_, Option<String>>("subtitle_lrc_path")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            timeline_path: row
+                .get::<_, Option<String>>("timeline_path")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            visual_status: row
+                .get::<_, Option<String>>("visual_status")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_string()),
             error_message: row.get::<_, Option<String>>("error_message")?.unwrap_or_default(),
             updated_at: row.get("updated_at")?,
         })
@@ -233,8 +315,9 @@ impl ProjectRepository {
                     INSERT INTO chapters (
                         id, volume_name, chapter_index, title, raw_text, clean_text,
                         char_count, status, summary, bgm_mode_override, bgm_track_override,
-                        export_path, error_message, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                        export_path, subtitle_srt_path, subtitle_lrc_path, timeline_path,
+                        visual_status, error_message, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                     ON CONFLICT(id) DO UPDATE SET
                         volume_name=excluded.volume_name,
                         chapter_index=excluded.chapter_index,
@@ -247,6 +330,10 @@ impl ProjectRepository {
                         bgm_mode_override=excluded.bgm_mode_override,
                         bgm_track_override=excluded.bgm_track_override,
                         export_path=excluded.export_path,
+                        subtitle_srt_path=excluded.subtitle_srt_path,
+                        subtitle_lrc_path=excluded.subtitle_lrc_path,
+                        timeline_path=excluded.timeline_path,
+                        visual_status=excluded.visual_status,
                         error_message=excluded.error_message,
                         updated_at=excluded.updated_at
                     "#,
@@ -258,6 +345,11 @@ impl ProjectRepository {
                         c.clean_text.chars().count() as i32
                     } else {
                         c.raw_text.chars().count() as i32
+                    };
+                    let vis_status = if c.visual_status.is_empty() {
+                        "none"
+                    } else {
+                        c.visual_status.as_str()
                     };
                     stmt.execute(params![
                         c.id,
@@ -272,6 +364,10 @@ impl ProjectRepository {
                         c.bgm_mode_override,
                         c.bgm_track_override,
                         c.export_path,
+                        c.subtitle_srt_path,
+                        c.subtitle_lrc_path,
+                        c.timeline_path,
+                        vis_status,
                         c.error_message,
                         now,
                     ])?;
@@ -339,6 +435,44 @@ impl ProjectRepository {
         })
     }
 
+    pub fn update_chapter_outputs(
+        &self,
+        chapter_id: &str,
+        subtitle_srt_path: Option<&str>,
+        subtitle_lrc_path: Option<&str>,
+        timeline_path: Option<&str>,
+        visual_status: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            if let Some(p) = subtitle_srt_path {
+                conn.execute(
+                    "UPDATE chapters SET subtitle_srt_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![p, now, chapter_id],
+                )?;
+            }
+            if let Some(p) = subtitle_lrc_path {
+                conn.execute(
+                    "UPDATE chapters SET subtitle_lrc_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![p, now, chapter_id],
+                )?;
+            }
+            if let Some(p) = timeline_path {
+                conn.execute(
+                    "UPDATE chapters SET timeline_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![p, now, chapter_id],
+                )?;
+            }
+            if let Some(vs) = visual_status {
+                conn.execute(
+                    "UPDATE chapters SET visual_status = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![vs, now, chapter_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_chapter(&self, chapter_id: &str) -> Result<(), StorageError> {
         self.db.with_write(|conn| {
             conn.execute("DELETE FROM chapters WHERE id = ?1", params![chapter_id])?;
@@ -383,10 +517,20 @@ impl ProjectRepository {
 
             tx.execute("DELETE FROM clips WHERE chapter_id = ?1", params![chapter_id])?;
             tx.execute("DELETE FROM segments WHERE chapter_id = ?1", params![chapter_id])?;
+            let _ = tx.execute(
+                "DELETE FROM chapter_timelines WHERE chapter_id = ?1",
+                params![chapter_id],
+            );
+            let _ = tx.execute(
+                "DELETE FROM storyboard_shots WHERE chapter_id = ?1",
+                params![chapter_id],
+            );
             tx.execute(
                 r#"
                 UPDATE chapters
-                SET status = ?1, summary = '', export_path = '', error_message = '', updated_at = ?2
+                SET status = ?1, summary = '', export_path = '',
+                    subtitle_srt_path = '', subtitle_lrc_path = '', timeline_path = '',
+                    visual_status = 'none', error_message = '', updated_at = ?2
                 WHERE id = ?3
                 "#,
                 params![ChapterStatus::Raw.as_str(), now, chapter_id],
@@ -443,6 +587,33 @@ impl ProjectRepository {
             is_special: row.get::<_, i32>("is_special")? != 0,
             is_confirmed: row.get::<_, i32>("is_confirmed")? != 0,
             color_hex: row.get("color_hex")?,
+            appearance_prompt: row
+                .get::<_, Option<String>>("appearance_prompt")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            ref_image_path: row
+                .get::<_, Option<String>>("ref_image_path")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            ref_image_status: row
+                .get::<_, Option<String>>("ref_image_status")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_string()),
+            ref_image_error: row
+                .get::<_, Option<String>>("ref_image_error")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            ref_image_locked: row
+                .get::<_, Option<i32>>("ref_image_locked")
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                != 0,
         })
     }
 
@@ -457,14 +628,20 @@ impl ProjectRepository {
         } else {
             ch.color_hex.clone()
         };
+        let ref_status = if ch.ref_image_status.is_empty() {
+            "none"
+        } else {
+            ch.ref_image_status.as_str()
+        };
         self.db.with_write(|conn| {
             if preserve_existing {
                 conn.execute(
                     r#"
                     INSERT OR IGNORE INTO characters (
                         id, name, aliases_json, gender, age_group, personality,
-                        speech_style, importance, is_special, is_confirmed, color_hex
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        speech_style, importance, is_special, is_confirmed, color_hex,
+                        appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                     "#,
                     params![
                         ch.id,
@@ -478,6 +655,11 @@ impl ProjectRepository {
                         ch.is_special as i32,
                         ch.is_confirmed as i32,
                         color,
+                        ch.appearance_prompt,
+                        ch.ref_image_path,
+                        ref_status,
+                        ch.ref_image_error,
+                        ch.ref_image_locked as i32,
                     ],
                 )?;
             } else {
@@ -485,8 +667,9 @@ impl ProjectRepository {
                     r#"
                     INSERT INTO characters (
                         id, name, aliases_json, gender, age_group, personality,
-                        speech_style, importance, is_special, is_confirmed, color_hex
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                        speech_style, importance, is_special, is_confirmed, color_hex,
+                        appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         aliases_json=excluded.aliases_json,
@@ -497,7 +680,21 @@ impl ProjectRepository {
                         importance=excluded.importance,
                         is_special=excluded.is_special,
                         is_confirmed=excluded.is_confirmed,
-                        color_hex=excluded.color_hex
+                        color_hex=excluded.color_hex,
+                        appearance_prompt=CASE
+                            WHEN excluded.appearance_prompt != '' THEN excluded.appearance_prompt
+                            ELSE characters.appearance_prompt
+                        END,
+                        ref_image_path=CASE
+                            WHEN excluded.ref_image_path != '' THEN excluded.ref_image_path
+                            ELSE characters.ref_image_path
+                        END,
+                        ref_image_status=CASE
+                            WHEN excluded.ref_image_status != 'none' THEN excluded.ref_image_status
+                            ELSE characters.ref_image_status
+                        END,
+                        ref_image_error=excluded.ref_image_error,
+                        ref_image_locked=excluded.ref_image_locked
                     "#,
                     params![
                         ch.id,
@@ -511,10 +708,71 @@ impl ProjectRepository {
                         ch.is_special as i32,
                         ch.is_confirmed as i32,
                         color,
+                        ch.appearance_prompt,
+                        ch.ref_image_path,
+                        ref_status,
+                        ch.ref_image_error,
+                        ch.ref_image_locked as i32,
                     ],
                 )?;
             }
             Ok(())
+        })
+    }
+
+    pub fn update_character_visual(
+        &self,
+        character_id: &str,
+        appearance_prompt: Option<&str>,
+        ref_image_path: Option<&str>,
+        ref_image_status: Option<&str>,
+        ref_image_error: Option<&str>,
+        ref_image_locked: Option<bool>,
+    ) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            if let Some(ap) = appearance_prompt {
+                conn.execute(
+                    "UPDATE characters SET appearance_prompt = ?1 WHERE id = ?2",
+                    params![ap, character_id],
+                )?;
+            }
+            if let Some(rp) = ref_image_path {
+                conn.execute(
+                    "UPDATE characters SET ref_image_path = ?1 WHERE id = ?2",
+                    params![rp, character_id],
+                )?;
+            }
+            if let Some(st) = ref_image_status {
+                conn.execute(
+                    "UPDATE characters SET ref_image_status = ?1 WHERE id = ?2",
+                    params![st, character_id],
+                )?;
+            }
+            if let Some(err) = ref_image_error {
+                conn.execute(
+                    "UPDATE characters SET ref_image_error = ?1 WHERE id = ?2",
+                    params![err, character_id],
+                )?;
+            }
+            if let Some(locked) = ref_image_locked {
+                conn.execute(
+                    "UPDATE characters SET ref_image_locked = ?1 WHERE id = ?2",
+                    params![locked as i32, character_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn get_character(&self, character_id: &str) -> Result<Option<Character>, StorageError> {
+        self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT * FROM characters WHERE id = ?1",
+                params![character_id],
+                Self::row_to_character,
+            )
+            .optional()
+            .map_err(StorageError::from)
         })
     }
 
@@ -1040,6 +1298,321 @@ impl ProjectRepository {
                 fish_chars,
                 fish_bytes,
             ))
+        })
+    }
+
+    // ---------- Chapter Timelines ----------
+
+    pub fn save_chapter_timeline(&self, timeline: &ChapterTimeline) -> Result<(), StorageError> {
+        let entries_json = serde_json::to_string(&timeline.entries)?;
+        let cues_json = serde_json::to_string(&timeline.cues)?;
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO chapter_timelines (
+                    chapter_id, duration_ms, entries_json, cues_json, audio_signature, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(chapter_id) DO UPDATE SET
+                    duration_ms=excluded.duration_ms,
+                    entries_json=excluded.entries_json,
+                    cues_json=excluded.cues_json,
+                    audio_signature=excluded.audio_signature,
+                    updated_at=excluded.updated_at
+                "#,
+                params![
+                    timeline.chapter_id,
+                    timeline.duration_ms as i64,
+                    entries_json,
+                    cues_json,
+                    timeline.audio_signature,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_chapter_timeline(
+        &self,
+        chapter_id: &str,
+    ) -> Result<Option<ChapterTimeline>, StorageError> {
+        self.db.with_read(|conn| {
+            let res = conn.query_row(
+                "SELECT * FROM chapter_timelines WHERE chapter_id = ?1",
+                params![chapter_id],
+                |r| {
+                    let entries_str: String = r
+                        .get::<_, Option<String>>("entries_json")?
+                        .unwrap_or_else(|| "[]".into());
+                    let cues_str: String = r
+                        .get::<_, Option<String>>("cues_json")?
+                        .unwrap_or_else(|| "[]".into());
+                    let entries: Vec<TimelineEntry> =
+                        serde_json::from_str(&entries_str).unwrap_or_default();
+                    let cues: Vec<SubtitleCue> =
+                        serde_json::from_str(&cues_str).unwrap_or_default();
+                    Ok(ChapterTimeline {
+                        chapter_id: r.get("chapter_id")?,
+                        duration_ms: r.get::<_, i64>("duration_ms")?.max(0) as u64,
+                        entries,
+                        cues,
+                        audio_signature: r
+                            .get::<_, Option<String>>("audio_signature")?
+                            .unwrap_or_default(),
+                        updated_at: r.get("updated_at")?,
+                    })
+                },
+            );
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("no such table") =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(StorageError::from(e)),
+            }
+        })
+    }
+
+    // ---------- Storyboard Shots ----------
+
+    fn row_to_shot(r: &Row<'_>) -> rusqlite::Result<StoryboardShot> {
+        let seg_str: String = r
+            .get::<_, Option<String>>("segment_ids_json")?
+            .unwrap_or_else(|| "[]".into());
+        let char_str: String = r
+            .get::<_, Option<String>>("character_ids_json")?
+            .unwrap_or_else(|| "[]".into());
+        let status_str: String = r.get("status")?;
+        Ok(StoryboardShot {
+            id: r.get("id")?,
+            chapter_id: r.get("chapter_id")?,
+            shot_index: r.get("shot_index")?,
+            scene_id: r
+                .get::<_, Option<String>>("scene_id")?
+                .unwrap_or_else(|| "sc_001".into()),
+            segment_ids: serde_json::from_str(&seg_str).unwrap_or_default(),
+            start_ms: r.get::<_, i64>("start_ms")?.max(0) as u64,
+            end_ms: r.get::<_, i64>("end_ms")?.max(0) as u64,
+            location: r.get::<_, Option<String>>("location")?.unwrap_or_default(),
+            time_weather: r
+                .get::<_, Option<String>>("time_weather")?
+                .unwrap_or_default(),
+            shot_type: r.get::<_, Option<String>>("shot_type")?.unwrap_or_default(),
+            character_ids: serde_json::from_str(&char_str).unwrap_or_default(),
+            visual_prompt: r
+                .get::<_, Option<String>>("visual_prompt")?
+                .unwrap_or_default(),
+            use_prev_scene_ref: r.get::<_, i32>("use_prev_scene_ref")? != 0,
+            image_path: r
+                .get::<_, Option<String>>("image_path")?
+                .unwrap_or_default(),
+            cache_key: r.get::<_, Option<String>>("cache_key")?.unwrap_or_default(),
+            status: ShotStatus::from_str(&status_str).unwrap_or_default(),
+            error_message: r
+                .get::<_, Option<String>>("error_message")?
+                .unwrap_or_default(),
+            edited_by_user: r.get::<_, i32>("edited_by_user")? != 0,
+            updated_at: r.get("updated_at")?,
+        })
+    }
+
+    pub fn replace_chapter_shots(
+        &self,
+        chapter_id: &str,
+        shots: &[StoryboardShot],
+    ) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM storyboard_shots WHERE chapter_id = ?1",
+                params![chapter_id],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    r#"
+                    INSERT INTO storyboard_shots (
+                        id, chapter_id, shot_index, scene_id, segment_ids_json,
+                        start_ms, end_ms, location, time_weather, shot_type,
+                        character_ids_json, visual_prompt, use_prev_scene_ref,
+                        image_path, cache_key, status, error_message, edited_by_user, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    "#,
+                )?;
+                for s in shots {
+                    let seg_json = serde_json::to_string(&s.segment_ids)?;
+                    let char_json = serde_json::to_string(&s.character_ids)?;
+                    stmt.execute(params![
+                        s.id,
+                        chapter_id,
+                        s.shot_index,
+                        s.scene_id,
+                        seg_json,
+                        s.start_ms as i64,
+                        s.end_ms as i64,
+                        s.location,
+                        s.time_weather,
+                        s.shot_type,
+                        char_json,
+                        s.visual_prompt,
+                        s.use_prev_scene_ref as i32,
+                        s.image_path,
+                        s.cache_key,
+                        s.status.as_str(),
+                        s.error_message,
+                        s.edited_by_user as i32,
+                        now,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_shot(&self, s: &StoryboardShot) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        let seg_json = serde_json::to_string(&s.segment_ids)?;
+        let char_json = serde_json::to_string(&s.character_ids)?;
+        self.db.with_write(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO storyboard_shots (
+                    id, chapter_id, shot_index, scene_id, segment_ids_json,
+                    start_ms, end_ms, location, time_weather, shot_type,
+                    character_ids_json, visual_prompt, use_prev_scene_ref,
+                    image_path, cache_key, status, error_message, edited_by_user, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                ON CONFLICT(id) DO UPDATE SET
+                    shot_index=excluded.shot_index,
+                    scene_id=excluded.scene_id,
+                    segment_ids_json=excluded.segment_ids_json,
+                    start_ms=excluded.start_ms,
+                    end_ms=excluded.end_ms,
+                    location=excluded.location,
+                    time_weather=excluded.time_weather,
+                    shot_type=excluded.shot_type,
+                    character_ids_json=excluded.character_ids_json,
+                    visual_prompt=excluded.visual_prompt,
+                    use_prev_scene_ref=excluded.use_prev_scene_ref,
+                    image_path=excluded.image_path,
+                    cache_key=excluded.cache_key,
+                    status=excluded.status,
+                    error_message=excluded.error_message,
+                    edited_by_user=excluded.edited_by_user,
+                    updated_at=excluded.updated_at
+                "#,
+                params![
+                    s.id,
+                    s.chapter_id,
+                    s.shot_index,
+                    s.scene_id,
+                    seg_json,
+                    s.start_ms as i64,
+                    s.end_ms as i64,
+                    s.location,
+                    s.time_weather,
+                    s.shot_type,
+                    char_json,
+                    s.visual_prompt,
+                    s.use_prev_scene_ref as i32,
+                    s.image_path,
+                    s.cache_key,
+                    s.status.as_str(),
+                    s.error_message,
+                    s.edited_by_user as i32,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn update_shot_result(
+        &self,
+        shot_id: &str,
+        status: ShotStatus,
+        image_path: Option<&str>,
+        cache_key: Option<&str>,
+        error_message: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = utc_now_iso();
+        self.db.with_write(|conn| {
+            conn.execute(
+                "UPDATE storyboard_shots SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now, shot_id],
+            )?;
+            if let Some(ip) = image_path {
+                conn.execute(
+                    "UPDATE storyboard_shots SET image_path = ?1 WHERE id = ?2",
+                    params![ip, shot_id],
+                )?;
+            }
+            if let Some(ck) = cache_key {
+                conn.execute(
+                    "UPDATE storyboard_shots SET cache_key = ?1 WHERE id = ?2",
+                    params![ck, shot_id],
+                )?;
+            }
+            if let Some(err) = error_message {
+                conn.execute(
+                    "UPDATE storyboard_shots SET error_message = ?1 WHERE id = ?2",
+                    params![err, shot_id],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list_chapter_shots(&self, chapter_id: &str) -> Result<Vec<StoryboardShot>, StorageError> {
+        self.db.with_read(|conn| {
+            let mut stmt = match conn.prepare(
+                "SELECT * FROM storyboard_shots WHERE chapter_id = ?1 ORDER BY shot_index ASC",
+            ) {
+                Ok(s) => s,
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("no such table") =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(StorageError::from(e)),
+            };
+            let rows = stmt.query_map(params![chapter_id], Self::row_to_shot)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StorageError::from)
+        })
+    }
+
+    pub fn get_shot(&self, shot_id: &str) -> Result<Option<StoryboardShot>, StorageError> {
+        self.db.with_read(|conn| {
+            let res = conn.query_row(
+                "SELECT * FROM storyboard_shots WHERE id = ?1",
+                params![shot_id],
+                Self::row_to_shot,
+            );
+            match res {
+                Ok(v) => Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("no such table") =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(StorageError::from(e)),
+            }
+        })
+    }
+
+    pub fn delete_chapter_shots(&self, chapter_id: &str) -> Result<(), StorageError> {
+        self.db.with_write(|conn| {
+            let _ = conn.execute(
+                "DELETE FROM storyboard_shots WHERE chapter_id = ?1",
+                params![chapter_id],
+            );
+            Ok(())
         })
     }
 }

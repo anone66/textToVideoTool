@@ -4,6 +4,7 @@ import {
   AudioLines,
   BookOpen,
   Cpu,
+  Image as ImageIcon,
   Layers,
   Pause,
   Play,
@@ -62,12 +63,13 @@ export function QueuePage() {
     removeQueue,
     llmTraces,
     fishTraces,
+    imageTraces,
     refreshProxyRoutes,
     clearTraces,
     notify,
   } = useAppStore();
 
-  const [traceTab, setTraceTab] = useState<"llm" | "fish">("llm");
+  const [traceTab, setTraceTab] = useState<"llm" | "fish" | "image">("llm");
   const [traceScope, setTraceScope] = useState<"queue" | "all">("queue");
 
   const snap: PipelineProgressSnapshot | null = useMemo(() => {
@@ -102,6 +104,11 @@ export function QueuePage() {
     if (traceScope === "all" || !snap) return fishTraces;
     return fishTraces.filter((ev) => ev.queue_id === snap.queue_id);
   }, [fishTraces, traceScope, snap]);
+
+  const scopedImageTraces = useMemo(() => {
+    if (traceScope === "all" || !snap) return imageTraces;
+    return imageTraces.filter((ev) => ev.queue_id === snap.queue_id || ev.queue_id === "");
+  }, [imageTraces, traceScope, snap]);
 
   const isRunning = Boolean(snap?.is_running);
   const effectiveState = snap ? snap.queue_state || (isRunning ? "running" : "done") : "idle";
@@ -168,6 +175,9 @@ export function QueuePage() {
     (e) => e.status === "sending" || e.status === "retrying"
   ).length;
   const llmInflightCount = scopedLlmTraces.filter(
+    (e) => e.status === "sending" || e.status === "retrying"
+  ).length;
+  const imageInflightCount = scopedImageTraces.filter(
     (e) => e.status === "sending" || e.status === "retrying"
   ).length;
 
@@ -601,6 +611,11 @@ export function QueuePage() {
                       <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${exportBadge.cls}`}>
                         母带：{exportBadge.label}
                       </span>
+                      {(ch.visual_total ?? 0) > 0 && (
+                        <span className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-500">
+                          分镜：{ch.visual_done ?? 0}/{ch.visual_total}
+                        </span>
+                      )}
                       <span className="truncate" title={ch.detail}>
                         {ch.detail}
                       </span>
@@ -675,6 +690,18 @@ export function QueuePage() {
                 Fish ({fishInflightCount > 0 ? `${fishInflightCount}/` : ""}
                 {scopedFishTraces.length})
               </button>
+              <button
+                onClick={() => setTraceTab("image")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  traceTab === "image"
+                    ? "bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                    : "text-[var(--nv-text-muted)] hover:text-[var(--nv-text)]"
+                }`}
+              >
+                <ImageIcon className="h-3.5 w-3.5" />
+                生图 ({imageInflightCount > 0 ? `${imageInflightCount}/` : ""}
+                {scopedImageTraces.length})
+              </button>
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -700,7 +727,55 @@ export function QueuePage() {
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-2 font-mono text-[11px]">
-            {traceTab === "fish" ? (
+            {traceTab === "image" ? (
+              scopedImageTraces.length === 0 ? (
+                <div className="py-12 text-center font-sans text-xs text-[var(--nv-text-muted)]">
+                  暂无生图 API 请求记录
+                </div>
+              ) : (
+                [...scopedImageTraces].reverse().map((ev, i) => {
+                  const st = TRACE_STATUS_BADGE[ev.status] ?? {
+                    label: ev.status,
+                    cls: "bg-slate-500/10 text-slate-500",
+                  };
+                  return (
+                    <div
+                      key={`${ev.queue_id}-${ev.request_id}-${i}`}
+                      className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-2.5 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-sans text-xs font-semibold">
+                          {ev.step_label || "分镜出图"}
+                        </span>
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.cls}`}
+                        >
+                          {st.label}
+                          {ev.attempt > 1 ? ` #${ev.attempt}` : ""}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-2 text-[10px] text-[var(--nv-text-muted)]">
+                        <span>{ev.model}</span>
+                        <span>· 参考图 {ev.ref_count} 张</span>
+                        <span>· {ev.uses_proxy ? `代理 ${ev.proxy_url}` : "直连"}</span>
+                        {ev.latency_ms > 0 && <span>· {ev.latency_ms} ms</span>}
+                      </div>
+                      {ev.message && (
+                        <div
+                          className={`line-clamp-2 font-sans text-[11px] ${
+                            ev.status === "failed"
+                              ? "text-[var(--nv-danger)]"
+                              : "text-[var(--nv-text-muted)]"
+                          }`}
+                        >
+                          {ev.message}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )
+            ) : traceTab === "fish" ? (
               scopedFishTraces.length === 0 ? (
                 <div className="py-12 text-center font-sans text-xs text-[var(--nv-text-muted)]">
                   暂无 Fish Audio 语音请求记录

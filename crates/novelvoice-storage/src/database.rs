@@ -123,6 +123,38 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     estimated_cost  REAL NOT NULL DEFAULT 0.0,
     created_at      TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS chapter_timelines (
+    chapter_id       TEXT PRIMARY KEY REFERENCES chapters(id) ON DELETE CASCADE,
+    duration_ms      INTEGER NOT NULL DEFAULT 0,
+    entries_json     TEXT NOT NULL DEFAULT '[]',
+    cues_json        TEXT NOT NULL DEFAULT '[]',
+    audio_signature  TEXT DEFAULT '',
+    updated_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS storyboard_shots (
+    id                 TEXT PRIMARY KEY,
+    chapter_id         TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    shot_index         INTEGER NOT NULL,
+    scene_id           TEXT NOT NULL DEFAULT 'sc_001',
+    segment_ids_json   TEXT NOT NULL DEFAULT '[]',
+    start_ms           INTEGER NOT NULL DEFAULT 0,
+    end_ms             INTEGER NOT NULL DEFAULT 0,
+    location           TEXT DEFAULT '',
+    time_weather       TEXT DEFAULT '',
+    shot_type          TEXT DEFAULT '',
+    character_ids_json TEXT NOT NULL DEFAULT '[]',
+    visual_prompt      TEXT NOT NULL DEFAULT '',
+    use_prev_scene_ref INTEGER NOT NULL DEFAULT 1,
+    image_path         TEXT DEFAULT '',
+    cache_key          TEXT DEFAULT '',
+    status             TEXT NOT NULL DEFAULT 'pending',
+    error_message      TEXT DEFAULT '',
+    edited_by_user     INTEGER NOT NULL DEFAULT 0,
+    updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shots_chapter_order ON storyboard_shots(chapter_id, shot_index);
 "#;
 
 #[derive(Debug, Error)]
@@ -189,8 +221,68 @@ impl ProjectDatabase {
     fn init_schema(&self) -> Result<(), StorageError> {
         self.with_write(|conn| {
             conn.execute_batch(SCHEMA_SQL)?;
+            Self::run_migrations(conn)?;
             Ok(())
         })
+    }
+
+    fn ensure_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), StorageError> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name.eq_ignore_ascii_case(column));
+        if !exists {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_migrations(conn: &mut Connection) -> Result<(), StorageError> {
+        // Book v2 visual columns
+        for (col, def) in [
+            ("enable_visual_pipeline", "INTEGER NOT NULL DEFAULT 0"),
+            ("image_profile_id", "TEXT DEFAULT ''"),
+            ("visual_style_preset", "TEXT NOT NULL DEFAULT 'chinese_anime'"),
+            ("visual_style_prompt", "TEXT DEFAULT ''"),
+            ("visual_negative_prompt", "TEXT DEFAULT ''"),
+            ("aspect_ratio", "TEXT NOT NULL DEFAULT '16:9'"),
+            ("shot_granularity", "TEXT NOT NULL DEFAULT 'smart'"),
+        ] {
+            Self::ensure_column(conn, "book", col, def)?;
+        }
+
+        // Chapters v2 subtitle & visual columns
+        for (col, def) in [
+            ("subtitle_srt_path", "TEXT DEFAULT ''"),
+            ("subtitle_lrc_path", "TEXT DEFAULT ''"),
+            ("timeline_path", "TEXT DEFAULT ''"),
+            ("visual_status", "TEXT NOT NULL DEFAULT 'none'"),
+        ] {
+            Self::ensure_column(conn, "chapters", col, def)?;
+        }
+
+        // Characters v2 appearance & character sheet columns
+        for (col, def) in [
+            ("appearance_prompt", "TEXT DEFAULT ''"),
+            ("ref_image_path", "TEXT DEFAULT ''"),
+            ("ref_image_status", "TEXT NOT NULL DEFAULT 'none'"),
+            ("ref_image_error", "TEXT DEFAULT ''"),
+            ("ref_image_locked", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            Self::ensure_column(conn, "characters", col, def)?;
+        }
+
+        let _ = conn.execute("UPDATE book SET schema_version = 2 WHERE schema_version < 2", []);
+        Ok(())
     }
 
     pub fn with_read<T, F>(&self, f: F) -> Result<T, StorageError>

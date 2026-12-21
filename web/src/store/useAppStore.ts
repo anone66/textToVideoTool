@@ -5,6 +5,7 @@ import type {
   BgmTrack,
   BootstrapInfo,
   FishRequestEvent,
+  ImageRequestEvent,
   LlmRequestEvent,
   PipelineProgressSnapshot,
   ProjectDetail,
@@ -65,9 +66,12 @@ interface AppStoreState {
   activeQueueId: string | null;
   llmTraces: LlmRequestEvent[];
   fishTraces: FishRequestEvent[];
+  imageTraces: ImageRequestEvent[];
 
   playlist: PlaylistItem[];
   currentTrackIndex: number;
+  currentPlaybackTrackId: string | null;
+  currentPlaybackMs: number;
   playTrigger: number;
   loopMode: "list" | "single";
   playbackRate: number;
@@ -100,11 +104,13 @@ interface AppStoreState {
   handleQueueFinished: (ev: QueueFinishedEvent) => Promise<void>;
   pushLlmTrace: (ev: LlmRequestEvent) => void;
   pushFishTrace: (ev: FishRequestEvent) => void;
-  clearTraces: (target: "llm" | "fish" | "all", queueId?: string | null) => Promise<void>;
+  pushImageTrace: (ev: ImageRequestEvent) => void;
+  clearTraces: (target: "llm" | "fish" | "image" | "all", queueId?: string | null) => Promise<void>;
 
   playSingle: (item: PlaylistItem) => void;
   playPlaylist: (items: PlaylistItem[], startIndex?: number) => void;
   setCurrentTrackIndex: (idx: number) => void;
+  setPlaybackPosition: (trackId: string | null, timeMs: number) => void;
   toggleLoopMode: () => void;
   setPlaybackRate: (rate: number) => void;
   closePlayer: () => void;
@@ -146,9 +152,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activeQueueId: null,
   llmTraces: [],
   fishTraces: [],
+  imageTraces: [],
 
   playlist: [],
   currentTrackIndex: -1,
+  currentPlaybackTrackId: null,
+  currentPlaybackMs: 0,
   playTrigger: 0,
   loopMode: "list",
   playbackRate: 1.0,
@@ -194,6 +203,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           [],
           [],
         ]);
+      const imageTraces = await api.getImageTraces().catch(() => [] as ImageRequestEvent[]);
 
       set({
         bootstrap: info,
@@ -206,6 +216,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         activeQueueId: queues[0]?.queue_id ?? null,
         llmTraces: traces,
         fishTraces,
+        imageTraces,
         loading: false,
       });
 
@@ -328,6 +339,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         activeQueueId: nextActive,
         llmTraces: s.llmTraces.filter((ev) => ev.queue_id !== queueId),
         fishTraces: s.fishTraces.filter((ev) => ev.queue_id !== queueId),
+        imageTraces: s.imageTraces.filter((ev) => ev.queue_id !== queueId),
       };
     });
   },
@@ -375,6 +387,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       ];
       return { fishTraces: next.slice(-500) };
     }),
+  pushImageTrace: (ev) =>
+    set((s) => {
+      const next = [
+        ...s.imageTraces.filter(
+          (x) => x.queue_id !== ev.queue_id || x.request_id !== ev.request_id
+        ),
+        ev,
+      ];
+      return { imageTraces: next.slice(-300) };
+    }),
   clearTraces: async (target, queueId = null) => {
     if (isTauriRuntime()) {
       await api.clearTraces(target, queueId).catch(() => {});
@@ -392,6 +414,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             ? s.fishTraces.filter((ev) => ev.queue_id !== queueId)
             : []
           : s.fishTraces,
+      imageTraces:
+        target === "image" || target === "all"
+          ? queueId
+            ? s.imageTraces.filter((ev) => ev.queue_id !== queueId)
+            : []
+          : s.imageTraces,
     }));
   },
 
@@ -407,10 +435,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   setCurrentTrackIndex: (idx) =>
     set((s) => ({ currentTrackIndex: idx, playTrigger: s.playTrigger + 1 })),
+  setPlaybackPosition: (currentPlaybackTrackId, currentPlaybackMs) =>
+    set({ currentPlaybackTrackId, currentPlaybackMs }),
   toggleLoopMode: () =>
     set((s) => ({ loopMode: s.loopMode === "list" ? "single" : "list" })),
   setPlaybackRate: (playbackRate) => set({ playbackRate }),
-  closePlayer: () => set({ playlist: [], currentTrackIndex: -1 }),
+  closePlayer: () =>
+    set({
+      playlist: [],
+      currentTrackIndex: -1,
+      currentPlaybackTrackId: null,
+      currentPlaybackMs: 0,
+    }),
 
   notify: (kind, message) => {
     const id = toastSeq++;

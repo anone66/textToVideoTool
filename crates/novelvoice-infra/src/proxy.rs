@@ -12,6 +12,7 @@ use url::Url;
 pub enum ProxyTarget {
     Llm,
     Fish,
+    Image,
     Update,
 }
 
@@ -360,6 +361,13 @@ pub fn resolve_proxy_for_target(
     let raw_custom = match target {
         ProxyTarget::Llm => settings.llm_proxy.trim().to_string(),
         ProxyTarget::Fish => settings.fish_proxy.trim().to_string(),
+        ProxyTarget::Image => {
+            if !settings.image_proxy.trim().is_empty() {
+                settings.image_proxy.trim().to_string()
+            } else {
+                settings.llm_proxy.trim().to_string()
+            }
+        }
         ProxyTarget::Update => {
             if !settings.fish_proxy.trim().is_empty() {
                 settings.fish_proxy.trim().to_string()
@@ -591,15 +599,24 @@ mod tests {
             mode: "custom".to_string(),
             llm_proxy: "127.0.0.1:7890".to_string(),
             fish_proxy: "socks5://127.0.0.1:10808".to_string(),
+            image_proxy: String::new(),
         };
         let r_llm = resolve_proxy_for_target(&custom, ProxyTarget::Llm, "https://api.deepseek.com");
         assert!(r_llm.uses_proxy);
         assert_eq!(r_llm.effective_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        let r_img = resolve_proxy_for_target(
+            &custom,
+            ProxyTarget::Image,
+            "https://generativelanguage.googleapis.com",
+        );
+        assert!(r_img.uses_proxy);
+        assert_eq!(r_img.effective_proxy.as_deref(), Some("http://127.0.0.1:7890"));
 
         let direct = ProxySettings {
             mode: "none".to_string(),
             llm_proxy: "127.0.0.1:7890".to_string(),
             fish_proxy: String::new(),
+            image_proxy: String::new(),
         };
         let r_dir = resolve_proxy_for_target(&direct, ProxyTarget::Llm, "https://api.deepseek.com");
         assert!(!r_dir.uses_proxy);

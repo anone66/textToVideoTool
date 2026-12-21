@@ -3,10 +3,12 @@
 pub mod annotator;
 pub mod control;
 pub mod fish_client;
+pub mod image_client;
 pub mod importer;
 pub mod llm_client;
 pub mod renderer;
 pub mod segmenter;
+pub mod storyboard;
 pub mod voice_resolver;
 
 pub use annotator::{
@@ -17,6 +19,12 @@ pub use control::{InflightGuard, InflightKind, TaskControlGate};
 pub use fish_client::{
     FishAudioClient, FishError, FishErrorKind, FishRequestEvent, FishRequestHook, FishRouteHook,
     FishVoiceModel, SynthesizeRequest,
+};
+pub use image_client::{
+    ImageCallMeta, ImageClient, ImageError, ImageErrorKind, ImageGenRequest, ImageGenResponse,
+    ImageRequestEvent, ImageRequestHook, ReferenceImageInput, build_gemini_image_payload,
+    build_gemini_image_url, build_openai_image_url, detect_image_mime_and_ext,
+    map_aspect_ratio_to_openai_size, parse_gemini_image_response,
 };
 pub use importer::{
     ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, clean_novel_text,
@@ -32,4 +40,8 @@ pub use renderer::{
     render_segment_for_fish, strip_outer_quotes,
 };
 pub use segmenter::{SegmentOptions, is_scene_break, segment_chapter};
+pub use storyboard::{
+    RollingSceneState, StoryboardChunkHook, StoryboardDirector, StoryboardPlanResult,
+    build_character_sheet_prompt, validate_and_normalize_batch_shots,
+};
 pub use voice_resolver::{extract_reference_id, resolve_voice_for_character};

@@ -31,6 +31,7 @@ export function AudioPlayerDock() {
     loopMode,
     playbackRate,
     setCurrentTrackIndex,
+    setPlaybackPosition,
     toggleLoopMode,
     setPlaybackRate,
     closePlayer,
@@ -122,7 +123,11 @@ export function AudioPlayerDock() {
     <div className="shrink-0 border-t border-[var(--nv-border)] bg-[var(--nv-surface)] px-5 py-2.5 shadow-[0_-4px_24px_rgba(15,23,42,0.06)]">
       <audio
         ref={audioRef}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onTimeUpdate={(e) => {
+          const sec = e.currentTarget.currentTime;
+          setCurrentTime(sec);
+          setPlaybackPosition(track.id, Math.round(sec * 1000));
+        }}
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
         onEnded={handleEnded}
         onPause={() => setPlaying(false)}

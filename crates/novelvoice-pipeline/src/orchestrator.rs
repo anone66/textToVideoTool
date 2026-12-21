@@ -1,16 +1,19 @@
 //! 三阶段流式并发章节编排器（批注池 → Fish 限流池 → 纯 Rust 多核音频母带池）、双轨进度与队列级用量统计。
 
 use novelvoice_audio::{
-    AudioEngine, AudioMetadata, AudioMixPlan, resolve_worker_threads, sanitize_filename,
+    AudioEngine, AudioMetadata, AudioMixPlan, align_shots_to_timeline, resolve_worker_threads,
+    sanitize_filename,
 };
 use novelvoice_core::{
-    FishAudioClient, LlmClient, NovelAnnotator, SegmentOptions, segment_chapter,
+    FishAudioClient, ImageClient, LlmClient, NovelAnnotator, SegmentOptions, StoryboardDirector,
+    segment_chapter,
 };
 use novelvoice_domain::{
-    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, WorkflowMode, utc_now_iso,
+    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline, WorkflowMode,
+    utc_now_iso,
 };
 use novelvoice_infra::ResourceCatalog;
-use novelvoice_storage::{ClipCache, ProjectRepository};
+use novelvoice_storage::{ClipCache, ImageCache, ProjectRepository};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -21,6 +24,7 @@ use tokio::sync::Semaphore;
 
 use crate::control::TaskControlGate;
 use crate::scheduler::{SynthesisScheduler, SynthesisSummary};
+use crate::visual_scheduler::VisualScheduler;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChapterStageProgress {
@@ -44,6 +48,9 @@ pub struct ChapterStageProgress {
     pub synth_status: String,
     pub fish_chars: i64,
     pub export_status: String,
+    pub visual_done: usize,
+    pub visual_total: usize,
+    pub visual_status: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -79,6 +86,7 @@ pub struct PipelineProgressSnapshot {
     pub synth_clips_done: usize,
     pub synth_clips_total: usize,
     pub fish_inflight: usize,
+    pub image_inflight: usize,
     pub fish_chars: i64,
     pub fish_utf8_bytes: i64,
     pub overall_percent: u32,
@@ -129,6 +137,9 @@ struct ChapterRuntimeTrack {
     synth_status: String,
     fish_chars: i64,
     export_status: String,
+    visual_done: usize,
+    visual_total: usize,
+    visual_status: String,
 }
 
 impl Default for ChapterRuntimeTrack {
@@ -147,6 +158,9 @@ impl Default for ChapterRuntimeTrack {
             synth_status: "pending".to_string(),
             fish_chars: 0,
             export_status: "pending".to_string(),
+            visual_done: 0,
+            visual_total: 0,
+            visual_status: "skipped".to_string(),
         }
     }
 }
@@ -169,6 +183,8 @@ fn stage_label(stage: &str) -> &'static str {
         "synthesizing" => "语音生成中",
         "waiting_export" => "等待母带混音",
         "exporting" => "广播级母带混音中",
+        "visual_planning" => "分镜规划中",
+        "visual_generating" => "分镜画面生成中",
         "done" => "已完成",
         "pausing" => "等待暂停",
         "paused" => "已暂停",
@@ -194,6 +210,9 @@ pub struct PipelineOrchestrator {
     pub bgm_tracks: Vec<BgmTrack>,
     pub llm_client: Option<Arc<LlmClient>>,
     pub fish_client: Option<Arc<FishAudioClient>>,
+    pub image_client: Option<Arc<ImageClient>>,
+    pub image_cache: Option<ImageCache>,
+    pub project_dir: Option<PathBuf>,
 }
 
 impl PipelineOrchestrator {
@@ -378,6 +397,10 @@ impl PipelineOrchestrator {
                             0.0
                         }
                         "exporting" | "waiting_export" => 0.9,
+                        "visual_planning" => 0.92,
+                        "visual_generating" => {
+                            0.92 + 0.07 * (t.visual_done as f64 / t.visual_total.max(1) as f64)
+                        }
                         "synthesizing" | "waiting_synth" => {
                             0.35 + 0.5 * (t.synth_done as f64 / t.synth_total.max(1) as f64)
                         }
@@ -408,6 +431,9 @@ impl PipelineOrchestrator {
                         synth_status: eff_synth_status,
                         fish_chars: t.fish_chars,
                         export_status: t.export_status,
+                        visual_done: t.visual_done,
+                        visual_total: t.visual_total,
+                        visual_status: t.visual_status,
                     });
                 }
 
@@ -475,6 +501,7 @@ impl PipelineOrchestrator {
                     synth_clips_done,
                     synth_clips_total,
                     fish_inflight: gate.fish_inflight(),
+                    image_inflight: gate.image_inflight(),
                     fish_chars: u.fish_chars,
                     fish_utf8_bytes: u.fish_utf8_bytes,
                     overall_percent: overall,
@@ -995,11 +1022,19 @@ impl PipelineOrchestrator {
                     track_no: ch.chapter_index.max(1) as u32,
                 };
                 let export_cfg = orch.config.audio.clone();
+                let subtitle_cfg = orch.config.subtitle.clone();
+                let speaker_names: HashMap<String, String> = orch
+                    .repo
+                    .list_characters()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.id, c.name))
+                    .collect();
                 let segs_for_audio = segments.clone();
                 let out_path_clone = out_path.clone();
 
                 let audio_res = tokio::task::spawn_blocking(move || {
-                    AudioEngine::assemble_chapter(
+                    AudioEngine::assemble_chapter_with_subtitles(
                         &segs_for_audio,
                         &clips_by_seg,
                         &out_path_clone,
@@ -1007,6 +1042,8 @@ impl PipelineOrchestrator {
                         Some(&mix_plan),
                         &meta,
                         Some((export_threads / 2).max(1)),
+                        Some(&speaker_names),
+                        Some(&subtitle_cfg),
                     )
                 })
                 .await
@@ -1018,6 +1055,133 @@ impl PipelineOrchestrator {
                 match audio_res {
                     Ok(ares) => {
                         let p_str = ares.output_path.to_string_lossy().to_string();
+                        let srt_str = ares
+                            .srt_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let lrc_str = ares
+                            .lrc_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+
+                        // 持久化采样级章节时间轴，并在已有分镜时自动重对齐时间戳
+                        let ch_timeline = ChapterTimeline {
+                            chapter_id: ch.id.clone(),
+                            duration_ms: ares.duration_ms,
+                            entries: ares.timeline_entries.clone(),
+                            cues: ares.subtitle_cues.clone(),
+                            audio_signature: p_str.clone(),
+                            ..Default::default()
+                        };
+                        let _ = orch.repo.save_chapter_timeline(&ch_timeline);
+                        let _ = orch.repo.update_chapter_outputs(
+                            &ch.id,
+                            Some(&srt_str),
+                            Some(&lrc_str),
+                            None,
+                            None,
+                        );
+                        if let Ok(mut existing_shots) = orch.repo.list_chapter_shots(&ch.id) {
+                            if !existing_shots.is_empty() {
+                                align_shots_to_timeline(
+                                    &mut existing_shots,
+                                    &ch_timeline.entries,
+                                    ch_timeline.duration_ms,
+                                );
+                                let _ = orch.repo.replace_chapter_shots(&ch.id, &existing_shots);
+                            }
+                        }
+
+                        // ---------- 阶段 4（可选）：上下文分镜规划 + 双参考图生图 ----------
+                        if book_c.enable_visual_pipeline {
+                            if let (Some(llm), Some(img_cli), Some(img_cache), Some(pdir)) = (
+                                orch.llm_client.clone(),
+                                orch.image_client.clone(),
+                                orch.image_cache.clone(),
+                                orch.project_dir.clone(),
+                            ) {
+                                update_track(&|t| {
+                                    t.stage = "visual_planning".to_string();
+                                    t.export_status = "done".to_string();
+                                    t.visual_status = "running".to_string();
+                                    t.detail = "正在规划上下文分镜...".to_string();
+                                });
+                                let mut shots = orch.repo.list_chapter_shots(&ch.id).unwrap_or_default();
+                                if shots.is_empty() {
+                                    let chars_all = orch.repo.list_characters().unwrap_or_default();
+                                    let director = StoryboardDirector::new(orch.catalog.clone());
+                                    if let Ok(plan_res) = director
+                                        .plan_chapter(
+                                            &book_c,
+                                            &ch,
+                                            &segments,
+                                            &chars_all,
+                                            Some(&ch_timeline),
+                                            &llm,
+                                            Some(Arc::clone(&gate)),
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        for ul in &plan_res.usage_logs {
+                                            let _ = orch.repo.add_usage_log(ul);
+                                        }
+                                        if !plan_res.cancelled {
+                                            let _ = orch.repo.replace_chapter_shots(&ch.id, &plan_res.shots);
+                                            shots = plan_res.shots;
+                                        }
+                                    }
+                                }
+                                if !shots.is_empty() && !gate.is_cancelled(&ch.id) {
+                                    let total_s = shots.len();
+                                    update_track(&|t| {
+                                        t.stage = "visual_generating".to_string();
+                                        t.visual_done = 0;
+                                        t.visual_total = total_s;
+                                        t.detail = format!("分镜生图 0/{total_s}");
+                                    });
+                                    let vs = Arc::new(VisualScheduler::new(
+                                        Arc::clone(&orch.repo),
+                                        img_cache,
+                                        orch.catalog.clone(),
+                                        img_cli,
+                                        pdir,
+                                    ));
+                                    let tr_v = Arc::clone(&tr_map);
+                                    let em_v = Arc::clone(&emit);
+                                    let cid_v = ch.id.clone();
+                                    let vsum = vs
+                                        .generate_chapter_visuals(
+                                            book_c.clone(),
+                                            ch.clone(),
+                                            shots,
+                                            Arc::clone(&gate),
+                                            false,
+                                            Some(Arc::new(move |done, total| {
+                                                if let Some(t) = tr_v.lock().get_mut(&cid_v) {
+                                                    t.visual_done = done;
+                                                    t.visual_total = total;
+                                                    t.detail = format!("分镜生图 {done}/{total}");
+                                                }
+                                                em_v();
+                                            })),
+                                        )
+                                        .await;
+                                    update_track(&|t| {
+                                        t.visual_done = vsum.done_shots;
+                                        t.visual_total = vsum.total_shots;
+                                        t.visual_status = if vsum.failed_shots == 0 {
+                                            "done".to_string()
+                                        } else {
+                                            "partial".to_string()
+                                        };
+                                    });
+                                }
+                            }
+                        }
+
                         let _ = orch.repo.update_chapter_status(
                             &ch.id,
                             ChapterStatus::Done,

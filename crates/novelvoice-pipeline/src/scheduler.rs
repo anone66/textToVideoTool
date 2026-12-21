@@ -125,7 +125,10 @@ impl SynthesisScheduler {
         } else {
             HashMap::new()
         };
-        let merge_enabled = fish_cfg.merge_short_narration;
+        let wants_subtitles =
+            self.config.subtitle.export_srt || self.config.subtitle.export_lrc;
+        let merge_enabled = fish_cfg.merge_short_narration
+            && !(wants_subtitles && self.config.subtitle.disable_merge_for_exact_timing);
         let merge_limit = fish_cfg.merge_max_chars.max(120);
         let valid_sfx = self.catalog.sfx();
 

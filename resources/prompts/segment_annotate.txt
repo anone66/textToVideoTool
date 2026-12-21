@@ -47,6 +47,7 @@
       "age_group": "young",
       "personality": "",
       "speech_style": "",
+      "appearance_prompt": "",
       "importance": "minor"
     }
   ],

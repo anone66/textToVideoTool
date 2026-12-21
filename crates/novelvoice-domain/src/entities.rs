@@ -292,6 +292,93 @@ impl FromStr for AgeGroup {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotGranularity {
+    /// 智能分镜（按场景/动作/镜头切换合并相邻片段，约 6~15 秒一图）
+    #[default]
+    Smart,
+    /// 按自然段一图
+    Paragraph,
+    /// 严格每句可朗读 Segment 一图
+    Segment,
+}
+
+impl ShotGranularity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Paragraph => "paragraph",
+            Self::Segment => "segment",
+        }
+    }
+}
+
+impl FromStr for ShotGranularity {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "smart" | "" => Ok(Self::Smart),
+            "paragraph" => Ok(Self::Paragraph),
+            "segment" => Ok(Self::Segment),
+            other => Err(format!("未知 ShotGranularity: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShotStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl ShotStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+impl FromStr for ShotStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" | "" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "skipped" => Ok(Self::Skipped),
+            other => Err(format!("未知 ShotStatus: {other}")),
+        }
+    }
+}
+
+fn default_aspect_ratio() -> String {
+    "16:9".to_string()
+}
+
+fn default_visual_style_preset() -> String {
+    "chinese_anime".to_string()
+}
+
+fn default_none_status() -> String {
+    "none".to_string()
+}
+
+fn default_scene_id() -> String {
+    "sc_001".to_string()
+}
+
 fn default_llm_profile_id() -> String {
     "deepseek_default".to_string()
 }
@@ -356,6 +443,20 @@ pub struct Book {
     #[serde(default = "default_bgm_volume_db")]
     pub bgm_volume_db: f64,
     pub export_dir: String,
+    #[serde(default)]
+    pub enable_visual_pipeline: bool,
+    #[serde(default)]
+    pub image_profile_id: String,
+    #[serde(default = "default_visual_style_preset")]
+    pub visual_style_preset: String,
+    #[serde(default)]
+    pub visual_style_prompt: String,
+    #[serde(default)]
+    pub visual_negative_prompt: String,
+    #[serde(default = "default_aspect_ratio")]
+    pub aspect_ratio: String,
+    #[serde(default)]
+    pub shot_granularity: ShotGranularity,
     #[serde(default = "default_schema_version")]
     pub schema_version: i32,
     #[serde(default = "utc_now_iso")]
@@ -378,7 +479,14 @@ impl Default for Book {
             default_bgm_id: String::new(),
             bgm_volume_db: default_bgm_volume_db(),
             export_dir: String::new(),
-            schema_version: 1,
+            enable_visual_pipeline: false,
+            image_profile_id: String::new(),
+            visual_style_preset: default_visual_style_preset(),
+            visual_style_prompt: String::new(),
+            visual_negative_prompt: String::new(),
+            aspect_ratio: default_aspect_ratio(),
+            shot_granularity: ShotGranularity::Smart,
+            schema_version: 2,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -400,6 +508,14 @@ pub struct Chapter {
     pub bgm_mode_override: String,
     pub bgm_track_override: String,
     pub export_path: String,
+    #[serde(default)]
+    pub subtitle_srt_path: String,
+    #[serde(default)]
+    pub subtitle_lrc_path: String,
+    #[serde(default)]
+    pub timeline_path: String,
+    #[serde(default = "default_none_status")]
+    pub visual_status: String,
     pub error_message: String,
     #[serde(default = "utc_now_iso")]
     pub updated_at: String,
@@ -420,6 +536,10 @@ impl Default for Chapter {
             bgm_mode_override: String::new(),
             bgm_track_override: String::new(),
             export_path: String::new(),
+            subtitle_srt_path: String::new(),
+            subtitle_lrc_path: String::new(),
+            timeline_path: String::new(),
+            visual_status: default_none_status(),
             error_message: String::new(),
             updated_at: utc_now_iso(),
         }
@@ -443,6 +563,16 @@ pub struct Character {
     pub is_confirmed: bool,
     #[serde(default = "default_color_hex")]
     pub color_hex: String,
+    #[serde(default)]
+    pub appearance_prompt: String,
+    #[serde(default)]
+    pub ref_image_path: String,
+    #[serde(default = "default_none_status")]
+    pub ref_image_status: String,
+    #[serde(default)]
+    pub ref_image_error: String,
+    #[serde(default)]
+    pub ref_image_locked: bool,
 }
 
 impl Default for Character {
@@ -459,6 +589,11 @@ impl Default for Character {
             is_special: false,
             is_confirmed: true,
             color_hex: default_color_hex(),
+            appearance_prompt: String::new(),
+            ref_image_path: String::new(),
+            ref_image_status: default_none_status(),
+            ref_image_error: String::new(),
+            ref_image_locked: false,
         }
     }
 }
@@ -730,6 +865,144 @@ impl Default for ProjectSummary {
             fish_utf8_bytes: 0,
             workflow_mode: WorkflowMode::Auto,
             fish_model: default_fish_model(),
+            updated_at: utc_now_iso(),
+        }
+    }
+}
+
+/// 采样级音频拼接产出的片段级时间轴条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimelineEntry {
+    pub segment_id: String,
+    pub seq_order: i32,
+    pub speaker_id: String,
+    pub speaker_name: String,
+    pub seg_type: SegmentType,
+    pub raw_text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub is_estimated_within_merge: bool,
+}
+
+impl Default for TimelineEntry {
+    fn default() -> Self {
+        Self {
+            segment_id: String::new(),
+            seq_order: 0,
+            speaker_id: default_narrator(),
+            speaker_name: String::new(),
+            seg_type: SegmentType::Narration,
+            raw_text: String::new(),
+            start_ms: 0,
+            end_ms: 0,
+            is_estimated_within_merge: false,
+        }
+    }
+}
+
+/// 经过合句权重切分与长句二次分屏后的单屏字幕条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleCue {
+    pub index: usize,
+    pub segment_id: String,
+    pub speaker_id: String,
+    pub speaker_name: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+impl Default for SubtitleCue {
+    fn default() -> Self {
+        Self {
+            index: 1,
+            segment_id: String::new(),
+            speaker_id: default_narrator(),
+            speaker_name: String::new(),
+            start_ms: 0,
+            end_ms: 0,
+            text: String::new(),
+        }
+    }
+}
+
+/// 章节级持久化时间轴（音频时长 + 片段时间轴 + 字幕列表）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChapterTimeline {
+    pub chapter_id: String,
+    pub duration_ms: u64,
+    pub entries: Vec<TimelineEntry>,
+    pub cues: Vec<SubtitleCue>,
+    pub audio_signature: String,
+    #[serde(default = "utc_now_iso")]
+    pub updated_at: String,
+}
+
+impl Default for ChapterTimeline {
+    fn default() -> Self {
+        Self {
+            chapter_id: String::new(),
+            duration_ms: 0,
+            entries: Vec::new(),
+            cues: Vec::new(),
+            audio_signature: String::new(),
+            updated_at: utc_now_iso(),
+        }
+    }
+}
+
+/// 章节分镜镜头条目（关联 1..N 个连续 Segment、场景信息、出场角色与生成图片）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoryboardShot {
+    pub id: String,
+    pub chapter_id: String,
+    pub shot_index: i32,
+    #[serde(default = "default_scene_id")]
+    pub scene_id: String,
+    pub segment_ids: Vec<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub location: String,
+    pub time_weather: String,
+    pub shot_type: String,
+    pub character_ids: Vec<String>,
+    pub visual_prompt: String,
+    #[serde(default = "default_true")]
+    pub use_prev_scene_ref: bool,
+    pub image_path: String,
+    pub cache_key: String,
+    pub status: ShotStatus,
+    pub error_message: String,
+    pub edited_by_user: bool,
+    #[serde(default = "utc_now_iso")]
+    pub updated_at: String,
+}
+
+impl Default for StoryboardShot {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            chapter_id: String::new(),
+            shot_index: 0,
+            scene_id: default_scene_id(),
+            segment_ids: Vec::new(),
+            start_ms: 0,
+            end_ms: 0,
+            location: String::new(),
+            time_weather: String::new(),
+            shot_type: String::new(),
+            character_ids: Vec::new(),
+            visual_prompt: String::new(),
+            use_prev_scene_ref: true,
+            image_path: String::new(),
+            cache_key: String::new(),
+            status: ShotStatus::Pending,
+            error_message: String::new(),
+            edited_by_user: false,
             updated_at: utc_now_iso(),
         }
     }

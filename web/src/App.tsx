@@ -18,6 +18,7 @@ export function App() {
     handleQueueFinished,
     pushLlmTrace,
     pushFishTrace,
+    pushImageTrace,
   } = useAppStore();
 
   useEffect(() => {
@@ -29,11 +30,12 @@ export function App() {
     api.onPipelineFinished((ev) => void handleQueueFinished(ev)).then((u) => unlisteners.push(u));
     api.onLlmTrace((ev) => pushLlmTrace(ev)).then((u) => unlisteners.push(u));
     api.onFishTrace((ev) => pushFishTrace(ev)).then((u) => unlisteners.push(u));
+    api.onImageTrace((ev) => pushImageTrace(ev)).then((u) => unlisteners.push(u));
 
     return () => {
       for (const u of unlisteners) u();
     };
-  }, [init, upsertQueueSnapshot, handleQueueFinished, pushLlmTrace, pushFishTrace]);
+  }, [init, upsertQueueSnapshot, handleQueueFinished, pushLlmTrace, pushFishTrace, pushImageTrace]);
 
   const renderPage = () => {
     switch (nav) {

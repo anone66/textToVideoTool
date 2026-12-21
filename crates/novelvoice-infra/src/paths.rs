@@ -155,6 +155,23 @@ impl PortablePaths {
         self.projects_dir().join(project_id)
     }
 
+    pub fn project_image_cache_dir(&self, project_id: &str) -> PathBuf {
+        self.project_dir(project_id).join("cache").join("images")
+    }
+
+    pub fn project_character_images_dir(&self, project_id: &str) -> PathBuf {
+        self.project_dir(project_id)
+            .join("assets")
+            .join("characters")
+    }
+
+    pub fn project_storyboard_images_dir(&self, project_id: &str, chapter_id: &str) -> PathBuf {
+        self.project_dir(project_id)
+            .join("assets")
+            .join("storyboards")
+            .join(chapter_id)
+    }
+
     pub fn ensure_dirs(&self) {
         for dir in [
             self.data_dir.clone(),

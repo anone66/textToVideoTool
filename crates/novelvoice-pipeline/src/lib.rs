@@ -4,6 +4,7 @@ pub mod control;
 pub mod orchestrator;
 pub mod rate_limiter;
 pub mod scheduler;
+pub mod visual_scheduler;
 
 pub use control::{InflightGuard, InflightKind, TaskControlGate};
 pub use orchestrator::{
@@ -12,6 +13,7 @@ pub use orchestrator::{
 };
 pub use rate_limiter::AdaptiveRateLimiter;
 pub use scheduler::{PreparedChapterClips, SynthesisScheduler, SynthesisSummary};
+pub use visual_scheduler::{VisualProgressHook, VisualScheduler, VisualSummary};
 
 #[cfg(test)]
 mod tests {
