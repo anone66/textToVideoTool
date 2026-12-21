@@ -28,6 +28,20 @@
       "supports_reference_images": true
     },
     {
+      "id": "pipi_image",
+      "name": "皮皮智绘（GPT-Image / Grok-Image，支持多参考图）",
+      "api_format": "openai_images",
+      "base_url": "https://api.pipiwangcom.com/v1",
+      "default_model": "gpt-image",
+      "models": [
+        "gpt-image",
+        "grok-image",
+        "grok-image-2k",
+        "grok-image-nsfw"
+      ],
+      "supports_reference_images": true
+    },
+    {
       "id": "doubao_seedream",
       "name": "火山引擎豆包 Seedream（预留协议）",
       "api_format": "doubao_seedream",

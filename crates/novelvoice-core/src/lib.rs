@@ -22,9 +22,11 @@ pub use fish_client::{
 };
 pub use image_client::{
     ImageCallMeta, ImageClient, ImageError, ImageErrorKind, ImageGenRequest, ImageGenResponse,
-    ImageRequestEvent, ImageRequestHook, ReferenceImageInput, build_gemini_image_payload,
-    build_gemini_image_url, build_openai_image_url, detect_image_mime_and_ext,
-    map_aspect_ratio_to_openai_size, parse_gemini_image_response,
+    ImageRequestEvent, ImageRequestHook, OpenAiImageSource, PipiModelCaps, ReferenceImageInput,
+    build_gemini_image_payload, build_gemini_image_url, build_openai_image_url,
+    build_pipi_task_url, detect_image_mime_and_ext, extract_openai_image_source, extract_task_id,
+    is_pipi_profile, map_aspect_ratio_for_pipi, map_aspect_ratio_to_openai_size,
+    parse_gemini_image_response, resolve_pipi_model_caps,
 };
 pub use importer::{
     ChapterDraft, DEFAULT_CHAPTER_PATTERN, DEFAULT_VOLUME_PATTERN, clean_novel_text,

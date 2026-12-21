@@ -55,6 +55,52 @@ function previewLlmEndpoint(baseUrl: string, apiFormat: LlmApiFormat, model: str
   return base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
 }
 
+function isPipiImageProfile(profile: ImageProfile): boolean {
+  if (profile.preset_id?.toLowerCase() === "pipi_image") return true;
+  if (profile.base_url?.toLowerCase().includes("pipiwangcom")) return true;
+  const m = profile.model?.trim().toLowerCase() ?? "";
+  return [
+    "gpt-image",
+    "grok-image",
+    "grok-image-2k",
+    "grok-image-nsfw",
+    "grok-imagine",
+    "grok-imagine-2k",
+    "grok-imagine-nsfw",
+    "image-1",
+    "image-2",
+    "image-2-2k",
+  ].includes(m);
+}
+
+function previewImageEndpoint(
+  baseUrl: string,
+  apiFormat: ImageApiFormat,
+  model: string,
+  hasRefs: boolean
+): string {
+  const base = baseUrl.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  const afterScheme = base.replace(/^https?:\/\//i, "");
+  const hasPath = afterScheme.includes("/");
+  if (apiFormat === "gemini_image") {
+    if (base.includes(":generateContent")) return base;
+    const cleanModel = (model.trim() || "{model}").replace(/^models\//, "");
+    if (base.endsWith("/models")) return `${base}/${cleanModel}:generateContent`;
+    return hasPath
+      ? `${base}/models/${cleanModel}:generateContent`
+      : `${base}/v1beta/models/${cleanModel}:generateContent`;
+  }
+  if (apiFormat === "openai_images") {
+    const suffix = hasRefs ? "/images/edits" : "/images/generations";
+    if (base.endsWith("/images/generations") || base.endsWith("/images/edits")) {
+      return base.replace(/\/images\/(generations|edits)$/, suffix);
+    }
+    return hasPath ? `${base}${suffix}` : `${base}/v1${suffix}`;
+  }
+  return base;
+}
+
 export function SettingsPage() {
   const {
     config,
@@ -771,14 +817,46 @@ export function SettingsPage() {
           </div>
         )}
 
-        {tab === "image" && (
+        {tab === "image" && (() => {
+          const isPipi = isPipiImageProfile(activeImageProfile);
+          const modelLower = activeImageProfile.model.trim().toLowerCase();
+          const isPipiNsfw =
+            isPipi &&
+            (modelLower === "grok-image-nsfw" ||
+              modelLower === "grok-imagine-nsfw" ||
+              modelLower.endsWith("-nsfw"));
+          const isPipiGrokFlex =
+            isPipi &&
+            !isPipiNsfw &&
+            ["grok-image", "grok-imagine", "image-2", "grok"].includes(modelLower);
+          const isPipi2k =
+            isPipi &&
+            (["grok-image-2k", "grok-imagine-2k", "image-2-2k"].includes(modelLower) ||
+              (isPipiGrokFlex && activeImageProfile.quality?.toLowerCase() === "2k"));
+          const currentPreset = bootstrap?.image_presets?.find(
+            (p) => p.id === activeImageProfile.preset_id
+          );
+          const genEndpoint = previewImageEndpoint(
+            activeImageProfile.base_url,
+            activeImageProfile.api_format || "gemini_image",
+            activeImageProfile.model,
+            false
+          );
+          const editEndpoint = previewImageEndpoint(
+            activeImageProfile.base_url,
+            activeImageProfile.api_format || "gemini_image",
+            activeImageProfile.model,
+            true
+          );
+
+          return (
           <div className="max-w-2xl space-y-5">
             <div>
               <h2 className="text-base font-semibold">
                 生图模型服务商（支持多参考图保持角色与场景一致）
               </h2>
               <p className="mt-1 text-xs text-[var(--nv-text-muted)]">
-                首批原生支持 Google Gemini 多模态生图（generateContent 传多张角色/场景参考图）与 OpenAI Images 兼容接口（/images/edits 多图参考），并预留国内豆包 Seedream / 通义万相协议扩展。
+                原生支持 Google Gemini 多模态生图、皮皮智绘（GPT-Image / Grok-Image，含 502/504 任务轮询防重扣与参考图上限适配）以及 OpenAI Images 兼容接口，并预留国内豆包 Seedream / 通义万相协议扩展。
               </p>
             </div>
 
@@ -801,6 +879,11 @@ export function SettingsPage() {
                       api_format: found.api_format,
                       base_url: found.base_url,
                       model: found.default_model,
+                      quality: found.id === "pipi_image" ? "" : activeImageProfile.quality,
+                      timeout_sec:
+                        found.id === "pipi_image"
+                          ? Math.max(activeImageProfile.timeout_sec, 300)
+                          : activeImageProfile.timeout_sec,
                     });
                     notify("info", `已套用生图预设「${found.name}」`);
                   }}
@@ -809,7 +892,14 @@ export function SettingsPage() {
                   options={(bootstrap?.image_presets ?? []).map((p) => ({
                     value: p.id,
                     label: p.name,
-                    badge: p.api_format === "gemini_image" ? "Gemini" : p.api_format === "openai_images" ? "OpenAI" : "预留",
+                    badge:
+                      p.id === "pipi_image"
+                        ? "皮皮智绘"
+                        : p.api_format === "gemini_image"
+                          ? "Gemini"
+                          : p.api_format === "openai_images"
+                            ? "OpenAI"
+                            : "预留",
                   }))}
                 />
               </div>
@@ -828,12 +918,12 @@ export function SettingsPage() {
                     {
                       value: "gemini_image",
                       label: "Google Gemini 多模态生图",
-                      description: "原生多参考图 inlineData + aspectRatio（最推荐）",
+                      description: "原生多参考图 inlineData + aspectRatio",
                     },
                     {
                       value: "openai_images",
-                      label: "OpenAI Images 兼容",
-                      description: "无参考图 /images/generations，有参考图 /images/edits",
+                      label: "OpenAI Images 兼容（含皮皮智绘）",
+                      description: "文生图 /images/generations，多参考图 /images/edits",
                     },
                     {
                       value: "doubao_seedream",
@@ -854,7 +944,7 @@ export function SettingsPage() {
                 <input
                   value={activeImageProfile.base_url}
                   onChange={(e) => updateImageProfile({ base_url: e.target.value })}
-                  placeholder="https://generativelanguage.googleapis.com/v1beta"
+                  placeholder="https://api.pipiwangcom.com/v1"
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                 />
               </label>
@@ -864,10 +954,85 @@ export function SettingsPage() {
                 <input
                   value={activeImageProfile.model}
                   onChange={(e) => updateImageProfile({ model: e.target.value })}
-                  placeholder="gemini-2.5-flash-image / gpt-image-1"
+                  placeholder="gpt-image / grok-image / gemini-2.5-flash-image"
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                 />
               </label>
+
+              {currentPreset && currentPreset.models.length > 0 && (
+                <div className="sm:col-span-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-[var(--nv-text-muted)]">快捷切换模型：</span>
+                  {currentPreset.models.map((m) => {
+                    const active = activeImageProfile.model.trim().toLowerCase() === m.toLowerCase();
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => updateImageProfile({ model: m })}
+                        className={`rounded-lg border px-2 py-0.5 font-mono transition ${
+                          active
+                            ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                            : "border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] text-[var(--nv-text-muted)] hover:border-[var(--nv-primary)]/50 hover:text-[var(--nv-text)]"
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {isPipiGrokFlex && (
+                <div className="sm:col-span-2 space-y-1.5 text-xs">
+                  <span className="block font-medium text-[var(--nv-text-muted)]">
+                    Grok 清晰度（resolution）
+                  </span>
+                  <UiSelect
+                    value={activeImageProfile.quality?.toLowerCase() === "2k" ? "2k" : "1k"}
+                    onValueChange={(v) => updateImageProfile({ quality: v })}
+                    className="w-full"
+                    options={[
+                      {
+                        value: "1k",
+                        label: "1K 标准清晰度（默认）",
+                        description: "最多支持 4 张参考图（3 角色定妆照 + 1 上一镜头）",
+                      },
+                      {
+                        value: "2k",
+                        label: "2K 高清（resolution: 2k）",
+                        description: "最多支持 3 张参考图（超出将自动裁切至 3 张）",
+                      },
+                    ]}
+                  />
+                </div>
+              )}
+
+              <div className="sm:col-span-2 rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-3.5 py-2 text-[11px] text-[var(--nv-text-muted)] space-y-1">
+                <div>
+                  实际请求端点：
+                  <code className="ml-1.5 font-mono text-[var(--nv-primary)] break-all">
+                    POST {genEndpoint || "（请先填写 API Base URL）"}
+                  </code>
+                </div>
+                {activeImageProfile.api_format === "openai_images" && !isPipiNsfw && (
+                  <div>
+                    带参考图编辑：
+                    <code className="ml-1.5 font-mono text-[var(--nv-primary)] break-all">
+                      POST {editEndpoint || "（请先填写 API Base URL）"}
+                    </code>
+                    {isPipi && (
+                      <span className="ml-2 text-[var(--nv-text-muted)]">
+                        （最多 {isPipi2k ? 3 : 4} 张参考图；502/504 超时自动查询任务状态防重扣）
+                      </span>
+                    )}
+                  </div>
+                )}
+                {isPipiNsfw && (
+                  <div className="text-amber-600 dark:text-amber-400">
+                    提示：当前为皮皮智绘 NSFW 模型（仅支持 1K 纯文生图），生成分镜时将自动省略参考图并仅使用文字外貌描述，避免触发 400 报错。
+                  </div>
+                )}
+              </div>
 
               <label className="sm:col-span-2 space-y-1.5 text-xs">
                 <span className="font-medium text-[var(--nv-text-muted)]">
@@ -907,11 +1072,11 @@ export function SettingsPage() {
                 <input
                   type="number"
                   min={30}
-                  max={300}
+                  max={1800}
                   value={activeImageProfile.timeout_sec}
                   onChange={(e) =>
                     updateImageProfile({
-                      timeout_sec: Math.max(30, Number(e.target.value) || 120),
+                      timeout_sec: Math.max(30, Math.min(1800, Number(e.target.value) || 120)),
                     })
                   }
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
@@ -928,7 +1093,8 @@ export function SettingsPage() {
             </button>
             {testMsg && <p className="text-xs text-[var(--nv-text-muted)]">{testMsg}</p>}
           </div>
-        )}
+          );
+        })()}
 
         {tab === "fish" && (
           <div className="max-w-2xl space-y-4">

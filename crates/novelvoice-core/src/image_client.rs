@@ -177,6 +177,241 @@ pub fn map_aspect_ratio_to_openai_size(aspect_ratio: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipiModelCaps {
+    pub is_grok: bool,
+    pub is_nsfw: bool,
+    pub resolution: Option<&'static str>,
+    pub max_refs: usize,
+}
+
+/// 判断当前生图配置是否指向「皮皮智绘（api.pipiwangcom.com）」或其专用模型协议。
+pub fn is_pipi_profile(profile: &ImageProfile) -> bool {
+    if profile.preset_id.eq_ignore_ascii_case("pipi_image") {
+        return true;
+    }
+    let base_lower = profile.base_url.to_ascii_lowercase();
+    if base_lower.contains("pipiwangcom") {
+        return true;
+    }
+    let m = profile.model.trim().to_ascii_lowercase();
+    matches!(
+        m.as_str(),
+        "gpt-image"
+            | "grok-image"
+            | "grok-image-2k"
+            | "grok-image-nsfw"
+            | "grok-imagine"
+            | "grok-imagine-2k"
+            | "grok-imagine-nsfw"
+            | "image-1"
+            | "image-2"
+            | "image-2-2k"
+    )
+}
+
+/// 按皮皮智绘官方文档解析各模型（大小写不敏感与旧名别名）的能力与参考图上限。
+pub fn resolve_pipi_model_caps(model: &str, quality: &str) -> PipiModelCaps {
+    let m = model.trim().to_ascii_lowercase();
+    let q = quality.trim().to_ascii_lowercase();
+
+    if m == "grok-image-nsfw" || m == "grok-imagine-nsfw" || m.ends_with("-nsfw") {
+        return PipiModelCaps {
+            is_grok: true,
+            is_nsfw: true,
+            resolution: None,
+            max_refs: 0,
+        };
+    }
+
+    if m == "grok-image-2k" || m == "grok-imagine-2k" || m == "image-2-2k" {
+        return PipiModelCaps {
+            is_grok: true,
+            is_nsfw: false,
+            resolution: Some("2k"),
+            max_refs: 3,
+        };
+    }
+
+    if m == "grok-image"
+        || m == "grok-imagine"
+        || m == "image-2"
+        || m == "grok"
+        || m.starts_with("grok-")
+    {
+        if q == "2k" {
+            return PipiModelCaps {
+                is_grok: true,
+                is_nsfw: false,
+                resolution: Some("2k"),
+                max_refs: 3,
+            };
+        }
+        return PipiModelCaps {
+            is_grok: true,
+            is_nsfw: false,
+            resolution: Some("1k"),
+            max_refs: 4,
+        };
+    }
+
+    // gpt-image / image-1 / gpt-image-1 / gpt 等默认能力：1K、最多 4 张参考图
+    PipiModelCaps {
+        is_grok: false,
+        is_nsfw: false,
+        resolution: None,
+        max_refs: 4,
+    }
+}
+
+/// 皮皮智绘支持 1024x1024 / 1024x1536 / 1536x1024 或直接比例写法（如 3:4、16:9）。
+pub fn map_aspect_ratio_for_pipi(aspect_ratio: &str) -> String {
+    let trimmed = aspect_ratio.trim();
+    if trimmed.is_empty() || trimmed == "1:1" {
+        return "1024x1024".to_string();
+    }
+    // 支持 W:H 比例写法（如 16:9 / 9:16 / 4:3 / 3:4）
+    if let Some((w, h)) = trimmed.split_once(':') {
+        if !w.is_empty()
+            && !h.is_empty()
+            && w.chars().all(|c| c.is_ascii_digit())
+            && h.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{w}:{h}");
+        }
+    }
+    // 支持 WxH 像素写法
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((w, h)) = lower.split_once('x') {
+        if !w.is_empty()
+            && !h.is_empty()
+            && w.chars().all(|c| c.is_ascii_digit())
+            && h.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{w}x{h}");
+        }
+    }
+    map_aspect_ratio_to_openai_size(trimmed).to_string()
+}
+
+/// 构造皮皮智绘异步任务查询地址：GET {root}/api/v1/tasks/{task_id}
+pub fn build_pipi_task_url(base_url: &str, task_id: &str) -> String {
+    let mut base = base_url.trim().trim_end_matches('/');
+    for suffix in ["/images/generations", "/images/edits", "/api/v1", "/v1"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/');
+        }
+    }
+    format!("{base}/api/v1/tasks/{}", task_id.trim())
+}
+
+fn value_as_id_string(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    } else if let Some(n) = v.as_i64() {
+        return Some(n.to_string());
+    } else if let Some(n) = v.as_u64() {
+        return Some(n.to_string());
+    }
+    None
+}
+
+/// 从接口正常响应或 502/504 超时响应 JSON 中提取 task_id。
+pub fn extract_task_id(parsed: &Value) -> Option<String> {
+    for ptr in [
+        "/task_id",
+        "/detail/task_id",
+        "/error/task_id",
+        "/data/task_id",
+    ] {
+        if let Some(v) = parsed.pointer(ptr) {
+            if let Some(id) = value_as_id_string(v) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenAiImageSource {
+    B64(String),
+    Url(String),
+}
+
+/// 兼容 OpenAI 直出响应与皮皮智绘任务轮询响应中的图片字段（b64_json / url）。
+pub fn extract_openai_image_source(parsed: &Value) -> Option<OpenAiImageSource> {
+    for ptr in [
+        "/data/0/b64_json",
+        "/result/data/0/b64_json",
+        "/images/0/b64_json",
+        "/output/0/b64_json",
+        "/b64_json",
+    ] {
+        if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(OpenAiImageSource::B64(s.trim().to_string()));
+            }
+        }
+    }
+    for ptr in [
+        "/data/0/url",
+        "/result/data/0/url",
+        "/result/images/0/url",
+        "/result/images/0",
+        "/images/0/url",
+        "/images/0",
+        "/output/0/url",
+        "/output/0",
+        "/result/url",
+        "/result/image_url",
+        "/image_url",
+        "/url",
+    ] {
+        if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str) {
+            let t = s.trim();
+            if t.starts_with("http://") || t.starts_with("https://") {
+                return Some(OpenAiImageSource::Url(t.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn is_likely_image_bytes(bytes: &[u8], content_type: Option<&str>) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (&bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || &bytes[4..8] == b"ftyp"
+    {
+        return true;
+    }
+    if let Some(ct) = content_type {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("image/") && !bytes.starts_with(b"<") && !bytes.starts_with(b"{") {
+            return true;
+        }
+    }
+    false
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
 fn format_ref_caption(idx: usize, label: &str) -> String {
     if let Some(name) = label.strip_prefix("character:") {
         format!(
@@ -367,11 +602,19 @@ fn classify_http_error(status: u16, body: &str) -> ImageError {
         || lower.contains("content_policy")
         || lower.contains("moderation")
         || lower.contains("prohibited")
-        || lower.contains("blocked")
+        || (status != 403 && lower.contains("blocked"))
     {
         return ImageError::new(
             format!("触发内容安全拦截（HTTP {status}）：{preview}"),
             ImageErrorKind::SafetyBlocked,
+            Some(status),
+            false,
+        );
+    }
+    if status == 403 {
+        return ImageError::new(
+            format!("生图 API 权限不足或密钥未激活（403）：{preview}"),
+            ImageErrorKind::Auth,
             Some(status),
             false,
         );
@@ -500,7 +743,36 @@ impl ImageClient {
             ));
         }
 
-        let loaded_refs = Self::load_reference_images(&req.reference_images)?;
+        let mut loaded_refs = Self::load_reference_images(&req.reference_images)?;
+        let pipi_mode = self.profile.api_format == ImageApiFormat::OpenaiImages
+            && is_pipi_profile(&self.profile);
+        let pipi_caps = if pipi_mode {
+            Some(resolve_pipi_model_caps(
+                &self.profile.model,
+                &self.profile.quality,
+            ))
+        } else {
+            None
+        };
+        let mut ref_adjust_note: Option<String> = None;
+        if let Some(caps) = &pipi_caps {
+            if caps.max_refs == 0 && !loaded_refs.is_empty() {
+                let dropped = loaded_refs.len();
+                loaded_refs.clear();
+                ref_adjust_note = Some(format!(
+                    "NSFW 纯文生图模式已自动省略 {} 张参考图",
+                    dropped
+                ));
+            } else if loaded_refs.len() > caps.max_refs {
+                let before = loaded_refs.len();
+                loaded_refs.truncate(caps.max_refs);
+                ref_adjust_note = Some(format!(
+                    "已按模型上限将参考图从 {} 张裁切为 {} 张",
+                    before, caps.max_refs
+                ));
+            }
+        }
+
         let url = match self.profile.api_format {
             ImageApiFormat::GeminiImage => {
                 build_gemini_image_url(&self.profile.base_url, &self.profile.model)
@@ -516,6 +788,10 @@ impl ImageClient {
         let mut last_err: Option<ImageError> = None;
 
         for attempt in 1..=max_attempts {
+            let send_msg = match &ref_adjust_note {
+                Some(note) => format!("生成画面（参考图 {} 张 · {}）", loaded_refs.len(), note),
+                None => format!("生成画面（参考图 {} 张）", loaded_refs.len()),
+            };
             self.emit(ImageRequestEvent {
                 queue_id: req.meta.queue_id.clone(),
                 request_id: request_id.clone(),
@@ -537,13 +813,24 @@ impl ImageClient {
                 shot_id: req.meta.shot_id.clone(),
                 character_id: req.meta.character_id.clone(),
                 ref_count: loaded_refs.len(),
-                message: format!("生成画面（参考图 {} 张）", loaded_refs.len()),
+                message: send_msg,
             });
 
             let t0 = Instant::now();
             let res = match self.profile.api_format {
                 ImageApiFormat::GeminiImage => self.send_gemini(&url, req, &loaded_refs).await,
-                ImageApiFormat::OpenaiImages => self.send_openai(&url, req, &loaded_refs).await,
+                ImageApiFormat::OpenaiImages => {
+                    self.send_openai(
+                        &url,
+                        req,
+                        &loaded_refs,
+                        pipi_caps.as_ref(),
+                        &request_id,
+                        attempt,
+                        max_attempts,
+                    )
+                    .await
+                }
                 _ => unreachable!(),
             };
             let latency_ms = t0.elapsed().as_millis() as u64;
@@ -655,13 +942,23 @@ impl ImageClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_openai(
         &self,
         url: &str,
         req: &ImageGenRequest,
         loaded_refs: &[(String, String, Vec<u8>)],
+        pipi_caps: Option<&PipiModelCaps>,
+        request_id: &str,
+        attempt: u32,
+        max_attempts: u32,
     ) -> Result<ImageGenResponse, ImageError> {
-        let size = map_aspect_ratio_to_openai_size(&req.aspect_ratio);
+        let size = if pipi_caps.is_some() {
+            map_aspect_ratio_for_pipi(&req.aspect_ratio)
+        } else {
+            map_aspect_ratio_to_openai_size(&req.aspect_ratio).to_string()
+        };
+
         let mut full_prompt = String::new();
         if !loaded_refs.is_empty() {
             for (idx, (label, _, _)) in loaded_refs.iter().enumerate() {
@@ -674,6 +971,10 @@ impl ImageClient {
         if !req.negative_prompt.trim().is_empty() {
             full_prompt.push_str("\n\nAvoid: ");
             full_prompt.push_str(req.negative_prompt.trim());
+        }
+        if pipi_caps.is_some() {
+            // 皮皮智绘接口限制 prompt 1–4000 字符
+            full_prompt = truncate_chars(&full_prompt, 4000);
         }
 
         let mut rb = self.client.post(url);
@@ -688,15 +989,23 @@ impl ImageClient {
             let mut body = json!({
                 "model": self.profile.model,
                 "prompt": full_prompt,
+                "n": 1,
                 "size": size,
             });
-            if !self.profile.quality.trim().is_empty() {
-                body["quality"] = json!(self.profile.quality.trim());
-            }
-            if !self.profile.output_format.trim().is_empty()
-                && !self.profile.model.starts_with("dall-e")
-            {
-                body["output_format"] = json!(self.profile.output_format.trim());
+            if let Some(caps) = pipi_caps {
+                body["response_format"] = json!("url");
+                if let Some(res_str) = caps.resolution {
+                    body["resolution"] = json!(res_str);
+                }
+            } else {
+                if !self.profile.quality.trim().is_empty() {
+                    body["quality"] = json!(self.profile.quality.trim());
+                }
+                if !self.profile.output_format.trim().is_empty()
+                    && !self.profile.model.starts_with("dall-e")
+                {
+                    body["output_format"] = json!(self.profile.output_format.trim());
+                }
             }
             rb.header("Content-Type", "application/json")
                 .json(&body)
@@ -706,8 +1015,14 @@ impl ImageClient {
             let mut form = reqwest::multipart::Form::new()
                 .text("model", self.profile.model.clone())
                 .text("prompt", full_prompt)
-                .text("size", size.to_string());
-            if !self.profile.quality.trim().is_empty() {
+                .text("n", "1")
+                .text("size", size);
+            if let Some(caps) = pipi_caps {
+                form = form.text("response_format", "url");
+                if let Some(res_str) = caps.resolution {
+                    form = form.text("resolution", res_str.to_string());
+                }
+            } else if !self.profile.quality.trim().is_empty() {
                 form = form.text("quality", self.profile.quality.trim().to_string());
             }
             for (idx, (_, mime, bytes)) in loaded_refs.iter().enumerate() {
@@ -738,7 +1053,7 @@ impl ImageClient {
         }
         .map_err(|e| {
             ImageError::new(
-                format!("连接 OpenAI 生图服务失败：{e}"),
+                format!("连接 OpenAI 兼容生图服务失败：{e}"),
                 ImageErrorKind::Network,
                 None,
                 true,
@@ -747,58 +1062,84 @@ impl ImageClient {
 
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
+
+        // 皮皮智绘 502 / 504 上游超时若返回 task_id，优先轮询 /api/v1/tasks/{task_id} 避免重复扣费
+        if matches!(status, 502 | 504) {
+            if let Ok(err_json) = serde_json::from_str::<Value>(&body) {
+                if let Some(task_id) = extract_task_id(&err_json) {
+                    return self
+                        .poll_pipi_task(
+                            &task_id,
+                            req,
+                            loaded_refs.len(),
+                            request_id,
+                            attempt,
+                            max_attempts,
+                        )
+                        .await;
+                }
+            }
+        }
+
         if status >= 400 {
             return Err(classify_http_error(status, &body));
         }
         let parsed: Value = serde_json::from_str(&body).map_err(|e| {
             ImageError::new(
-                format!("OpenAI 生图响应非合法 JSON：{e}"),
+                format!("生图响应非合法 JSON：{e}"),
                 ImageErrorKind::Protocol,
-                Some(200),
+                Some(status),
                 false,
             )
         })?;
+
+        // 兼容部分异步返回（200/202 仅返回 task_id 而尚无图片数据）
+        if extract_openai_image_source(&parsed).is_none() {
+            if let Some(task_id) = extract_task_id(&parsed) {
+                return self
+                    .poll_pipi_task(
+                        &task_id,
+                        req,
+                        loaded_refs.len(),
+                        request_id,
+                        attempt,
+                        max_attempts,
+                    )
+                    .await;
+            }
+        }
+
+        self.finalize_openai_image_response(&parsed).await
+    }
+
+    async fn finalize_openai_image_response(
+        &self,
+        parsed: &Value,
+    ) -> Result<ImageGenResponse, ImageError> {
         let revised = parsed
             .pointer("/data/0/revised_prompt")
+            .or_else(|| parsed.pointer("/result/data/0/revised_prompt"))
             .and_then(Value::as_str)
             .map(String::from);
 
-        let bytes = if let Some(b64) = parsed.pointer("/data/0/b64_json").and_then(Value::as_str) {
-            BASE64_STD.decode(b64.trim()).map_err(|e| {
+        let bytes = match extract_openai_image_source(parsed) {
+            Some(OpenAiImageSource::B64(b64)) => BASE64_STD.decode(b64).map_err(|e| {
                 ImageError::new(
-                    format!("OpenAI 返回 b64_json 解码失败：{e}"),
+                    format!("生图返回 b64_json 解码失败：{e}"),
                     ImageErrorKind::Protocol,
                     Some(200),
                     false,
                 )
-            })?
-        } else if let Some(img_url) = parsed.pointer("/data/0/url").and_then(Value::as_str) {
-            let dl = self.client.get(img_url).send().await.map_err(|e| {
-                ImageError::new(
-                    format!("下载 OpenAI 生图结果 URL 失败：{e}"),
-                    ImageErrorKind::Network,
-                    None,
-                    true,
-                )
-            })?;
-            dl.bytes()
-                .await
-                .map_err(|e| {
-                    ImageError::new(
-                        format!("读取下载图片字节失败：{e}"),
-                        ImageErrorKind::Network,
-                        None,
-                        true,
-                    )
-                })?
-                .to_vec()
-        } else {
-            return Err(ImageError::new(
-                "OpenAI 生图响应中缺少 data[0].b64_json 或 url",
-                ImageErrorKind::Protocol,
-                Some(200),
-                false,
-            ));
+            })?,
+            Some(OpenAiImageSource::Url(img_url)) => self.download_image_url(&img_url).await?,
+            None => {
+                return Err(ImageError::new(
+                    "生图响应中缺少 data[0].b64_json 或图片 url",
+                    ImageErrorKind::Protocol,
+                    Some(200),
+                    false,
+                ));
+            }
         };
 
         let (mime, ext) = detect_image_mime_and_ext(&bytes);
@@ -810,6 +1151,158 @@ impl ImageClient {
             latency_ms: 0,
             revised_prompt: revised,
         })
+    }
+
+    async fn download_image_url(&self, img_url: &str) -> Result<Vec<u8>, ImageError> {
+        let dl = self.client.get(img_url).send().await.map_err(|e| {
+            ImageError::new(
+                format!("下载生图结果 URL 失败（{img_url}）：{e}"),
+                ImageErrorKind::Network,
+                None,
+                true,
+            )
+        })?;
+        let dl_status = dl.status().as_u16();
+        let content_type = dl
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let raw = dl
+            .bytes()
+            .await
+            .map_err(|e| {
+                ImageError::new(
+                    format!("读取下载图片字节失败：{e}"),
+                    ImageErrorKind::Network,
+                    Some(dl_status),
+                    true,
+                )
+            })?
+            .to_vec();
+
+        if dl_status >= 400 {
+            let preview: String = String::from_utf8_lossy(&raw).chars().take(180).collect();
+            return Err(ImageError::new(
+                format!("下载生图结果失败（HTTP {dl_status}）：{preview}"),
+                ImageErrorKind::Network,
+                Some(dl_status),
+                dl_status >= 500 || dl_status == 429 || dl_status == 408,
+            ));
+        }
+
+        if !is_likely_image_bytes(&raw, content_type.as_deref()) {
+            let preview: String = String::from_utf8_lossy(&raw).chars().take(160).collect();
+            return Err(ImageError::new(
+                format!("图片分发地址返回非图片内容：{preview}"),
+                ImageErrorKind::Protocol,
+                Some(dl_status),
+                false,
+            ));
+        }
+
+        Ok(raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn poll_pipi_task(
+        &self,
+        task_id: &str,
+        req: &ImageGenRequest,
+        ref_count: usize,
+        request_id: &str,
+        attempt: u32,
+        max_attempts: u32,
+    ) -> Result<ImageGenResponse, ImageError> {
+        let task_url = build_pipi_task_url(&self.profile.base_url, task_id);
+        let max_polls = 24u32;
+
+        self.emit(ImageRequestEvent {
+            queue_id: req.meta.queue_id.clone(),
+            request_id: request_id.to_string(),
+            step_label: req.meta.step_label.clone(),
+            status: "retrying".to_string(),
+            model: self.profile.model.clone(),
+            url: task_url.clone(),
+            attempt,
+            max_attempts,
+            uses_proxy: self.resolved_proxy.uses_proxy,
+            proxy_url: self.resolved_proxy.display_proxy(),
+            latency_ms: 0,
+            http_status: Some(504),
+            chapter_id: req.meta.chapter_id.clone(),
+            shot_id: req.meta.shot_id.clone(),
+            character_id: req.meta.character_id.clone(),
+            ref_count,
+            message: format!("上游超时，正在轮询任务 #{task_id} 结果避免重复扣费..."),
+        });
+
+        for poll_idx in 0..max_polls {
+            if poll_idx > 0 {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            let mut rb = self.client.get(&task_url);
+            if !self.api_key.is_empty() {
+                rb = rb.header("Authorization", format!("Bearer {}", self.api_key));
+            }
+            for (k, v) in &self.profile.extra_headers {
+                rb = rb.header(k, v);
+            }
+            let resp = match rb.send().await {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let st = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if st == 401 || st == 403 {
+                return Err(classify_http_error(st, &text));
+            }
+            if st >= 500 || st == 429 {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if extract_openai_image_source(&parsed).is_some() {
+                return self.finalize_openai_image_response(&parsed).await;
+            }
+            let task_status = parsed
+                .get("status")
+                .or_else(|| parsed.pointer("/task/status"))
+                .or_else(|| parsed.pointer("/data/status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(
+                task_status.as_str(),
+                "failed" | "error" | "cancelled" | "canceled" | "rejected"
+            ) {
+                let err_msg = parsed
+                    .get("error")
+                    .or_else(|| parsed.get("message"))
+                    .or_else(|| parsed.get("detail"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&text);
+                let preview: String = err_msg.chars().take(200).collect();
+                return Err(ImageError::new(
+                    format!("生图任务 #{task_id} 执行失败（{task_status}）：{preview}"),
+                    ImageErrorKind::Protocol,
+                    Some(st),
+                    false,
+                ));
+            }
+        }
+
+        // 不设 retryable=true，防止外层重发 POST 导致重复扣费
+        Err(ImageError::new(
+            format!(
+                "生图任务 #{task_id} 轮询超时，已停止自动重发以免重复扣费；请稍后在控制台核对任务状态或手动重试"
+            ),
+            ImageErrorKind::Network,
+            Some(504),
+            false,
+        ))
     }
 
     /// 轻量连通性测试：生成一张极简测试小图验证 Key、模型与代理通道。
@@ -905,5 +1398,83 @@ mod tests {
         let err = parse_gemini_image_response(&blocked_body, "fb").unwrap_err();
         assert_eq!(err.kind, ImageErrorKind::SafetyBlocked);
         assert!(!err.retryable);
+    }
+
+    #[test]
+    fn resolves_pipi_endpoints_model_caps_and_task_recovery_helpers() {
+        assert_eq!(
+            build_openai_image_url("https://api.pipiwangcom.com", false),
+            "https://api.pipiwangcom.com/v1/images/generations"
+        );
+        assert_eq!(
+            build_openai_image_url("https://api.pipiwangcom.com/v1", true),
+            "https://api.pipiwangcom.com/v1/images/edits"
+        );
+        assert_eq!(
+            build_pipi_task_url("https://api.pipiwangcom.com/v1", "12345"),
+            "https://api.pipiwangcom.com/api/v1/tasks/12345"
+        );
+        assert_eq!(
+            build_pipi_task_url("https://api.pipiwangcom.com", "12345"),
+            "https://api.pipiwangcom.com/api/v1/tasks/12345"
+        );
+        assert_eq!(
+            build_pipi_task_url("https://api.pipiwangcom.com/api/v1/images/edits", "987"),
+            "https://api.pipiwangcom.com/api/v1/tasks/987"
+        );
+
+        // 比例与尺寸映射
+        assert_eq!(map_aspect_ratio_for_pipi("1:1"), "1024x1024");
+        assert_eq!(map_aspect_ratio_for_pipi("16:9"), "16:9");
+        assert_eq!(map_aspect_ratio_for_pipi("3:4"), "3:4");
+        assert_eq!(map_aspect_ratio_for_pipi("1536x1024"), "1536x1024");
+
+        // 模型能力与别名（大小写不敏感）
+        let gpt = resolve_pipi_model_caps("GPT-Image", "2k");
+        assert!(!gpt.is_grok && !gpt.is_nsfw && gpt.resolution.is_none() && gpt.max_refs == 4);
+
+        let grok1k = resolve_pipi_model_caps("grok-image", "");
+        assert!(grok1k.is_grok && !grok1k.is_nsfw && grok1k.resolution == Some("1k") && grok1k.max_refs == 4);
+
+        let grok2k_q = resolve_pipi_model_caps("image-2", "2K");
+        assert!(grok2k_q.is_grok && grok2k_q.resolution == Some("2k") && grok2k_q.max_refs == 3);
+
+        let grok2k = resolve_pipi_model_caps("grok-image-2k", "");
+        assert!(grok2k.is_grok && grok2k.resolution == Some("2k") && grok2k.max_refs == 3);
+
+        let nsfw = resolve_pipi_model_caps("Grok-Image-NSFW", "2k");
+        assert!(nsfw.is_grok && nsfw.is_nsfw && nsfw.resolution.is_none() && nsfw.max_refs == 0);
+
+        // Profile 检测
+        let mut prof = ImageProfile::default();
+        prof.api_format = ImageApiFormat::OpenaiImages;
+        prof.preset_id = "openai_images".into();
+        prof.base_url = "https://api.openai.com/v1".into();
+        prof.model = "gpt-image-1".into();
+        assert!(!is_pipi_profile(&prof));
+
+        prof.base_url = "https://api.pipiwangcom.com/v1".into();
+        assert!(is_pipi_profile(&prof));
+
+        // 响应与 task_id 提取
+        let pipi_resp = json!({
+            "created": 1792886400,
+            "data": [{ "url": "https://img.pipiwangcom.com/media/gen/20261212/example.png" }],
+            "task_id": 12345,
+            "requested_count": 1,
+            "delivered_count": 1
+        });
+        assert_eq!(extract_task_id(&pipi_resp).as_deref(), Some("12345"));
+        assert_eq!(
+            extract_openai_image_source(&pipi_resp),
+            Some(OpenAiImageSource::Url(
+                "https://img.pipiwangcom.com/media/gen/20261212/example.png".into()
+            ))
+        );
+
+        // 403 鉴权错误归类
+        let e403 = classify_http_error(403, r#"{"detail":"account not bound"}"#);
+        assert_eq!(e403.kind, ImageErrorKind::Auth);
+        assert!(!e403.retryable);
     }
 }
