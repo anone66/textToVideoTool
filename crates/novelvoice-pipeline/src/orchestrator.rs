@@ -9,8 +9,8 @@ use novelvoice_core::{
     segment_chapter,
 };
 use novelvoice_domain::{
-    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline, ShotGranularity,
-    WorkflowMode, utc_now_iso,
+    AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline, WorkflowMode,
+    utc_now_iso,
 };
 use novelvoice_infra::ResourceCatalog;
 use novelvoice_storage::{ClipCache, ImageCache, ProjectRepository};
@@ -642,14 +642,11 @@ impl PipelineOrchestrator {
                     return mark_cancelled();
                 }
 
-                // ---------- 阶段 1：切分 & LLM 批注（若开启按需出图则同步产出关键帧触发点） ----------
+                // ---------- 阶段 1：切分 & LLM 批注（专注 100% 精准配音标注；全文分镜规划统一在阶段 4 全局执行） ----------
                 let mut segments = orch.repo.list_segments(&ch.id).unwrap_or_default();
                 let needs_annot = force_reannotate
                     || segments.is_empty()
                     || matches!(ch.status, ChapterStatus::Raw | ChapterStatus::Failed);
-                let enable_on_demand_visual = book_c.enable_visual_pipeline
-                    && book_c.shot_granularity == ShotGranularity::OnDemand;
-                let mut stage1_ran_on_demand_visual = false;
 
                 if needs_annot {
                     let Some(llm) = orch.llm_client.clone() else {
@@ -717,7 +714,7 @@ impl PipelineOrchestrator {
                             "",
                             "",
                             true,
-                            enable_on_demand_visual,
+                            false,
                             llm_s,
                             Some(Arc::clone(&gate)),
                             Some(Arc::new(move |done, total, p_tok, c_tok, out_tok| {
@@ -751,14 +748,6 @@ impl PipelineOrchestrator {
                                 let _ = orch.repo.upsert_character(nc, false);
                             }
                             let _ = orch.repo.replace_chapter_segments(&ch.id, &res.segments);
-                            if enable_on_demand_visual {
-                                stage1_ran_on_demand_visual = true;
-                                if !res.visual_shots.is_empty() {
-                                    let _ = orch
-                                        .repo
-                                        .replace_chapter_shots(&ch.id, &res.visual_shots);
-                                }
-                            }
                             let _ = orch.repo.update_chapter_status(
                                 &ch.id,
                                 ChapterStatus::Annotated,
@@ -1118,15 +1107,14 @@ impl PipelineOrchestrator {
                                         orch.repo.list_chapter_shots(&ch.id).unwrap_or_default();
                                     let mut plan_err_msg: Option<String> = None;
 
-                                    // 若阶段 1 已按需产出分镜触发点，直接使用（零额外全章 LLM 规划）；
-                                    // 否则（如旧已标注章节或智能/按段/逐句模式）再调用分镜导演规划
-                                    if shots.is_empty() && !stage1_ran_on_demand_visual {
+                                    // 统一调用全文分镜导演（整章一次 LLM 统筹规划，保证看到全章内容且至少产出 1 个高细节分镜）
+                                    if shots.is_empty() {
                                         if let Some(llm) = orch.llm_client.clone() {
                                             update_track(&|t| {
                                                 t.stage = "visual_planning".to_string();
                                                 t.export_status = "done".to_string();
                                                 t.visual_status = "running".to_string();
-                                                t.detail = "正在规划上下文分镜...".to_string();
+                                                t.detail = "正在通读全章规划高细节分镜...".to_string();
                                             });
                                             let chars_all =
                                                 orch.repo.list_characters().unwrap_or_default();

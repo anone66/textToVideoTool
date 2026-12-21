@@ -24,7 +24,13 @@ import { UiSelect, UiSwitch } from "@/components/ui";
 import { api, pickSaveFile, toAssetUrl } from "@/lib/tauri";
 import { exportChapterToMp4 } from "@/lib/videoExporter";
 import { useAppStore } from "@/store/useAppStore";
-import type { Chapter, ChapterTimeline, Segment, StoryboardShot } from "@/types/models";
+import type {
+  Chapter,
+  ChapterTimeline,
+  Segment,
+  ShotGranularity,
+  StoryboardShot,
+} from "@/types/models";
 
 function formatMs(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -367,6 +373,17 @@ export function ReviewPage() {
     }
   };
 
+  const handleChangeGranularity = async (nextGran: ShotGranularity) => {
+    if (!activeProject) return;
+    try {
+      await api.updateBook({ ...activeProject.book, shot_granularity: nextGran });
+      await refreshActiveProject();
+      notify("info", "已切换分镜策略，点击「重新规划分镜」即可按新策略重排本章分镜");
+    } catch (err) {
+      notify("error", `保存分镜策略失败：${String(err)}`);
+    }
+  };
+
   const handleMarkReviewed = async () => {
     if (!reviewChapterId) return;
     try {
@@ -507,6 +524,34 @@ export function ReviewPage() {
           </button>
           {viewMode === "storyboard" && (
             <>
+              <UiSelect
+                size="xs"
+                className="w-44"
+                value={activeProject.book.shot_granularity || "on_demand"}
+                onValueChange={(v) => void handleChangeGranularity(v as ShotGranularity)}
+                options={[
+                  {
+                    value: "on_demand",
+                    label: "全文按需分镜（推荐）",
+                    description: "通读全章统筹换景与名场面，每章至少 1 镜（通常 3~10 镜）",
+                  },
+                  {
+                    value: "smart",
+                    label: "紧凑动态漫分镜",
+                    description: "约每 6~15 秒或动作推进切一镜，节奏更密",
+                  },
+                  {
+                    value: "paragraph",
+                    label: "按自然段一图",
+                    description: "每个自然段生成一张画面",
+                  },
+                  {
+                    value: "segment",
+                    label: "严格每句一图",
+                    description: "每条台词/旁白单独出图",
+                  },
+                ]}
+              />
               <button
                 onClick={() => handlePlanStoryboard(shots.length > 0)}
                 disabled={visualBusy || segments.length === 0}

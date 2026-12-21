@@ -465,7 +465,7 @@ export function ChaptersPage() {
               </div>
             </div>
             <span className="text-[11px] text-[var(--nv-text-muted)]">
-              推荐「LLM 按需触发」：在批注文本的同一次 LLM 请求中自主判断环境大变/名场面才出图（零额外全章 Token）
+              推荐「全文按需分镜」：通读全章后统筹规划 3~10 个高细节核心镜头（每章至少 1 镜，全面覆盖全章内容）
             </span>
           </div>
 
@@ -521,13 +521,13 @@ export function ChaptersPage() {
                 options={[
                   {
                     value: "on_demand",
-                    label: "LLM 按需触发（推荐）",
-                    description: "仅环境大变、重要人物登场或名场面时出图",
+                    label: "全文按需分镜（推荐）",
+                    description: "通读全章统筹换景与名场面，每章至少 1 镜（通常 3~10 镜）",
                   },
                   {
                     value: "smart",
-                    label: "智能密集分镜",
-                    description: "按节奏约每 6~15 秒合并一镜",
+                    label: "紧凑动态漫分镜",
+                    description: "约每 6~15 秒或动作推进切一镜，节奏更密",
                   },
                   {
                     value: "paragraph",

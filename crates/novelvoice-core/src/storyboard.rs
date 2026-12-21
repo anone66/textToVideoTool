@@ -118,16 +118,16 @@ pub fn build_character_sheet_prompt(
 fn granularity_rule_text(granularity: ShotGranularity) -> &'static str {
     match granularity {
         ShotGranularity::OnDemand => {
-            "【按需关键帧模式（推荐）】严格克制出图数量！只有在发生明显环境/地点/时间天气切换、重要人物首次登场或明显换装、或者出现极具画面感的关键动作/情绪高潮名场面时，才切出新镜头；同一场景下的连续日常对话、心理铺垫必须合并归属到同一个大镜头中（整章通常仅产 2~6 张高价值过程图，本批若全程延续同一场景且无重大视觉变化，请全部合并为 1 个镜头）。"
+            "【全文按需核心分镜（默认推荐）】先通读全章完整剧情，统筹识别全章前、中、后段所有重要的环境/地点/时间天气切换、重要人物登场或换装、以及核心动作与情绪高潮名场面。普通章节通常应规划 3~10 个覆盖全章脉络、细节极其饱满的代表性镜头（严禁只画开头几句而忽略后半章内容！）；较短或单一场景章节也至少必须输出 1 个全面呈现主场景与核心人物的镜头。同一场景下的平稳连续对话可合并入同一镜头。"
         }
         ShotGranularity::Smart => {
-            "【智能密集分镜模式】按场景切换、动作推进、对话焦点变化与时长节奏合理合并相邻片段：通常每 2~5 条连续片段或约 6~15 秒合并为 1 个镜头；遇重要动作/情绪转折/换景可单句成镜，禁止过度细碎。"
+            "【紧凑动态漫分镜】节奏更紧凑丰富：通读全章后，每 2~5 句或约 6~15 秒（以及每次明显动作推进、对话焦点人物切换、近景特写、场景切换处）安排一个新镜头，细腻呈现连续剧情节奏。"
         }
         ShotGranularity::Paragraph => {
-            "【按段落一图模式】输入片段已标注 `para_key`，请严格将同一 `para_key` 下的所有连续片段合并为恰好 1 个镜头，不同 `para_key` 拆为不同镜头。"
+            "【按自然段一图模式】输入已标出每句所属自然段 `p1/p2/...`，请严格在每个新自然段的首句 `start_index` 切出新镜头（每个自然段恰好 1 个镜头）。"
         }
         ShotGranularity::Segment => {
-            "【严格每句一图模式】必须为输入【待规划片段】中的每一条片段单独输出 1 个镜头（每个 shot 的 `segment_ids` 长度严格为 1），同时严格维护同场景 `scene_id` 与 `use_prev_scene_ref` 以保持连续性。"
+            "【严格每句一图模式】请为输入中的每一条片段（`start_index: 1, 2, ..., N`）各输出 1 个独立镜头，同时严格维护同场景 `scene_id` 与 `use_prev_scene_ref` 以保持连贯。"
         }
     }
 }
@@ -328,7 +328,30 @@ fn align_shots_locally(
     }
 }
 
-/// 将 LLM 返回的单批分镜 JSON 严格校验与修复：确保 100% 覆盖 `batch_segs`、顺序一致、无非法角色 ID。
+fn parse_start_index(item: &Value) -> Option<usize> {
+    let v = item.get("start_index").or_else(|| item.get("start_seg_index"))?;
+    if let Some(u) = v.as_u64() {
+        return Some(u as usize);
+    }
+    if let Some(i) = v.as_i64() {
+        if i >= 1 {
+            return Some(i as usize);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(u) = s.trim().trim_start_matches('#').parse::<usize>() {
+            if u >= 1 {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// 将 LLM 返回的单批（或全章）分镜 JSON 严格校验与修复：
+/// - 优先支持新版 `start_index` 锚点模式（1-based 序号自动无缝切分整章，零漏句、零 ID 拷贝开销）；
+/// - 向后兼容旧版 `segment_ids` 数组模式；
+/// - 确保非空批次至少输出 1 个完整覆盖的分镜镜头、顺序一致、无非法角色 ID。
 pub fn validate_and_normalize_batch_shots(
     chapter_id: &str,
     batch_segs: &[Segment],
@@ -353,7 +376,11 @@ pub fn validate_and_normalize_batch_shots(
 
     let parse_chars = |item: &Value| -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(arr) = item.get("character_ids").and_then(Value::as_array) {
+        if let Some(arr) = item
+            .get("character_ids")
+            .or_else(|| item.get("characters"))
+            .and_then(Value::as_array)
+        {
             for v in arr {
                 let Some(raw) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
@@ -376,7 +403,117 @@ pub fn validate_and_normalize_batch_shots(
         out
     };
 
-    if let Some(arr) = raw_json.get("shots").and_then(Value::as_array) {
+    let raw_shots = raw_json.get("shots").and_then(Value::as_array);
+    let uses_anchor_mode = raw_shots.is_some_and(|arr| {
+        arr.iter().any(|it| parse_start_index(it).is_some())
+            && !arr.iter().any(|it| {
+                it.get("segment_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            })
+    });
+
+    if uses_anchor_mode && !batch_segs.is_empty() {
+        let arr = raw_shots.unwrap();
+        let n = batch_segs.len();
+        let mut anchored: Vec<(usize, &Value)> = Vec::new();
+        let mut seen_pos: HashSet<usize> = HashSet::new();
+        for item in arr {
+            let Some(idx1) = parse_start_index(item) else {
+                continue;
+            };
+            let pos = idx1.saturating_sub(1).min(n - 1);
+            if seen_pos.insert(pos) {
+                anchored.push((pos, item));
+            }
+        }
+        anchored.sort_by_key(|(pos, _)| *pos);
+
+        for (i, (pos, item)) in anchored.iter().enumerate() {
+            let start_pos = if i == 0 { 0 } else { *pos };
+            let end_pos = if i + 1 < anchored.len() {
+                anchored[i + 1].0
+            } else {
+                n
+            };
+            if end_pos <= start_pos {
+                continue;
+            }
+            let seg_ids: Vec<String> = batch_segs[start_pos..end_pos]
+                .iter()
+                .map(|s| s.id.clone())
+                .collect();
+            for id in &seg_ids {
+                used.insert(id.clone());
+            }
+
+            let scene_id = item
+                .get("scene_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| cur_scene_id.clone());
+            cur_scene_id = scene_id.clone();
+
+            let location = item
+                .get("location")
+                .and_then(Value::as_str)
+                .unwrap_or(&fallback_scene.location)
+                .trim()
+                .to_string();
+            let time_weather = item
+                .get("time_weather")
+                .and_then(Value::as_str)
+                .unwrap_or(&fallback_scene.time_weather)
+                .trim()
+                .to_string();
+            let shot_type = item
+                .get("shot_type")
+                .and_then(Value::as_str)
+                .unwrap_or("中景")
+                .trim()
+                .to_string();
+            let mut visual_prompt = item
+                .get("visual_prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if visual_prompt.is_empty() {
+                let joined: String = batch_segs[start_pos..end_pos]
+                    .iter()
+                    .take(4)
+                    .map(|s| s.raw_text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                visual_prompt = format!("{location}，{time_weather}，{joined}");
+            }
+            let use_prev = item
+                .get("use_prev_scene_ref")
+                .and_then(Value::as_bool)
+                .unwrap_or(
+                    !normalized.is_empty()
+                        && normalized.last().is_some_and(|p| p.scene_id == scene_id),
+                );
+
+            normalized.push(StoryboardShot {
+                id: String::new(),
+                chapter_id: chapter_id.to_string(),
+                shot_index: 0,
+                scene_id,
+                segment_ids: seg_ids,
+                location,
+                time_weather,
+                shot_type,
+                character_ids: parse_chars(item),
+                visual_prompt,
+                use_prev_scene_ref: use_prev,
+                status: ShotStatus::Pending,
+                ..Default::default()
+            });
+        }
+    } else if let Some(arr) = raw_shots {
         for item in arr {
             let mut seg_ids: Vec<String> = item
                 .get("segment_ids")
@@ -446,7 +583,10 @@ pub fn validate_and_normalize_batch_shots(
             let use_prev = item
                 .get("use_prev_scene_ref")
                 .and_then(Value::as_bool)
-                .unwrap_or(!normalized.is_empty() && normalized.last().is_some_and(|p| p.scene_id == scene_id));
+                .unwrap_or(
+                    !normalized.is_empty()
+                        && normalized.last().is_some_and(|p| p.scene_id == scene_id),
+                );
 
             normalized.push(StoryboardShot {
                 id: String::new(),
@@ -466,44 +606,95 @@ pub fn validate_and_normalize_batch_shots(
         }
     }
 
-    // 补齐任何被 LLM 遗漏的片段，保证 100% 覆盖
+    // 补齐任何被 LLM 遗漏的片段，保证 100% 覆盖；同时保证非空批次至少产出 1 个镜头
     let missing: Vec<&Segment> = batch_segs
         .iter()
         .filter(|s| !used.contains(&s.id))
         .collect();
-    for seg in missing {
-        if granularity == ShotGranularity::Smart {
-            if let Some(last) = normalized.last_mut() {
-                last.segment_ids.push(seg.id.clone());
-                continue;
+    if !missing.is_empty() {
+        if normalized.is_empty()
+            && matches!(
+                granularity,
+                ShotGranularity::OnDemand | ShotGranularity::Smart
+            )
+        {
+            // 保底生成 1 个覆盖整批/整章的综合镜头
+            let mut cids = Vec::new();
+            for seg in &missing {
+                if valid_char_ids.contains(&seg.speaker_id) && !cids.contains(&seg.speaker_id) {
+                    cids.push(seg.speaker_id.clone());
+                    if cids.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            let excerpt: String = missing
+                .iter()
+                .map(|s| s.raw_text.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(260)
+                .collect();
+            normalized.push(StoryboardShot {
+                id: String::new(),
+                chapter_id: chapter_id.to_string(),
+                shot_index: 0,
+                scene_id: cur_scene_id.clone(),
+                segment_ids: missing.iter().map(|s| s.id.clone()).collect(),
+                location: fallback_scene.location.clone(),
+                time_weather: fallback_scene.time_weather.clone(),
+                shot_type: "全景转中景".to_string(),
+                character_ids: cids,
+                visual_prompt: format!(
+                    "{} {} 画面忠实呈现本段核心场景与人物状态：{}",
+                    fallback_scene.location, fallback_scene.time_weather, excerpt
+                )
+                .trim()
+                .to_string(),
+                use_prev_scene_ref: false,
+                status: ShotStatus::Pending,
+                ..Default::default()
+            });
+        } else {
+            for seg in missing {
+                if matches!(
+                    granularity,
+                    ShotGranularity::Smart | ShotGranularity::OnDemand
+                ) {
+                    if let Some(last) = normalized.last_mut() {
+                        last.segment_ids.push(seg.id.clone());
+                        continue;
+                    }
+                }
+                let mut cids = Vec::new();
+                if valid_char_ids.contains(&seg.speaker_id) {
+                    cids.push(seg.speaker_id.clone());
+                }
+                normalized.push(StoryboardShot {
+                    id: String::new(),
+                    chapter_id: chapter_id.to_string(),
+                    shot_index: 0,
+                    scene_id: cur_scene_id.clone(),
+                    segment_ids: vec![seg.id.clone()],
+                    location: fallback_scene.location.clone(),
+                    time_weather: fallback_scene.time_weather.clone(),
+                    shot_type: "中景".to_string(),
+                    character_ids: cids,
+                    visual_prompt: format!(
+                        "{} {} {}",
+                        fallback_scene.location,
+                        fallback_scene.time_weather,
+                        seg.raw_text.trim()
+                    )
+                    .trim()
+                    .to_string(),
+                    use_prev_scene_ref: !normalized.is_empty(),
+                    status: ShotStatus::Pending,
+                    ..Default::default()
+                });
             }
         }
-        let mut cids = Vec::new();
-        if valid_char_ids.contains(&seg.speaker_id) {
-            cids.push(seg.speaker_id.clone());
-        }
-        normalized.push(StoryboardShot {
-            id: String::new(),
-            chapter_id: chapter_id.to_string(),
-            shot_index: 0,
-            scene_id: cur_scene_id.clone(),
-            segment_ids: vec![seg.id.clone()],
-            location: fallback_scene.location.clone(),
-            time_weather: fallback_scene.time_weather.clone(),
-            shot_type: "中景".to_string(),
-            character_ids: cids,
-            visual_prompt: format!(
-                "{} {} {}",
-                fallback_scene.location,
-                fallback_scene.time_weather,
-                seg.raw_text.trim()
-            )
-            .trim()
-            .to_string(),
-            use_prev_scene_ref: !normalized.is_empty(),
-            status: ShotStatus::Pending,
-            ..Default::default()
-        });
     }
 
     // 解析末尾场景状态供下一批滚动承接
@@ -594,7 +785,15 @@ impl StoryboardDirector {
         control_gate: Option<Arc<TaskControlGate>>,
         on_progress: Option<StoryboardChunkHook>,
     ) -> Result<StoryboardPlanResult, LlmError> {
-        let batches = Self::batch_speakable_segments(segments, 2200, 30);
+        // 按分镜策略动态决定单次上下文窗口：
+        // OnDemand / Smart 优先将整章全文（高达 14,000 字 / 260 句）一次性交给 LLM 全局统筹分镜！
+        let (max_chars, max_items) = match book.shot_granularity {
+            ShotGranularity::OnDemand => (14_000, 260),
+            ShotGranularity::Smart => (10_000, 160),
+            ShotGranularity::Paragraph => (6_000, 80),
+            ShotGranularity::Segment => (2_600, 30),
+        };
+        let batches = Self::batch_speakable_segments(segments, max_chars, max_items);
         if batches.is_empty() {
             return Ok(StoryboardPlanResult {
                 shots: Vec::new(),
@@ -602,6 +801,24 @@ impl StoryboardDirector {
                 cancelled: false,
             });
         }
+
+        // 记录哪些片段之前紧跟 scene_break，方便在全文剧本中显式标出「--- 场景分隔 ---」
+        let mut scene_break_before: HashSet<String> = HashSet::new();
+        let mut saw_break = false;
+        for s in segments {
+            if s.seg_type == SegmentType::SceneBreak {
+                saw_break = true;
+            } else if !s.raw_text.trim().is_empty() {
+                if saw_break {
+                    scene_break_before.insert(s.id.clone());
+                    saw_break = false;
+                }
+            }
+        }
+        let char_name_by_id: HashMap<&str, &str> = characters
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str()))
+            .collect();
 
         let style_prompt = self
             .catalog
@@ -671,27 +888,43 @@ impl StoryboardDirector {
                 }
             }
 
-            let seg_items: Vec<Value> = batch
-                .iter()
-                .map(|s| {
-                    let est_dur = dur_by_seg
-                        .get(s.id.as_str())
-                        .copied()
-                        .unwrap_or_else(|| (s.raw_text.chars().count() as u64).max(1) * 220);
-                    json!({
-                        "id": s.id,
-                        "para_key": extract_paragraph_key(&s.id).unwrap_or_default(),
-                        "type": s.seg_type.as_str(),
-                        "speaker_id": s.speaker_id,
-                        "emotion": s.emotion,
-                        "duration_ms": est_dur,
-                        "text": s.raw_text,
-                    })
-                })
-                .collect();
+            // 使用高密度自然可读的编号剧本格式，大幅节省 Token 并让 LLM 像读完整小说一样把握全局分镜
+            let mut script_lines: Vec<String> = Vec::with_capacity(batch.len() + 8);
+            for (i, s) in batch.iter().enumerate() {
+                if scene_break_before.contains(&s.id) {
+                    script_lines.push("--- 场景分隔 ---".to_string());
+                }
+                let idx1 = i + 1;
+                let pk = extract_paragraph_key(&s.id).unwrap_or_default();
+                let spk = char_name_by_id
+                    .get(s.speaker_id.as_str())
+                    .copied()
+                    .unwrap_or(&s.speaker_id);
+                let dur_sec = dur_by_seg
+                    .get(s.id.as_str())
+                    .copied()
+                    .unwrap_or_else(|| (s.raw_text.chars().count() as u64).max(1) * 220)
+                    as f64
+                    / 1000.0;
+                script_lines.push(format!(
+                    "[#{idx1} | {pk} | {spk} | {dur_sec:.1}s] {}",
+                    s.raw_text.trim()
+                ));
+            }
+
+            let scope_label = if total_batches == 1 {
+                format!("本章全文（共 {} 句，已完整提供全章内容）", batch.len())
+            } else {
+                format!(
+                    "批次 {}/{}（本批共 {} 句）",
+                    b_idx + 1,
+                    total_batches,
+                    batch.len()
+                )
+            };
 
             let user_prompt = format!(
-                "【全书画风与画幅】\n画风：{}\n画幅：{}\n章节：第 {} 章 {}\n前情摘要：{}\n\n【角色视觉表】\n{}\n\n【上一批末尾场景状态】\n{}\n\n【待规划片段（批次 {}/{}）】\n{}",
+                "【全书画风与画幅】\n画风：{}\n画幅：{}\n章节：第 {} 章 {}\n前情摘要：{}\n\n【角色视觉表（填写 character_ids 时请使用这里的 id）】\n{}\n\n【上一批末尾场景状态】\n{}\n\n【待规划小说剧本 · {}】\n{}",
                 style_prompt,
                 book.aspect_ratio,
                 chapter.chapter_index,
@@ -703,12 +936,11 @@ impl StoryboardDirector {
                 },
                 role_visual_json,
                 serde_json::to_string(&rolling_state).unwrap_or_else(|_| "{}".into()),
-                b_idx + 1,
-                total_batches,
-                serde_json::to_string(&seg_items).unwrap_or_else(|_| "[]".into()),
+                scope_label,
+                script_lines.join("\n"),
             );
 
-            let messages = vec![
+            let mut messages = vec![
                 ChatMessage {
                     role: "system".to_string(),
                     content: system_prompt.clone(),
@@ -719,52 +951,80 @@ impl StoryboardDirector {
                 },
             ];
 
-            let _inflight = control_gate
-                .as_ref()
-                .map(|g| g.track_llm_inflight(&chapter.id));
-            let call_meta = LlmCallMeta {
-                step_label: format!(
-                    "分镜规划 第{}章 ({}/{})",
-                    chapter.chapter_index,
-                    b_idx + 1,
-                    total_batches
-                ),
-                stage: "storyboard_plan".to_string(),
-                chapter_id: chapter.id.clone(),
-                chunk_index: b_idx + 1,
-                chunk_total: total_batches,
-            };
+            // 若 LLM 首次误返回空 shots 数组，自动纠偏重试 1 次，确保产出真正详尽的全文分镜
+            let mut final_data = json!({ "shots": [] });
+            for attempt in 0..2u32 {
+                let _inflight = control_gate
+                    .as_ref()
+                    .map(|g| g.track_llm_inflight(&chapter.id));
+                let call_meta = LlmCallMeta {
+                    step_label: format!(
+                        "全文分镜规划 第{}章 ({}/{}){}",
+                        chapter.chapter_index,
+                        b_idx + 1,
+                        total_batches,
+                        if attempt > 0 { " · 重试" } else { "" }
+                    ),
+                    stage: "storyboard_plan".to_string(),
+                    chapter_id: chapter.id.clone(),
+                    chunk_index: b_idx + 1,
+                    chunk_total: total_batches,
+                };
 
-            let (data, resp) = if let Some(gate) = &control_gate {
-                tokio::select! {
-                    _ = gate.wait_cancelled(&chapter.id) => {
-                        return Ok(StoryboardPlanResult {
-                            shots: all_shots,
-                            usage_logs,
-                            cancelled: true,
-                        });
+                let (data, resp) = if let Some(gate) = &control_gate {
+                    tokio::select! {
+                        _ = gate.wait_cancelled(&chapter.id) => {
+                            return Ok(StoryboardPlanResult {
+                                shots: all_shots,
+                                usage_logs,
+                                cancelled: true,
+                            });
+                        }
+                        res = llm_client.chat_json(&messages, None, call_meta) => res?
                     }
-                    res = llm_client.chat_json(&messages, None, call_meta) => res?
-                }
-            } else {
-                llm_client.chat_json(&messages, None, call_meta).await?
-            };
-            drop(_inflight);
+                } else {
+                    llm_client.chat_json(&messages, None, call_meta).await?
+                };
+                drop(_inflight);
 
-            usage_logs.push(UsageLog {
-                provider: "llm".to_string(),
-                model: resp.model,
-                chapter_id: chapter.id.clone(),
-                input_units: resp.prompt_tokens,
-                cached_units: resp.cached_tokens,
-                output_units: resp.completion_tokens,
-                ..Default::default()
-            });
+                usage_logs.push(UsageLog {
+                    provider: "llm".to_string(),
+                    model: resp.model,
+                    chapter_id: chapter.id.clone(),
+                    input_units: resp.prompt_tokens,
+                    cached_units: resp.cached_tokens,
+                    output_units: resp.completion_tokens,
+                    ..Default::default()
+                });
+
+                let has_shots = data
+                    .get("shots")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                final_data = data;
+                if has_shots {
+                    if let Some(cb) = &on_progress {
+                        cb(
+                            b_idx + 1,
+                            total_batches,
+                            resp.prompt_tokens,
+                            resp.completion_tokens,
+                        );
+                    }
+                    break;
+                }
+                if attempt == 0 {
+                    messages.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: "你上次输出的 `shots` 为空。请严格按 JSON 格式至少输出 1 个以上覆盖整章重要场景与人物、且每镜 `visual_prompt` 达到 180~320 字细节的完整分镜！".to_string(),
+                    });
+                }
+            }
 
             let (mut batch_shots, next_state) = validate_and_normalize_batch_shots(
                 &chapter.id,
                 &batch,
-                &data,
+                &final_data,
                 &valid_char_ids,
                 &char_name_to_id,
                 book.shot_granularity,
@@ -772,10 +1032,6 @@ impl StoryboardDirector {
             );
             rolling_state = next_state;
             all_shots.append(&mut batch_shots);
-
-            if let Some(cb) = &on_progress {
-                cb(b_idx + 1, total_batches, resp.prompt_tokens, resp.completion_tokens);
-            }
         }
 
         // 统一编排 shot_index 与稳定 ID，并按音频时间轴对齐
@@ -941,5 +1197,59 @@ mod tests {
 
         // 空触发点应返回空（尊重 LLM 判断无需出图）
         assert!(build_shots_from_visual_triggers("c1", &segs, &[], &chars).is_empty());
+
+        // 测试新版全文 start_index 锚点规划：自动从第 1 句覆盖至末尾，且空数组兜底至少 1 镜
+        let valid: HashSet<String> = ["char_lin".to_string()].into_iter().collect();
+        let name_map: HashMap<String, String> =
+            [("林风".to_string(), "char_lin".to_string())].into_iter().collect();
+        let anchor_json = json!({
+            "shots": [
+                {
+                    "start_index": 1,
+                    "scene_id": "sc_001",
+                    "location": "青石深巷",
+                    "time_weather": "雨夜",
+                    "shot_type": "全景",
+                    "character_ids": ["林风"],
+                    "use_prev_scene_ref": false,
+                    "visual_prompt": "雨夜青石深巷，灯笼在冷雨中微微摇晃，林风身披濡湿的玄色斗篷站立在巷口石阶旁"
+                },
+                {
+                    "start_index": 3,
+                    "scene_id": "sc_002",
+                    "location": "议事大殿",
+                    "time_weather": "烛火通明",
+                    "shot_type": "大远景俯拍",
+                    "character_ids": ["char_lin"],
+                    "use_prev_scene_ref": false,
+                    "visual_prompt": "金碧辉煌的议事大殿高悬赤金宫灯，林风换上青色织锦长袍步入厅中"
+                }
+            ]
+        });
+        let (anchor_shots, _) = validate_and_normalize_batch_shots(
+            "c1",
+            &segs,
+            &anchor_json,
+            &valid,
+            &name_map,
+            ShotGranularity::OnDemand,
+            &RollingSceneState::default(),
+        );
+        assert_eq!(anchor_shots.len(), 2);
+        assert_eq!(anchor_shots[0].segment_ids, vec!["c1-p1-s1", "c1-p1-s2"]);
+        assert_eq!(anchor_shots[1].segment_ids, vec!["c1-p2-s1", "c1-p2-s2"]);
+
+        // 空 shots 必须保底生成至少 1 个涵盖全章的镜头
+        let (fallback_shots, _) = validate_and_normalize_batch_shots(
+            "c1",
+            &segs,
+            &json!({ "shots": [] }),
+            &valid,
+            &name_map,
+            ShotGranularity::OnDemand,
+            &RollingSceneState::default(),
+        );
+        assert_eq!(fallback_shots.len(), 1);
+        assert_eq!(fallback_shots[0].segment_ids.len(), 4);
     }
 }
