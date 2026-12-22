@@ -316,7 +316,14 @@ impl VisualScheduler {
             }
         }
 
-        let mut prompt_parts = vec![format!("画风：{style}")];
+        // 将最关键的「核心画面内容」置顶（紧跟画风），避免被冗长元信息稀释生图模型注意力
+        let mut prompt_parts = vec![
+            format!("画风：{style}"),
+            format!("核心画面：{}", shot.visual_prompt.trim()),
+        ];
+        if !shot.shot_type.trim().is_empty() {
+            prompt_parts.push(format!("镜头景别：{}", shot.shot_type.trim()));
+        }
         if !shot.location.trim().is_empty() || !shot.time_weather.trim().is_empty() {
             prompt_parts.push(format!(
                 "场景环境：{} {}",
@@ -324,17 +331,13 @@ impl VisualScheduler {
                 shot.time_weather.trim()
             ));
         }
-        if !shot.shot_type.trim().is_empty() {
-            prompt_parts.push(format!("镜头景别：{}", shot.shot_type.trim()));
-        }
         if !char_notes.is_empty() {
-            prompt_parts.push(format!("出场人物：{}", char_notes.join("；")));
+            prompt_parts.push(format!("出场人物外貌锚点：{}", char_notes.join("；")));
         }
-        prompt_parts.push(format!("画面内容：{}", shot.visual_prompt.trim()));
         if has_body_base_char_ref {
-            prompt_parts.push("服装一致性提醒：角色参考图为全身素体体态参考，请严格保持其五官相貌、发型与身高胖瘦体态，同时务必按「画面内容」为其穿着贴合剧情与时代背景的完整服饰（不要保留打底服）。".to_string());
+            prompt_parts.push("参考图说明：角色参考图仅用于锁定五官相貌、发型与身高胖瘦体态；画面中的衣着状态、动作姿态与互动完全按「核心画面」如实绘制，不要保留参考图里的素色打底服。".to_string());
         }
-        prompt_parts.push("严格要求：画面纯净，严禁包含任何字幕、对话框、汉字/英文文字或水印。".to_string());
+        prompt_parts.push("画面内不要出现任何字幕、对话框、文字或水印。".to_string());
 
         (
             prompt_parts.join("\n"),

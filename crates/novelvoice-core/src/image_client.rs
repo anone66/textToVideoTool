@@ -440,7 +440,7 @@ pub fn parse_image_json_lenient(body: &str) -> Result<Value, serde_json::Error> 
 fn format_ref_caption(idx: usize, label: &str) -> String {
     if let Some(name) = label.strip_prefix("character_body:") {
         format!(
-            "【参考图 {} - 角色「{}」全身素体体态参考图：请严格保持该角色的五官相貌、脸型、发型发色、肤色与身高胖瘦体态比例一致；衣物服饰请完全按照下方剧情画面描述重新穿搭，切勿照搬参考图中的素色打底服】",
+            "【参考图 {} - 角色「{}」全身素体体态参考图：请严格保持该角色的五官相貌、脸型、发型发色、肤色与身高胖瘦体态比例一致；衣着状态、装扮与动作姿态严格以「核心画面」描写为准，切勿保留参考图中的素色打底服】",
             idx + 1,
             name
         )
