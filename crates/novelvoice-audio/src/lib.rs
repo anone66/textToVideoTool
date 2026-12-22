@@ -10,9 +10,10 @@ pub mod subtitle;
 
 pub use decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo, probe_duration_fast};
 pub use dsp::{
-    TARGET_SAMPLE_RATE, level_clip_rms_in_place, master_ebu_r128_two_pass,
-    measure_loudness_lufs_and_true_peak, mix_bgm_with_ducking, resample_stereo,
-    trim_silence_and_fade,
+    ClipDspProfile, TARGET_SAMPLE_RATE, dsp_profile_for_segment, level_clip_rms_in_place,
+    level_clip_rms_with_profile, master_ebu_r128_two_pass, measure_loudness_lufs_and_true_peak,
+    mix_bgm_with_ducking, resample_stereo, trim_silence_and_fade,
+    trim_silence_and_fade_with_profile,
 };
 pub use encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_id3_tags, write_mp3_lyrics_tags};
 pub use engine::{

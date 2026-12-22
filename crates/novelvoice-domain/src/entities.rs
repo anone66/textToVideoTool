@@ -654,6 +654,12 @@ pub struct Segment {
     pub speaker_id: String,
     pub raw_text: String,
     pub annotated_text: String,
+    /// 可选的 TTS 演绎脚本（仅用于叫喊/呻吟/喘息等非语言发声增强；字幕与原文展示始终使用 raw_text）
+    #[serde(default)]
+    pub tts_script: String,
+    /// 发声动态强度："" | "scream" | "groan" | "whisper"
+    #[serde(default)]
+    pub vocal_intensity: String,
     pub emotion: String,
     pub direction: String,
     pub sfx_before: String,
@@ -677,6 +683,8 @@ impl Default for Segment {
             speaker_id: default_narrator(),
             raw_text: String::new(),
             annotated_text: String::new(),
+            tts_script: String::new(),
+            vocal_intensity: String::new(),
             emotion: String::new(),
             direction: String::new(),
             sfx_before: String::new(),

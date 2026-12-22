@@ -13,8 +13,9 @@ use std::sync::OnceLock;
 
 use crate::decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo};
 use crate::dsp::{
-    TARGET_SAMPLE_RATE, level_clip_rms_in_place, master_ebu_r128_two_pass, mix_bgm_with_ducking,
-    resample_stereo, trim_silence_and_fade,
+    ClipDspProfile, TARGET_SAMPLE_RATE, dsp_profile_for_segment, level_clip_rms_with_profile,
+    master_ebu_r128_two_pass, mix_bgm_with_ducking, resample_stereo,
+    trim_silence_and_fade_with_profile,
 };
 use crate::encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_lyrics_tags};
 use crate::subtitle::{
@@ -327,7 +328,28 @@ impl AudioEngine {
             };
         let fade_ms = export_settings.smooth_fade_ms;
 
-        // 2. 多核并发解码、高精度重采样、气口裁剪与片段级 RMS 温和均衡
+        // 为每个唯一音频文件聚合关联片段的最高优先级动态保护预设（保护叫喊冲击力与呻吟/耳语气声）
+        let mut clip_profiles: HashMap<PathBuf, ClipDspProfile> = HashMap::new();
+        for item in &timeline {
+            if let TimelineItem::ClipGroup {
+                clip_path,
+                segment_indices,
+            } = item
+            {
+                let mut profile = clip_profiles
+                    .get(clip_path)
+                    .copied()
+                    .unwrap_or(ClipDspProfile::Normal);
+                for &seg_idx in segment_indices {
+                    if let Some(seg) = segments.get(seg_idx) {
+                        profile = profile.merge_priority(dsp_profile_for_segment(seg));
+                    }
+                }
+                clip_profiles.insert(clip_path.clone(), profile);
+            }
+        }
+
+        // 2. 多核并发解码、高精度重采样、按发声类型自适应气口裁剪与片段级 RMS 温和均衡
         let workers = thread_budget
             .unwrap_or_else(|| resolve_worker_threads(export_settings.ffmpeg_max_threads))
             .max(1);
@@ -340,11 +362,15 @@ impl AudioEngine {
             unique_clips
                 .par_iter()
                 .map(|path| {
+                    let profile = clip_profiles
+                        .get(path)
+                        .copied()
+                        .unwrap_or(ClipDspProfile::Normal);
                     let raw = decode_audio_to_f32_stereo(path)?;
                     let mut buf = resample_stereo(raw, TARGET_SAMPLE_RATE)?;
-                    trim_silence_and_fade(&mut buf, trim_silence, fade_ms);
+                    trim_silence_and_fade_with_profile(&mut buf, trim_silence, fade_ms, profile);
                     if level_loudness {
-                        level_clip_rms_in_place(&mut buf);
+                        level_clip_rms_with_profile(&mut buf, profile);
                     }
                     Ok((path.clone(), buf))
                 })

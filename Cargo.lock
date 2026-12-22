@@ -2382,7 +2382,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "novelvoice-audio"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "chrono",
  "ebur128",
@@ -2403,7 +2403,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-core"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-desktop"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "base64 0.22.1",
  "novelvoice-audio",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-domain"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "chrono",
  "serde",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-infra"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-pipeline"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "novelvoice-audio",
  "novelvoice-core",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "novelvoice-storage"
-version = "2.1.6"
+version = "2.1.7"
 dependencies = [
  "hex",
  "novelvoice-domain",

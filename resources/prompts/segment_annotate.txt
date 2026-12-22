@@ -9,12 +9,24 @@
    - 标注密度：{DENSITY_HINT}
    - 【场景情绪延续】长音频最怕情绪「一惊一乍」或「突然掉回平淡」。处于悲伤、紧张、愤怒、温暖、悬疑等明确场景中的动作/心理旁白，应**承接当前场景的情绪基调**（填写与上下文一致的 emotion 或简短一致的 direction），不要让激烈对白之间夹着毫无感情的机械旁白；仅在平稳日常过渡时留空。
    - 【同一段落保持统一演绎尺度】同一角色在同一情绪段落内连续发言时，保持一致的 emotion 枚举值，避免相邻两句随意更换彼此冲突的 direction 措辞。
-   - 【慎用极端音量/音高标签】非极端高潮情节严禁滥用 <whisper>、<forceful>、hysterical、shouting、screaming 等会造成音量骤降或音高尖锐突变的标签；轻声说话优先用柔和中文 direction（如「轻声温和」）代替极限气声耳语。
+   - 【慎用极端音量/音高标签】日常平缓场景勿滥用 <whisper>、<forceful>、hysterical、shouting、screaming；轻声说话优先用柔和中文 direction（如「轻声温和」）。但**真正出现惨叫、惊叫、痛呼、嘶吼、剧烈哭嚎或连续痛苦呻吟/喘息时，必须放开尺度充分演绎**，切忌压平成机械朗读！
    - 每个片段最多 1 条简短中文 direction（<=15字），annotated 中最多 2 处作用域或停顿标签。
 4. 【白名单标签】
    - emotion 枚举（可为空字符串）：{EMOTIONS}
    - sfx_before 枚举（可为空字符串）：{SFX}
+   - tones 参考（可在叫喊/呻吟的 tts_script 中穿插）：{TONES}
    - annotated 中允许插入的成对作用域标签：{SCOPED_TAGS}（例如 <whisper>小声点</whisper>、<emphasis>绝对不行</emphasis>）以及停顿 [break]、[long-break]。禁止插入任何其他方括号或尖括号标签。
+   - 【叫喊、呻吟、喘息等非语言/拟声发声专项演绎（vocal_intensity 与 tts_script）】
+     * 普通旁白与常规台词：`vocal_intensity` 填 `""`，`tts_script` 填 `""`（严禁改写正常叙事或常规对白）。
+     * **惨叫 / 惊叫 / 痛呼 / 嘶吼**（如“啊！”、“啊啊啊啊！”、“救命啊——！”、“滚开！”）：
+       - `vocal_intensity` 填 `"scream"`；
+       - `direction` 给出具体爆发细节（如「撕心裂肺惨叫、声音颤抖破音」「惊恐尖叫带抽气」），`sfx_before` 优先选 `screaming` / `gasping` / `shouting`；
+       - 若原文为单字、叠字或连续叫喊（如“啊！”、“啊啊啊！”、“呃啊！”），**必须填写 `tts_script`**（字幕仍显示原文 `raw_text`，`tts_script` 仅用于驱动 TTS 演活声音）：用破折号 `——`、省略号 `……`、波浪号 `～` 拉长元音并穿插 `[screaming]`、`[gasping]`、`[panting]`、`[groaning]` 制造「吸气→爆发→颤抖→衰减」的真实连续层次，例如：`[screaming] 啊——！[gasping] 呃啊——！` 切忌机械重复单个字。
+     * **连续呻吟 / 痛吟 / 喘息 / 抽泣 / 闷哼**（如“呃……唔……”、“呜呜呜……”、“哈……哈……疼……”）：
+       - `vocal_intensity` 填 `"groan"`；
+       - `direction` 给出呼吸与质感细节（如「痛苦压抑地低声呻吟伴重喘」「虚弱发颤地抽泣低吟」），`sfx_before` 选 `groaning` / `moaning` / `panting` / `sobbing` / `whimpering`；
+       - 若原文为单字/叠字/纯拟声呻吟，**必须填写 `tts_script`**，在句中穿插呼吸与呻吟标签及省略号/破折号塑造高低起伏，例如：`[groaning] 呃……[panting] 唔……啊……` 或 `[sobbing] 呜……[gasping] 呜呜……`。
+     * **极轻气声耳语**：`vocal_intensity` 可填 `"whisper"`，`tts_script` 留空 `""`。
 5. 【动态节奏停顿 pause_after_ms（必须由你根据剧情节奏自主决定）】
    - 严禁给所有片段填 0 或千篇一律的固定毫秒数！你必须结合句子长度、标点语气、对白交锋紧迫度、情绪张力、是否段落结尾（输入中 `para_end: true`）以及场景切换，为每一条片段动态决定最自然、最具广播剧听感的句后停顿时长（单位毫秒，整数）：
      * 紧促抢话 / 情绪爆发打断 / 激烈动作连贯 / 引导对白的冒号短句（如“他冷笑道：”）：`80 ~ 200` ms（极少数刻意无缝衔接抢话可填 `0 ~ 80` ms）
@@ -33,6 +45,8 @@
       "emotion": "",
       "direction": "简短中文演绎指令，可为空",
       "sfx_before": "",
+      "vocal_intensity": "",
+      "tts_script": "",
       "annotated": "插入了白名单标签的原文本（剥离标签后必须与原text逐字一致）",
       "pause_after_ms": 320,
       "bgm_mood": "",

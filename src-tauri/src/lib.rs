@@ -11,7 +11,7 @@ use novelvoice_core::{
     FishRequestEvent, FishVoiceModel, ImageClient, ImageRequestEvent, LlmClient, LlmRequestEvent,
     NovelAnnotator, RenderedPayload, StoryboardDirector, SynthesizeRequest,
     detect_image_mime_and_ext, drafts_to_chapters, extract_reference_id, import_txt_file,
-    render_segment_for_fish, resolve_voice_for_character,
+    render_segment_for_fish, resolve_tts_params_for_segments, resolve_voice_for_character,
 };
 use novelvoice_domain::{
     APP_VERSION, AppConfig, BgmMode, BgmTrack, Book, Chapter, ChapterStatus, ChapterTimeline,
@@ -821,21 +821,34 @@ fn preview_rendered_segment(
         .cloned()
         .unwrap_or_default();
     let va = resolve_voice_for_character(&ch, &assignments, &cfg.voice_pool);
-    let model = if book.fish_model.is_empty() {
+    let base_model = if book.fish_model.is_empty() {
         cfg.fish.model.as_str()
     } else {
         book.fish_model.as_str()
     };
-    Ok(render_segment_for_fish(
+    let eff = resolve_tts_params_for_segments(
+        std::slice::from_ref(&segment),
+        base_model,
+        va.speed,
+        va.volume_db,
+        &cfg.fish,
+        &state.catalog,
+    );
+    let mut rendered = render_segment_for_fish(
         &segment,
-        model,
+        &eff.model_id,
         &state.catalog,
         Some(&va),
         &dicts,
         cfg.annotation.strip_dialogue_quotes,
         cfg.annotation.max_tags_per_segment,
         "",
-    ))
+    );
+    rendered.effective_model = eff.model_id;
+    rendered.effective_temperature = Some((eff.temperature * 100.0).round() / 100.0);
+    rendered.effective_speed = Some((eff.speed * 100.0).round() / 100.0);
+    rendered.effective_normalize = Some(eff.normalize);
+    Ok(rendered)
 }
 
 #[tauri::command]
@@ -878,14 +891,23 @@ async fn synthesize_single_segment(
         .cloned()
         .unwrap_or_default();
     let va = resolve_voice_for_character(&ch, &assignments, &cfg.voice_pool);
-    let model = if book.fish_model.is_empty() {
-        cfg.fish.model.clone()
+    let base_model = if book.fish_model.is_empty() {
+        cfg.fish.model.as_str()
     } else {
-        book.fish_model.clone()
+        book.fish_model.as_str()
     };
+    let mut eff = resolve_tts_params_for_segments(
+        std::slice::from_ref(&segment),
+        base_model,
+        va.speed,
+        va.volume_db,
+        &cfg.fish,
+        &state.catalog,
+    );
+    eff.latency = client.resolve_safe_latency(&eff.model_id, &eff.latency);
     let rendered = render_segment_for_fish(
         &segment,
-        &model,
+        &eff.model_id,
         &state.catalog,
         Some(&va),
         &dicts,
@@ -898,21 +920,20 @@ async fn synthesize_single_segment(
         return Err("该片段不含可朗读文本".to_string());
     }
 
-    let safe_latency = client.resolve_safe_latency(&model, &cfg.fish.latency);
     let cache_key = compute_clip_cache_key(&ClipCacheKeyInput {
         rendered_text: &rendered.text,
         reference_id: &va.reference_id,
-        fish_model: &model,
-        speed: va.speed,
-        volume_db: va.volume_db,
-        latency: &safe_latency,
-        normalize: cfg.fish.normalize,
+        fish_model: &eff.model_id,
+        speed: eff.speed,
+        volume_db: eff.volume_db,
+        latency: &eff.latency,
+        normalize: eff.normalize,
         audio_format: &cfg.fish.format,
         mp3_bitrate: cfg.fish.mp3_bitrate,
         sample_rate: cfg.fish.sample_rate,
         dict_hash: &rendered.dict_hash,
-        temperature: Some(cfg.fish.temperature),
-        top_p: Some(cfg.fish.top_p),
+        temperature: Some(eff.temperature),
+        top_p: Some(eff.top_p),
     });
 
     let cache = ClipCache::open(state.paths.project_dir(&book.id).join("cache").join("clips"));
@@ -924,9 +945,13 @@ async fn synthesize_single_segment(
         .synthesize(&SynthesizeRequest {
             text: rendered.text,
             reference_id: va.reference_id,
-            model_id: Some(model),
-            speed: va.speed,
-            volume_db: va.volume_db,
+            model_id: Some(eff.model_id),
+            speed: eff.speed,
+            volume_db: eff.volume_db,
+            latency: Some(eff.latency),
+            normalize: Some(eff.normalize),
+            temperature: Some(eff.temperature),
+            top_p: Some(eff.top_p),
             inline_dict_items: rendered.inline_dict_items,
             ..Default::default()
         })

@@ -207,6 +207,107 @@ pub fn validate_verbatim(
     )
 }
 
+pub fn normalize_vocal_intensity(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scream" | "screaming" | "shout" | "shouting" | "yell" | "yelling" | "roar" => {
+            "scream".to_string()
+        }
+        "groan" | "groaning" | "moan" | "moaning" | "pant" | "panting" | "sob" | "sobbing"
+        | "whimper" | "whimpering" | "wail" | "wailing" | "pain" => "groan".to_string(),
+        "whisper" | "whispering" | "murmur" => "whisper".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 校验并净化叫喊/呻吟类片段的专用 TTS 演绎脚本：
+/// - 仅在 `vocal_intensity` 为 `"scream"` 或 `"groan"` 时允许生效，普通叙述/常规对白严格返回空字符串；
+/// - 放宽方括号内非语言/自然语言表演标签数量（最多 6 处），但严控额外文字长度防止 LLM 编造无关台词。
+pub fn sanitize_vocal_tts_script(
+    raw_text: &str,
+    seg_type: SegmentType,
+    tts_script: &str,
+    vocal_intensity: &str,
+    catalog: &ResourceCatalog,
+) -> String {
+    if !matches!(vocal_intensity, "scream" | "groan") {
+        return String::new();
+    }
+    let trimmed = tts_script.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let raw_chars = raw_text.chars().count();
+    // 防止误改长篇纯叙述旁白
+    if seg_type == SegmentType::Narration && raw_chars > 24 {
+        let has_vocal_cue = raw_text.contains('！')
+            || raw_text.contains('!')
+            || raw_text.contains('…')
+            || raw_text.contains('—')
+            || raw_text.contains('啊')
+            || raw_text.contains('呃')
+            || raw_text.contains('唔')
+            || raw_text.contains('呜');
+        if !has_vocal_cue {
+            return String::new();
+        }
+    }
+
+    let mut allowed_brackets = catalog.pauses();
+    allowed_brackets.extend(catalog.emotions());
+    allowed_brackets.extend(catalog.tones());
+    allowed_brackets.extend(catalog.sfx());
+
+    let compact = trimmed.replace(['\r', '\n'], " ");
+    let mut out = String::with_capacity(compact.len());
+    let mut last = 0usize;
+    let mut tag_count = 0usize;
+    const MAX_VOCAL_TAGS: usize = 6;
+
+    for caps in bracket_tag_re().captures_iter(&compact) {
+        let m = caps.get(0).unwrap();
+        out.push_str(&compact[last..m.start()]);
+        let inner_raw = caps[1].trim();
+        let inner_lower = inner_raw.to_ascii_lowercase();
+        let is_whitelisted = allowed_brackets.contains(&inner_lower);
+        // 同时允许 Fish S2/S3 简短自然语言发声指令（<= 32 字符，不含尖括号/引号）
+        let is_short_cue = !inner_raw.is_empty()
+            && inner_raw.chars().count() <= 32
+            && !inner_raw.contains('<')
+            && !inner_raw.contains('>')
+            && !inner_raw.contains('"');
+        if tag_count < MAX_VOCAL_TAGS && (is_whitelisted || is_short_cue) {
+            tag_count += 1;
+            out.push('[');
+            if is_whitelisted {
+                out.push_str(&inner_lower);
+            } else {
+                out.push_str(inner_raw);
+            }
+            out.push(']');
+        }
+        last = m.end();
+    }
+    out.push_str(&compact[last..]);
+
+    let cleaned = whitespace_re().replace_all(out.trim(), " ").into_owned();
+    let plain = bracket_tag_re().replace_all(&cleaned, "").into_owned();
+    let plain_chars = plain.trim().chars().count();
+    let max_plain_chars = (raw_chars.saturating_mul(4) + 28).clamp(28, 140);
+    if plain_chars == 0 || plain_chars > max_plain_chars {
+        return String::new();
+    }
+
+    // 如果剥离标签后与原文完全一致且未添加任何内联标签，无需单独存 tts_script
+    let norm_raw = whitespace_re().replace_all(raw_text, "");
+    let norm_cleaned = whitespace_re().replace_all(&cleaned, "");
+    if norm_raw == norm_cleaned {
+        return String::new();
+    }
+
+    cleaned
+}
+
 fn parse_gender(val: &str) -> Gender {
     match val.trim().to_ascii_lowercase().as_str() {
         "male" | "男" => Gender::Male,
@@ -700,6 +801,8 @@ impl NovelAnnotator {
         emotions.sort();
         let mut sfx: Vec<_> = self.catalog.sfx().into_iter().collect();
         sfx.sort();
+        let mut tones: Vec<_> = self.catalog.tones().into_iter().collect();
+        tones.sort();
         let mut scoped: Vec<_> = self.catalog.scoped_tags().into_iter().collect();
         scoped.sort();
         let scoped_str = scoped
@@ -744,6 +847,7 @@ impl NovelAnnotator {
             .replace("{DENSITY_HINT}", density_hint(&self.settings.density))
             .replace("{EMOTIONS}", &emotions.join(", "))
             .replace("{SFX}", &sfx.join(", "))
+            .replace("{TONES}", &tones.join(", "))
             .replace("{SCOPED_TAGS}", &scoped_str)
             .replace("{BGM_MOODS}", &moods.join(", "))
             .replace("{VISUAL_ANNOTATION_JSON_SCHEMA}", visual_schema)
@@ -1319,6 +1423,24 @@ impl NovelAnnotator {
                     String::new()
                 };
 
+                let raw_intensity = item
+                    .get("vocal_intensity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                target.vocal_intensity = normalize_vocal_intensity(raw_intensity);
+
+                let raw_tts_script = item
+                    .get("tts_script")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                target.tts_script = sanitize_vocal_tts_script(
+                    &target.raw_text,
+                    target.seg_type,
+                    raw_tts_script,
+                    &target.vocal_intensity,
+                    &self.catalog,
+                );
+
                 let mood = item
                     .get("bgm_mood")
                     .and_then(Value::as_str)
@@ -1430,5 +1552,44 @@ mod tests {
         };
         apply_model_pause_ms(&mut fallback_seg, &json!({"pause_after_ms": 0}), false);
         assert_eq!(fallback_seg.pause_after_ms, 350);
+    }
+
+    #[test]
+    fn vocal_tts_script_allows_expressive_cues_and_guards_normal_lines() {
+        let cat = load_catalog();
+        assert_eq!(normalize_vocal_intensity("screaming"), "scream");
+        assert_eq!(normalize_vocal_intensity("groaning"), "groan");
+        assert_eq!(normalize_vocal_intensity("whisper"), "whisper");
+        assert_eq!(normalize_vocal_intensity("normal"), "");
+
+        // 叫喊片段允许句中穿插非语言发声标签与拖音标点
+        let script = sanitize_vocal_tts_script(
+            "“啊啊啊啊！”",
+            SegmentType::Dialogue,
+            "[screaming] 啊——！[gasping] 呃啊——！",
+            "scream",
+            &cat,
+        );
+        assert_eq!(script, "[screaming] 啊——！[gasping] 呃啊——！");
+
+        // 普通片段（vocal_intensity 为空）严禁通过 tts_script 改写原文
+        let blocked = sanitize_vocal_tts_script(
+            "他缓缓推开房门。",
+            SegmentType::Narration,
+            "[calm] 他慢慢地推开了房门。",
+            "",
+            &cat,
+        );
+        assert!(blocked.is_empty());
+
+        // 防止 LLM 借 tts_script 编造超长无关台词
+        let too_long = sanitize_vocal_tts_script(
+            "啊！",
+            SegmentType::Dialogue,
+            "啊！这是一段模型自己胡乱编造出来的非常长非常长非常长非常长非常长的新增台词内容。",
+            "scream",
+            &cat,
+        );
+        assert!(too_long.is_empty());
     }
 }

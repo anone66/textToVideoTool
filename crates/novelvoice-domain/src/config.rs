@@ -120,6 +120,16 @@ pub struct FishSettings {
     pub carry_scene_emotion: bool,
     pub temperature: f64,
     pub top_p: f64,
+    /// 叫喊/呻吟/喘息高表现力增强：动态抬高采样温度、关闭文本规整、屏蔽角色平稳默认指令
+    #[serde(default = "default_true")]
+    pub expressive_vocalization_boost: bool,
+    /// 仅对叫喊/呻吟等高张力发声片段按需路由至 drama-3 演绎模型（默认关闭，避免静默产生额外费用）
+    #[serde(default)]
+    pub route_vocalization_to_drama: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for FishSettings {
@@ -144,6 +154,8 @@ impl Default for FishSettings {
             carry_scene_emotion: true,
             temperature: 0.65,
             top_p: 0.7,
+            expressive_vocalization_boost: true,
+            route_vocalization_to_drama: false,
         }
     }
 }

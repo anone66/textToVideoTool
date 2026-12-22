@@ -105,6 +105,16 @@ export function ReviewPage() {
     [emotions]
   );
 
+  const vocalIntensityOptions = useMemo(
+    () => [
+      { value: "", label: "常规朗读" },
+      { value: "scream", label: "叫喊爆发" },
+      { value: "groan", label: "呻吟喘息" },
+      { value: "whisper", label: "轻声耳语" },
+    ],
+    []
+  );
+
   const loadChapterData = async (cid: string) => {
     setLoading(true);
     try {
@@ -196,9 +206,25 @@ export function ReviewPage() {
   const handlePreviewFish = async (seg: Segment) => {
     try {
       const payload = await api.previewRenderedSegment(seg);
+      if (!payload.is_speakable) {
+        setPreviewMap((m) => ({ ...m, [seg.id]: "（本句无可朗读内容）" }));
+        return;
+      }
+      const metaParts: string[] = [];
+      if (payload.effective_model) metaParts.push(`模型:${payload.effective_model}`);
+      if (typeof payload.effective_temperature === "number") {
+        metaParts.push(`temp:${payload.effective_temperature.toFixed(2)}`);
+      }
+      if (typeof payload.effective_speed === "number") {
+        metaParts.push(`speed:${payload.effective_speed.toFixed(2)}x`);
+      }
+      if (payload.effective_normalize === false) {
+        metaParts.push("normalize:关");
+      }
+      const metaSuffix = metaParts.length > 0 ? `  [${metaParts.join(" · ")}]` : "";
       setPreviewMap((m) => ({
         ...m,
-        [seg.id]: payload.is_speakable ? payload.text : "（本句无可朗读内容）",
+        [seg.id]: `${payload.text}${metaSuffix}`,
       }));
     } catch (err) {
       notify("error", `预览失败：${String(err)}`);
@@ -668,6 +694,14 @@ export function ReviewPage() {
                           surface="surface"
                           className="min-w-[96px]"
                         />
+                        <UiSelect
+                          value={seg.vocal_intensity ?? ""}
+                          onValueChange={(v) => patchSegment(seg, { vocal_intensity: v })}
+                          options={vocalIntensityOptions}
+                          size="xs"
+                          surface="surface"
+                          className="min-w-[88px]"
+                        />
                         <input
                           defaultValue={seg.direction}
                           onBlur={(e) => {
@@ -718,6 +752,28 @@ export function ReviewPage() {
                       </div>
 
                       <p className="text-sm leading-relaxed">{seg.raw_text}</p>
+
+                      {(seg.vocal_intensity === "scream" ||
+                        seg.vocal_intensity === "groan" ||
+                        (seg.tts_script && seg.tts_script.trim().length > 0)) && (
+                        <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5">
+                          <span className="shrink-0 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                            TTS 演绎脚本
+                          </span>
+                          <input
+                            key={`${seg.id}-script-${seg.tts_script ?? ""}`}
+                            defaultValue={seg.tts_script ?? ""}
+                            onBlur={(e) => {
+                              const nextVal = e.target.value.trim();
+                              if (nextVal !== (seg.tts_script ?? "")) {
+                                patchSegment(seg, { tts_script: nextVal });
+                              }
+                            }}
+                            placeholder="仅驱动发声（不影响字幕原文），如：[screaming] 啊——！[gasping] 呃啊——！"
+                            className="flex-1 bg-transparent font-mono text-xs text-[var(--nv-text)] outline-none placeholder:text-[var(--nv-text-muted)]/70"
+                          />
+                        </div>
+                      )}
 
                       {previewMap[seg.id] && (
                         <div className="rounded-lg bg-[var(--nv-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--nv-primary)]">

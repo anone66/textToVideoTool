@@ -951,9 +951,10 @@ impl ProjectRepository {
                     r#"
                     INSERT INTO segments (
                         id, chapter_id, seq_order, seg_type, speaker_id, raw_text,
-                        annotated_text, emotion, direction, sfx_before, pause_after_ms,
-                        bgm_mood, polyphones_json, confidence, edited_by_user, validation_state
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                        annotated_text, tts_script, vocal_intensity, emotion, direction,
+                        sfx_before, pause_after_ms, bgm_mood, polyphones_json, confidence,
+                        edited_by_user, validation_state
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                     "#,
                 )?;
                 for s in segments {
@@ -971,6 +972,8 @@ impl ProjectRepository {
                         s.speaker_id,
                         s.raw_text,
                         annot,
+                        s.tts_script,
+                        s.vocal_intensity,
                         s.emotion,
                         s.direction,
                         s.sfx_before,
@@ -994,14 +997,17 @@ impl ProjectRepository {
             conn.execute(
                 r#"
                 UPDATE segments SET
-                    speaker_id = ?1, annotated_text = ?2, emotion = ?3, direction = ?4,
-                    sfx_before = ?5, pause_after_ms = ?6, bgm_mood = ?7,
-                    polyphones_json = ?8, confidence = ?9, edited_by_user = ?10, validation_state = ?11
-                WHERE id = ?12
+                    speaker_id = ?1, annotated_text = ?2, tts_script = ?3, vocal_intensity = ?4,
+                    emotion = ?5, direction = ?6, sfx_before = ?7, pause_after_ms = ?8,
+                    bgm_mood = ?9, polyphones_json = ?10, confidence = ?11,
+                    edited_by_user = ?12, validation_state = ?13
+                WHERE id = ?14
                 "#,
                 params![
                     s.speaker_id,
                     s.annotated_text,
+                    s.tts_script,
+                    s.vocal_intensity,
                     s.emotion,
                     s.direction,
                     s.sfx_before,
@@ -1039,6 +1045,16 @@ impl ProjectRepository {
                     speaker_id: r.get("speaker_id")?,
                     raw_text: r.get("raw_text")?,
                     annotated_text: r.get("annotated_text")?,
+                    tts_script: r
+                        .get::<_, Option<String>>("tts_script")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    vocal_intensity: r
+                        .get::<_, Option<String>>("vocal_intensity")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
                     emotion: r.get::<_, Option<String>>("emotion")?.unwrap_or_default(),
                     direction: r.get::<_, Option<String>>("direction")?.unwrap_or_default(),
                     sfx_before: r.get::<_, Option<String>>("sfx_before")?.unwrap_or_default(),

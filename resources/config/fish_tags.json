@@ -15,7 +15,9 @@
   ],
   "sfx": [
     "laughing", "chuckling", "sobbing", "crying loudly", "sighing",
-    "groaning", "panting", "gasping", "yawning", "snoring", "clear throat",
+    "groaning", "moaning", "whimpering", "wailing", "panting",
+    "gasping", "choking", "coughing", "screaming", "shouting",
+    "yawning", "snoring", "clear throat",
     "audience laughing", "background laughter", "crowd laughing"
   ],
   "pauses": [

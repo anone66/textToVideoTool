@@ -111,6 +111,8 @@ export interface Segment {
   speaker_id: string;
   raw_text: string;
   annotated_text: string;
+  tts_script?: string;
+  vocal_intensity?: string;
   emotion: string;
   direction: string;
   sfx_before: string;
@@ -233,6 +235,8 @@ export interface FishSettings {
   carry_scene_emotion: boolean;
   temperature: number;
   top_p: number;
+  expressive_vocalization_boost?: boolean;
+  route_vocalization_to_drama?: boolean;
 }
 
 export interface AudioExportSettings {
@@ -486,6 +490,11 @@ export interface RenderedPayload {
   utf8_bytes: number;
   dict_hash: string;
   is_speakable: boolean;
+  vocal_intensity?: string;
+  effective_model?: string;
+  effective_temperature?: number | null;
+  effective_speed?: number | null;
+  effective_normalize?: boolean | null;
 }
 
 export interface FishVoiceModel {

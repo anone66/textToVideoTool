@@ -6,12 +6,92 @@
 //! - 广播级真双遍 EBU R128 响度归一（-16.0 LUFS）+ 真峰值防削波软限幅（-1.5 dBTP）
 
 use ebur128::{EbuR128, Mode};
+use novelvoice_domain::Segment;
 use rubato::{FftFixedIn, Resampler};
 use std::f32::consts::PI;
 
 use crate::decode::{AudioBufferF32, AudioError};
 
 pub const TARGET_SAMPLE_RATE: u32 = 44100;
+
+/// 片段级动态保护预设：为叫喊、呻吟、耳语保留真实音量反差与气声尾音，避免被统一拉平。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipDspProfile {
+    #[default]
+    Normal,
+    Scream,
+    Groan,
+    Whisper,
+}
+
+impl ClipDspProfile {
+    pub fn merge_priority(self, other: Self) -> Self {
+        let rank = |p: Self| match p {
+            Self::Normal => 0,
+            Self::Whisper => 1,
+            Self::Groan => 2,
+            Self::Scream => 3,
+        };
+        if rank(other) > rank(self) { other } else { self }
+    }
+}
+
+pub fn dsp_profile_for_segment(seg: &Segment) -> ClipDspProfile {
+    match seg.vocal_intensity.trim().to_ascii_lowercase().as_str() {
+        "scream" | "screaming" | "shout" | "shouting" => return ClipDspProfile::Scream,
+        "groan" | "groaning" | "moan" | "moaning" | "pant" | "panting" | "sob" | "sobbing" => {
+            return ClipDspProfile::Groan;
+        }
+        "whisper" | "whispering" => return ClipDspProfile::Whisper,
+        _ => {}
+    }
+
+    let sfx = seg.sfx_before.trim().to_ascii_lowercase();
+    let em = seg.emotion.trim().to_ascii_lowercase();
+    let dir = seg.direction.trim();
+    let annot_lower = seg.annotated_text.to_ascii_lowercase();
+    let script_lower = seg.tts_script.to_ascii_lowercase();
+
+    if matches!(sfx.as_str(), "screaming" | "shouting")
+        || em == "hysterical"
+        || annot_lower.contains("[screaming]")
+        || script_lower.contains("[screaming")
+        || ["惨叫", "尖叫", "嘶吼", "怒吼", "惊叫", "痛呼", "嚎叫", "破音"]
+            .iter()
+            .any(|kw| dir.contains(kw))
+    {
+        return ClipDspProfile::Scream;
+    }
+
+    if matches!(
+        sfx.as_str(),
+        "groaning"
+            | "moaning"
+            | "panting"
+            | "sobbing"
+            | "crying loudly"
+            | "whimpering"
+            | "wailing"
+            | "choking"
+    ) || ["[groaning", "[moaning", "[panting", "[sobbing", "[whimpering"]
+        .iter()
+        .any(|tag| annot_lower.contains(tag) || script_lower.contains(tag))
+        || ["呻吟", "痛吟", "低吟", "喘息", "气喘", "抽泣", "呜咽", "闷哼", "哭嚎"]
+            .iter()
+            .any(|kw| dir.contains(kw))
+    {
+        return ClipDspProfile::Groan;
+    }
+
+    if annot_lower.contains("<whisper>")
+        || annot_lower.contains("[whispering]")
+        || ["耳语", "气声", "极轻声"].iter().any(|kw| dir.contains(kw))
+    {
+        return ClipDspProfile::Whisper;
+    }
+
+    ClipDspProfile::Normal
+}
 
 /// 使用 `rubato::FftFixedIn` 将立体声 `f32` 音频高精度重采样到目标采样率。
 pub fn resample_stereo(buf: AudioBufferF32, target_sr: u32) -> Result<AudioBufferF32, AudioError> {
@@ -83,17 +163,36 @@ pub fn resample_stereo(buf: AudioBufferF32, target_sr: u32) -> Result<AudioBuffe
     })
 }
 
-/// 温和裁剪首尾超过 `-52 dBFS` 的纯死寂空白：头部保留 60ms、尾部保留 110ms 完整保护气息与尾音，
-/// 并在起止处施加平滑余弦淡入淡出（Cosine Taper）彻底消除拼接“咔哒”声。
+/// 温和裁剪首尾纯死寂空白，并在起止处施加平滑余弦淡入淡出（Cosine Taper）彻底消除拼接“咔哒”声。
 pub fn trim_silence_and_fade(buf: &mut AudioBufferF32, trim_silence: bool, fade_ms: i32) {
+    trim_silence_and_fade_with_profile(buf, trim_silence, fade_ms, ClipDspProfile::Normal);
+}
+
+/// 支持按发声类型动态调整静音阈值与气口保留时长的首尾裁剪：
+/// - `Normal`：`-52 dBFS`，头保留 60ms / 尾保留 110ms
+/// - `Scream`：`-55 dBFS`，头保留 70ms / 尾保留 160ms（保护嘶吼余韵）
+/// - `Groan` / `Whisper`：`-60 dBFS`，头保留 100ms / 尾保留 200ms/180ms（防止切掉微弱气声与喘息）
+pub fn trim_silence_and_fade_with_profile(
+    buf: &mut AudioBufferF32,
+    trim_silence: bool,
+    fade_ms: i32,
+    profile: ClipDspProfile,
+) {
     let total_frames = buf.num_frames();
     if total_frames == 0 || buf.sample_rate == 0 {
         return;
     }
 
+    let (threshold_db, head_keep_sec, tail_keep_sec) = match profile {
+        ClipDspProfile::Normal => (-52.0_f32, 0.060_f64, 0.110_f64),
+        ClipDspProfile::Scream => (-55.0_f32, 0.070_f64, 0.160_f64),
+        ClipDspProfile::Groan => (-60.0_f32, 0.100_f64, 0.200_f64),
+        ClipDspProfile::Whisper => (-60.0_f32, 0.100_f64, 0.180_f64),
+    };
+
     if trim_silence && buf.duration_sec() >= 0.25 {
         let win_frames = ((buf.sample_rate as f64 * 0.01) as usize).max(64); // 10ms 窗口
-        let threshold_sq = 10.0_f32.powf(-52.0 / 10.0); // -52 dBFS 能量阈值
+        let threshold_sq = 10.0_f32.powf(threshold_db / 10.0);
 
         let mut first_active_frame: Option<usize> = None;
         let mut last_active_frame: Option<usize> = None;
@@ -113,8 +212,8 @@ pub fn trim_silence_and_fade(buf: &mut AudioBufferF32, trim_silence: bool, fade_
         }
 
         if let (Some(fa), Some(la)) = (first_active_frame, last_active_frame) {
-            let head_keep = (buf.sample_rate as f64 * 0.060) as usize; // 60ms
-            let tail_keep = (buf.sample_rate as f64 * 0.110) as usize; // 110ms
+            let head_keep = (buf.sample_rate as f64 * head_keep_sec) as usize;
+            let tail_keep = (buf.sample_rate as f64 * tail_keep_sec) as usize;
             let cut_start = fa.saturating_sub(head_keep);
             let cut_end = (la + tail_keep).min(total_frames);
             if cut_end > cut_start && (cut_start > 0 || cut_end < total_frames) {
@@ -149,18 +248,25 @@ pub fn trim_silence_and_fade(buf: &mut AudioBufferF32, trim_silence: bool, fade_
 
 /// 片段级有效语音段 RMS 温和响度均衡（恒定增益 + tanh 软拐点保护），返回施加的增益 dB。
 pub fn level_clip_rms_in_place(buf: &mut AudioBufferF32) -> f32 {
+    level_clip_rms_with_profile(buf, ClipDspProfile::Normal)
+}
+
+/// 按发声动态类型执行温和 RMS 均衡：保留惨叫的高能量冲击力，以及呻吟/耳语的轻弱质感，不把全部声音拉成一条直线。
+pub fn level_clip_rms_with_profile(buf: &mut AudioBufferF32, profile: ClipDspProfile) -> f32 {
     let total_frames = buf.num_frames();
     if total_frames == 0 || buf.sample_rate == 0 {
         return 0.0;
     }
 
-    let target_dbfs = -19.0_f32;
-    let pull_ratio = 0.80_f32;
-    let min_gain_db = -8.0_f32;
-    let max_gain_db = 10.0_f32;
+    let (target_dbfs, pull_ratio, min_gain_db, max_gain_db, voice_floor_db) = match profile {
+        ClipDspProfile::Normal => (-19.0_f32, 0.80_f32, -8.0_f32, 10.0_f32, -45.0_f32),
+        ClipDspProfile::Scream => (-16.5_f32, 0.45_f32, -3.5_f32, 8.0_f32, -45.0_f32),
+        ClipDspProfile::Groan => (-21.5_f32, 0.35_f32, -6.0_f32, 4.5_f32, -52.0_f32),
+        ClipDspProfile::Whisper => (-23.0_f32, 0.30_f32, -6.0_f32, 3.5_f32, -52.0_f32),
+    };
 
     let win_frames = ((buf.sample_rate as f64 * 0.02) as usize).max(64); // 20ms 窗口
-    let voice_floor_sq = 10.0_f32.powf(-45.0 / 10.0); // > -45 dBFS 视为有效人声帧
+    let voice_floor_sq = 10.0_f32.powf(voice_floor_db / 10.0);
 
     let mut active_sq_sum = 0.0_f64;
     let mut active_win_count = 0usize;
@@ -427,5 +533,45 @@ fn apply_transparent_peak_limiter(buf: &mut AudioBufferF32, ceiling: f32) {
         let r = (buf.samples[f * 2 + 1] * cur_gain).clamp(-ceiling, ceiling);
         buf.samples[f * 2] = l;
         buf.samples[f * 2 + 1] = r;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsp_profile_preserves_contrast_between_scream_and_groan() {
+        let mut scream_seg = Segment::default();
+        scream_seg.vocal_intensity = "scream".to_string();
+        assert_eq!(dsp_profile_for_segment(&scream_seg), ClipDspProfile::Scream);
+
+        let mut groan_seg = Segment::default();
+        groan_seg.sfx_before = "groaning".to_string();
+        assert_eq!(dsp_profile_for_segment(&groan_seg), ClipDspProfile::Groan);
+
+        // 同样偏低电平(-28 dBFS)的音频，Normal 会大幅拉高，而 Groan 只会温和抬升以保留低吟虚弱感
+        let make_quiet = || {
+            let amp = 10.0_f32.powf(-28.0 / 20.0);
+            let sr = 44100u32;
+            let frames = (sr as usize) / 2;
+            let mut samples = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let v = (2.0 * PI * 300.0 * (i as f32) / (sr as f32)).sin() * amp;
+                samples.push(v);
+                samples.push(v);
+            }
+            AudioBufferF32 {
+                sample_rate: sr,
+                channels: 2,
+                samples,
+            }
+        };
+
+        let mut normal_buf = make_quiet();
+        let mut groan_buf = make_quiet();
+        let g_normal = level_clip_rms_with_profile(&mut normal_buf, ClipDspProfile::Normal);
+        let g_groan = level_clip_rms_with_profile(&mut groan_buf, ClipDspProfile::Groan);
+        assert!(g_normal > g_groan + 2.0, "Normal={g_normal}, Groan={g_groan}");
     }
 }

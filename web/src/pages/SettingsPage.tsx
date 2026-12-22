@@ -1150,6 +1150,45 @@ export function SettingsPage() {
                 />
               </label>
             </div>
+
+            <div className="space-y-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-4">
+              <div className="text-xs font-semibold">叫喊 / 呻吟 / 喘息发声表现力增强</div>
+              <div className="flex items-center justify-between gap-4">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium">高表现力发声动态增强（推荐开启）</div>
+                  <div className="text-[11px] text-[var(--nv-text-muted)]">
+                    对惨叫、呻吟、喘息片段自动提高采样温度、关闭文本规整、跳过角色平稳默认指令，并把短喊与紧邻同角色台词合并合成。
+                  </div>
+                </div>
+                <UiSwitch
+                  checked={draft.fish.expressive_vocalization_boost ?? true}
+                  onCheckedChange={(checked) =>
+                    setDraft({
+                      ...draft,
+                      fish: { ...draft.fish, expressive_vocalization_boost: checked },
+                    })
+                  }
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4 border-t border-[var(--nv-border)] pt-3">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-medium">高张力发声片段按需路由至 Drama 3（付费演绎模型）</div>
+                  <div className="text-[11px] text-[var(--nv-text-muted)]">
+                    关闭时全书严格使用默认模型；开启后仅叫喊/呻吟类极少数片段自动切换至 drama-3 提升戏剧张力，其余片段不变。
+                  </div>
+                </div>
+                <UiSwitch
+                  checked={draft.fish.route_vocalization_to_drama ?? false}
+                  onCheckedChange={(checked) =>
+                    setDraft({
+                      ...draft,
+                      fish: { ...draft.fish, route_vocalization_to_drama: checked },
+                    })
+                  }
+                />
+              </div>
+            </div>
+
             <button
               onClick={handleTestFish}
               disabled={busy}

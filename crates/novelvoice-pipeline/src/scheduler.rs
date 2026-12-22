@@ -2,9 +2,10 @@
 
 use novelvoice_audio::probe_duration_fast;
 use novelvoice_core::{
-    FishAudioClient, FishErrorKind, InlineDictItem, SynthesizeRequest,
-    compute_scene_carry_emotions, extract_paragraph_key, render_merged_segments_for_fish,
-    render_segment_for_fish, resolve_voice_for_character,
+    EffectiveTtsParams, FishAudioClient, FishErrorKind, InlineDictItem, SynthesizeRequest,
+    compute_scene_carry_emotions, extract_paragraph_key, infer_vocal_intensity,
+    is_short_vocalization_lead, render_merged_segments_for_fish, render_segment_for_fish,
+    resolve_tts_params_for_segments, resolve_voice_for_character,
 };
 use novelvoice_domain::{
     AppConfig, Book, Chapter, Clip, ClipStatus, Segment, SegmentType, UsageLog, VoiceAssignment,
@@ -47,7 +48,7 @@ pub struct SynthesisSummary {
 pub struct PreparedChapterClips {
     pub clips: Vec<Clip>,
     pub dict_items_by_clip: HashMap<String, Vec<InlineDictItem>>,
-    pub prosody_by_clip: HashMap<String, (f64, f64)>,
+    pub tts_params_by_clip: HashMap<String, EffectiveTtsParams>,
 }
 
 pub struct SynthesisScheduler {
@@ -127,8 +128,9 @@ impl SynthesisScheduler {
         };
         let wants_subtitles =
             self.config.subtitle.export_srt || self.config.subtitle.export_lrc;
-        let merge_enabled = fish_cfg.merge_short_narration
-            && !(wants_subtitles && self.config.subtitle.disable_merge_for_exact_timing);
+        let strict_exact_timing =
+            wants_subtitles && self.config.subtitle.disable_merge_for_exact_timing;
+        let merge_enabled = fish_cfg.merge_short_narration && !strict_exact_timing;
         let merge_limit = fish_cfg.merge_max_chars.max(120);
         let valid_sfx = self.catalog.sfx();
 
@@ -166,41 +168,50 @@ impl SynthesisScheduler {
                 continue;
             }
             let can_append = if let Some((prev_segs, prev_va, true)) = groups.last() {
-                if !merge_enabled {
+                let prev_seg = prev_segs.last().unwrap();
+                let seg_text_len = |s: &Segment| -> usize {
+                    if !s.tts_script.trim().is_empty() {
+                        s.tts_script.trim().chars().count()
+                    } else if s.annotated_text.trim().is_empty() {
+                        s.raw_text.trim().chars().count()
+                    } else {
+                        s.annotated_text.trim().chars().count()
+                    }
+                };
+                let prev_chars: usize = prev_segs.iter().map(seg_text_len).sum();
+                let next_len = seg_text_len(seg);
+                let prev_len = seg_text_len(prev_seg);
+
+                let same_voice = prev_seg.speaker_id == seg.speaker_id
+                    && prev_va.reference_id == va.reference_id
+                    && (prev_va.speed - va.speed).abs() <= 1e-3
+                    && (prev_va.volume_db - va.volume_db).abs() <= 1e-3
+                    && prev_va.default_direction.trim() == va.default_direction.trim();
+
+                // 专项优化：极短叫喊/呻吟（如「啊！」「呃……」）紧接同角色台词时，优先合并成单次请求，
+                // 让 TTS 借助下文语境产生真实爆发力与呼吸衔接，彻底避免孤立单字干读。
+                let attach_short_vocalization = !strict_exact_timing
+                    && fish_cfg.expressive_vocalization_boost
+                    && prev_segs.len() == 1
+                    && is_short_vocalization_lead(prev_seg)
+                    && seg.seg_type == SegmentType::Dialogue
+                    && same_voice
+                    && prev_seg.pause_after_ms < 450
+                    && (prev_chars + next_len) <= merge_limit;
+
+                if attach_short_vocalization {
+                    true
+                } else if !merge_enabled {
                     false
                 } else {
-                    let prev_seg = prev_segs.last().unwrap();
-                    let prev_chars: usize = prev_segs
-                        .iter()
-                        .map(|s| {
-                            if s.annotated_text.trim().is_empty() {
-                                s.raw_text.trim().chars().count()
-                            } else {
-                                s.annotated_text.trim().chars().count()
-                            }
-                        })
-                        .sum();
-                    let next_len = if seg.annotated_text.trim().is_empty() {
-                        seg.raw_text.trim().chars().count()
-                    } else {
-                        seg.annotated_text.trim().chars().count()
-                    };
-                    let prev_len = if prev_seg.annotated_text.trim().is_empty() {
-                        prev_seg.raw_text.trim().chars().count()
-                    } else {
-                        prev_seg.annotated_text.trim().chars().count()
-                    };
-
-                    let same_voice = prev_seg.speaker_id == seg.speaker_id
-                        && prev_va.reference_id == va.reference_id
-                        && (prev_va.speed - va.speed).abs() <= 1e-3
-                        && (prev_va.volume_db - va.volume_db).abs() <= 1e-3
-                        && prev_va.default_direction.trim() == va.default_direction.trim();
+                    let prev_intensity = infer_vocal_intensity(prev_seg);
+                    let next_intensity = infer_vocal_intensity(seg);
 
                     let basic_ok = !matches!(prev_seg.seg_type, SegmentType::Title | SegmentType::SceneBreak)
                         && !matches!(seg.seg_type, SegmentType::Title | SegmentType::SceneBreak)
                         && prev_seg.pause_after_ms < 750
                         && same_voice
+                        && prev_intensity == next_intensity
                         && (seg.sfx_before.is_empty() || !valid_sfx.contains(&seg.sfx_before))
                         && (prev_seg.emotion.trim().is_empty()
                             || seg.emotion.trim().is_empty()
@@ -239,12 +250,11 @@ impl SynthesisScheduler {
         // 3. 构造 Leader Clip 与 Follower SKIPPED Clip
         let mut clips = Vec::new();
         let mut dict_items_by_clip = HashMap::new();
-        let mut prosody_by_clip = HashMap::new();
+        let mut tts_params_by_clip = HashMap::new();
 
         for (group_segs, va, is_speakable) in groups {
             let leader = &group_segs[0];
             let leader_clip_id = format!("clip_{}", leader.id);
-            prosody_by_clip.insert(leader_clip_id.clone(), (va.speed, va.volume_db));
 
             if !is_speakable {
                 clips.push(Clip {
@@ -259,9 +269,25 @@ impl SynthesisScheduler {
                 continue;
             }
 
-            let rendered = render_merged_segments_for_fish(
+            let mut eff_params = resolve_tts_params_for_segments(
                 &group_segs,
                 model_id,
+                va.speed,
+                va.volume_db,
+                fish_cfg,
+                &self.catalog,
+            );
+            eff_params.latency = self
+                .fish_client
+                .resolve_safe_latency(&eff_params.model_id, &eff_params.latency);
+            // 保持原逻辑：普通片段沿用章节级 safe_latency（防止无谓改变默认行为）
+            if eff_params.model_id == model_id {
+                eff_params.latency = safe_latency.clone();
+            }
+
+            let rendered = render_merged_segments_for_fish(
+                &group_segs,
+                &eff_params.model_id,
                 &self.catalog,
                 Some(&va),
                 &dict_entries,
@@ -272,17 +298,17 @@ impl SynthesisScheduler {
             let cache_key = compute_clip_cache_key(&ClipCacheKeyInput {
                 rendered_text: &rendered.text,
                 reference_id: &va.reference_id,
-                fish_model: model_id,
-                speed: va.speed,
-                volume_db: va.volume_db,
-                latency: &safe_latency,
-                normalize: fish_cfg.normalize,
+                fish_model: &eff_params.model_id,
+                speed: eff_params.speed,
+                volume_db: eff_params.volume_db,
+                latency: &eff_params.latency,
+                normalize: eff_params.normalize,
                 audio_format: &fish_cfg.format,
                 mp3_bitrate: fish_cfg.mp3_bitrate,
                 sample_rate: fish_cfg.sample_rate,
                 dict_hash: &rendered.dict_hash,
-                temperature: Some(fish_cfg.temperature),
-                top_p: Some(fish_cfg.top_p),
+                temperature: Some(eff_params.temperature),
+                top_p: Some(eff_params.top_p),
             });
 
             let cached_path = if bypass_cache {
@@ -302,6 +328,8 @@ impl SynthesisScheduler {
                 (ClipStatus::Pending, String::new(), 0.0)
             };
 
+            let eff_model_for_clip = eff_params.model_id.clone();
+            tts_params_by_clip.insert(leader_clip_id.clone(), eff_params);
             dict_items_by_clip.insert(leader_clip_id.clone(), rendered.inline_dict_items);
             clips.push(Clip {
                 id: leader_clip_id.clone(),
@@ -309,7 +337,7 @@ impl SynthesisScheduler {
                 segment_id: leader.id.clone(),
                 rendered_text: rendered.text,
                 reference_id: va.reference_id.clone(),
-                fish_model: model_id.to_string(),
+                fish_model: eff_model_for_clip.clone(),
                 cache_key,
                 file_path,
                 duration_sec,
@@ -324,7 +352,7 @@ impl SynthesisScheduler {
                     chapter_id: chapter.id.clone(),
                     segment_id: follower.id.clone(),
                     reference_id: va.reference_id.clone(),
-                    fish_model: model_id.to_string(),
+                    fish_model: eff_model_for_clip.clone(),
                     cache_key: format!("merged:{leader_clip_id}"),
                     status: ClipStatus::Skipped,
                     ..Default::default()
@@ -336,7 +364,7 @@ impl SynthesisScheduler {
         Ok(PreparedChapterClips {
             clips,
             dict_items_by_clip,
-            prosody_by_clip,
+            tts_params_by_clip,
         })
     }
 
@@ -398,7 +426,7 @@ impl SynthesisScheduler {
 
         let summary_shared = Arc::new(Mutex::new(summary));
         let dict_map = Arc::new(prepared.dict_items_by_clip);
-        let prosody_map = Arc::new(prepared.prosody_by_clip);
+        let tts_params_map = Arc::new(prepared.tts_params_by_clip);
         let chapter_id = chapter.id.clone();
 
         let mut handles = Vec::with_capacity(pending.len());
@@ -411,7 +439,7 @@ impl SynthesisScheduler {
             let gate = Arc::clone(&control_gate);
             let sum_m = Arc::clone(&summary_shared);
             let dicts = Arc::clone(&dict_map);
-            let prosodies = Arc::clone(&prosody_map);
+            let params_map = Arc::clone(&tts_params_map);
             let ch_id = chapter_id.clone();
             let cb = on_clip_done.clone();
             let step_label = format!(
@@ -458,7 +486,20 @@ impl SynthesisScheduler {
                         .repo
                         .update_clip_result(&clip.id, ClipStatus::Running, None, None, Some(attempts), None);
 
-                    let (speed, volume_db) = prosodies.get(&clip.id).copied().unwrap_or((1.0, 0.0));
+                    let eff = params_map.get(&clip.id);
+                    let (speed, volume_db, latency, normalize, temperature, top_p) =
+                        if let Some(p) = eff {
+                            (
+                                p.speed,
+                                p.volume_db,
+                                Some(p.latency.clone()),
+                                Some(p.normalize),
+                                Some(p.temperature),
+                                Some(p.top_p),
+                            )
+                        } else {
+                            (1.0, 0.0, None, None, None, None)
+                        };
                     let inline_dict_items = dicts.get(&clip.id).cloned().unwrap_or_default();
 
                     let synth_req = SynthesizeRequest {
@@ -467,6 +508,10 @@ impl SynthesisScheduler {
                         model_id: Some(clip.fish_model.clone()),
                         speed,
                         volume_db,
+                        latency,
+                        normalize,
+                        temperature,
+                        top_p,
                         inline_dict_items,
                         chapter_id: ch_id.clone(),
                         clip_id: clip.id.clone(),

@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS segments (
     speaker_id       TEXT NOT NULL REFERENCES characters(id),
     raw_text         TEXT NOT NULL,
     annotated_text   TEXT NOT NULL,
+    tts_script       TEXT DEFAULT '',
+    vocal_intensity  TEXT DEFAULT '',
     emotion          TEXT DEFAULT '',
     direction        TEXT DEFAULT '',
     sfx_before       TEXT DEFAULT '',
@@ -280,6 +282,14 @@ impl ProjectDatabase {
             ("ref_image_locked", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             Self::ensure_column(conn, "characters", col, def)?;
+        }
+
+        // Segments v2.1 expressive vocalization columns (叫喊/呻吟演绎脚本与发声动态强度)
+        for (col, def) in [
+            ("tts_script", "TEXT DEFAULT ''"),
+            ("vocal_intensity", "TEXT DEFAULT ''"),
+        ] {
+            Self::ensure_column(conn, "segments", col, def)?;
         }
 
         let _ = conn.execute("UPDATE book SET schema_version = 2 WHERE schema_version < 2", []);

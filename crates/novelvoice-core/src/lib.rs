@@ -12,8 +12,8 @@ pub mod storyboard;
 pub mod voice_resolver;
 
 pub use annotator::{
-    AnnotationResult, ChunkProgressHook, NovelAnnotator, sanitize_inline_tags,
-    strip_allowed_inline_tags, validate_verbatim,
+    AnnotationResult, ChunkProgressHook, NovelAnnotator, normalize_vocal_intensity,
+    sanitize_inline_tags, sanitize_vocal_tts_script, strip_allowed_inline_tags, validate_verbatim,
 };
 pub use control::{InflightGuard, InflightKind, TaskControlGate};
 pub use fish_client::{
@@ -37,9 +37,11 @@ pub use llm_client::{
     RequestEventHook, RouteEventHook, build_chat_url, build_endpoint_url, extract_and_repair_json,
 };
 pub use renderer::{
-    InlineDictItem, RenderedPayload, compute_scene_carry_emotions, extract_paragraph_key,
-    is_speakable_text, match_pronunciation_dict, render_merged_segments_for_fish,
-    render_segment_for_fish, strip_outer_quotes,
+    EffectiveTtsParams, InlineDictItem, RenderedPayload, VocalIntensity,
+    compute_scene_carry_emotions, extract_paragraph_key, infer_vocal_intensity,
+    is_short_vocalization_lead, is_speakable_text, match_pronunciation_dict,
+    render_merged_segments_for_fish, render_segment_for_fish, resolve_tts_params_for_segments,
+    strip_outer_quotes,
 };
 pub use segmenter::{SegmentOptions, is_scene_break, segment_chapter};
 pub use storyboard::{
