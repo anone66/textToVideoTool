@@ -296,11 +296,10 @@ pub fn build_subtitle_cues(
         if cues[i].end_ms <= cues[i].start_ms {
             cues[i].end_ms = cues[i].start_ms + 100;
         }
-        if let Some(ns) = next_start {
-            if cues[i].end_ms > ns {
+        if let Some(ns) = next_start
+            && cues[i].end_ms > ns {
                 cues[i].end_ms = ns.max(cues[i].start_ms + 1);
             }
-        }
     }
 
     cues
@@ -335,9 +334,9 @@ pub fn write_srt_file(cues: &[SubtitleCue], path: &Path) -> Result<(), AudioErro
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("srt.tmp");
+    let tmp = novelvoice_infra::unique_temp_path(path, "srt");
     fs::write(&tmp, format_srt(cues).as_bytes())?;
-    fs::rename(&tmp, path)?;
+    novelvoice_infra::replace_file_atomic(&tmp, path)?;
     Ok(())
 }
 
@@ -379,9 +378,9 @@ pub fn write_lrc_file(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("lrc.tmp");
+    let tmp = novelvoice_infra::unique_temp_path(path, "lrc");
     fs::write(&tmp, format_lrc(cues, meta).as_bytes())?;
-    fs::rename(&tmp, path)?;
+    novelvoice_infra::replace_file_atomic(&tmp, path)?;
     Ok(())
 }
 
@@ -399,8 +398,10 @@ pub fn align_shots_to_timeline(
         .map(|e| (e.segment_id.as_str(), e))
         .collect();
 
-    // 1. 先按覆盖的首尾片段确定原始起止时间
+    // 1. 先重置并按覆盖的首尾片段确定原始起止时间（避免残留旧时间戳污染）
     for shot in shots.iter_mut() {
+        shot.start_ms = 0;
+        shot.end_ms = 0;
         let mut min_s: Option<u64> = None;
         let mut max_e: Option<u64> = None;
         for sid in &shot.segment_ids {
@@ -415,14 +416,12 @@ pub fn align_shots_to_timeline(
         }
     }
 
-    // 2. 首镜从 0 开始无缝承接，相邻镜头首尾衔接，末镜延展到音频总时长
-    let dur = total_duration_ms.max(
-        shots
-            .iter()
-            .map(|s| s.end_ms)
-            .max()
-            .unwrap_or(0),
-    );
+    // 2. 首镜从 0 开始无缝承接，相邻镜头首尾衔接，末镜对齐音频总时长
+    let dur = if total_duration_ms > 0 {
+        total_duration_ms
+    } else {
+        shots.iter().map(|s| s.end_ms).max().unwrap_or(0)
+    };
     if dur == 0 {
         return;
     }

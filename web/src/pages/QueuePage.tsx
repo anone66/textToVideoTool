@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
   AudioLines,
@@ -67,7 +68,23 @@ export function QueuePage() {
     refreshProxyRoutes,
     clearTraces,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      activeProject: s.activeProject,
+      queues: s.queues,
+      activeQueueId: s.activeQueueId,
+      setActiveQueueId: s.setActiveQueueId,
+      upsertQueueSnapshot: s.upsertQueueSnapshot,
+      removeQueue: s.removeQueue,
+      llmTraces: s.llmTraces,
+      fishTraces: s.fishTraces,
+      imageTraces: s.imageTraces,
+      refreshProxyRoutes: s.refreshProxyRoutes,
+      clearTraces: s.clearTraces,
+      notify: s.notify,
+    }))
+  );
 
   const [traceTab, setTraceTab] = useState<"llm" | "fish" | "image">("llm");
   const [traceScope, setTraceScope] = useState<"queue" | "all">("queue");
@@ -733,14 +750,14 @@ export function QueuePage() {
                   暂无生图 API 请求记录
                 </div>
               ) : (
-                [...scopedImageTraces].reverse().map((ev, i) => {
+                [...scopedImageTraces].reverse().map((ev) => {
                   const st = TRACE_STATUS_BADGE[ev.status] ?? {
                     label: ev.status,
                     cls: "bg-slate-500/10 text-slate-500",
                   };
                   return (
                     <div
-                      key={`${ev.queue_id}-${ev.request_id}-${i}`}
+                      key={`${ev.queue_id}-${ev.request_id}`}
                       className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-2.5 space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -781,14 +798,14 @@ export function QueuePage() {
                   暂无 Fish Audio 语音请求记录
                 </div>
               ) : (
-                [...scopedFishTraces].reverse().map((ev, i) => {
+                [...scopedFishTraces].reverse().map((ev) => {
                   const st = TRACE_STATUS_BADGE[ev.status] ?? {
                     label: ev.status,
                     cls: "bg-slate-500/10 text-slate-500",
                   };
                   return (
                     <div
-                      key={`${ev.queue_id}-${ev.request_id}-${i}`}
+                      key={`${ev.queue_id}-${ev.request_id}`}
                       className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-2.5 space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -829,14 +846,14 @@ export function QueuePage() {
                 暂无 LLM 批注请求记录
               </div>
             ) : (
-              [...scopedLlmTraces].reverse().map((ev, i) => {
+              [...scopedLlmTraces].reverse().map((ev) => {
                 const st = TRACE_STATUS_BADGE[ev.status] ?? {
                   label: ev.status,
                   cls: "bg-slate-500/10 text-slate-500",
                 };
                 return (
                   <div
-                    key={`${ev.queue_id}-${ev.request_id}-${ev.attempt}-${i}`}
+                    key={`${ev.queue_id}-${ev.request_id}`}
                     className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface)] p-2.5 space-y-1"
                   >
                     <div className="flex items-center justify-between gap-2">

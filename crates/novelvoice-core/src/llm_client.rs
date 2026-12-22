@@ -113,29 +113,25 @@ pub struct LlmCallMeta {
 /// 从 LLM 输出中提取并尽可能修复 JSON 对象（去除 <think>、Markdown 代码块与截断括号补全）。
 pub fn extract_and_repair_json(raw_text: &str) -> Result<Value, String> {
     let mut cleaned = think_tag_re().replace_all(raw_text, "").trim().to_string();
-    if let Some(cap) = code_fence_re().captures(&cleaned) {
-        if let Some(m) = cap.get(1) {
+    if let Some(cap) = code_fence_re().captures(&cleaned)
+        && let Some(m) = cap.get(1) {
             cleaned = m.as_str().trim().to_string();
         }
-    }
 
-    if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
-        if v.is_object() {
+    if let Ok(v) = serde_json::from_str::<Value>(&cleaned)
+        && v.is_object() {
             return Ok(v);
         }
-    }
 
-    if let (Some(first), Some(last)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        if last > first {
+    if let (Some(first), Some(last)) = (cleaned.find('{'), cleaned.rfind('}'))
+        && last > first {
             let cand = &cleaned[first..=last];
-            if let Ok(v) = serde_json::from_str::<Value>(cand) {
-                if v.is_object() {
+            if let Ok(v) = serde_json::from_str::<Value>(cand)
+                && v.is_object() {
                     return Ok(v);
                 }
-            }
             cleaned = cand.to_string();
         }
-    }
 
     if let Some(first) = cleaned.find('{') {
         let mut snippet = cleaned[first..].trim_end().to_string();
@@ -160,11 +156,10 @@ pub fn extract_and_repair_json(raw_text: &str) -> Result<Value, String> {
                 match ch {
                     '{' => stack.push('}'),
                     '[' => stack.push(']'),
-                    '}' | ']' => {
-                        if stack.last() == Some(&ch) {
+                    '}' | ']'
+                        if stack.last() == Some(&ch) => {
                             stack.pop();
                         }
-                    }
                     _ => {}
                 }
             }
@@ -176,11 +171,10 @@ pub fn extract_and_repair_json(raw_text: &str) -> Result<Value, String> {
         for ch in stack.into_iter().rev() {
             snippet.push(ch);
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&snippet) {
-            if v.is_object() {
+        if let Ok(v) = serde_json::from_str::<Value>(&snippet)
+            && v.is_object() {
                 return Ok(v);
             }
-        }
     }
 
     let preview: String = raw_text.chars().take(200).collect();
@@ -291,11 +285,10 @@ fn build_request_payload(
                     payload["response_format"] = json!({"type": "json_object"});
                 }
             }
-            if let Some(effort) = &profile.reasoning_effort {
-                if !effort.trim().is_empty() {
+            if let Some(effort) = &profile.reasoning_effort
+                && !effort.trim().is_empty() {
                     payload["reasoning_effort"] = json!(effort.trim());
                 }
-            }
             payload
         }
         LlmApiFormat::OpenaiResponses => {
@@ -328,11 +321,10 @@ fn build_request_payload(
                     payload["text"] = json!({ "format": { "type": "json_object" } });
                 }
             }
-            if let Some(effort) = &profile.reasoning_effort {
-                if !effort.trim().is_empty() {
+            if let Some(effort) = &profile.reasoning_effort
+                && !effort.trim().is_empty() {
                     payload["reasoning"] = json!({ "effort": effort.trim() });
                 }
-            }
             payload
         }
         LlmApiFormat::Anthropic => {
@@ -345,8 +337,8 @@ fn build_request_payload(
                 } else {
                     "user"
                 };
-                if let Some(last) = merged.last_mut() {
-                    if last.get("role").and_then(Value::as_str) == Some(role) {
+                if let Some(last) = merged.last_mut()
+                    && last.get("role").and_then(Value::as_str) == Some(role) {
                         let prev = last
                             .get("content")
                             .and_then(Value::as_str)
@@ -355,8 +347,15 @@ fn build_request_payload(
                         last["content"] = json!(format!("{prev}\n\n{}", m.content));
                         continue;
                     }
-                }
                 merged.push(json!({ "role": role, "content": m.content }));
+            }
+            if merged
+                .first()
+                .and_then(|v| v.get("role"))
+                .and_then(Value::as_str)
+                != Some("user")
+            {
+                merged.insert(0, json!({ "role": "user", "content": "请按要求处理以下内容。" }));
             }
             let mut payload = json!({
                 "model": profile.model,
@@ -364,7 +363,14 @@ fn build_request_payload(
                 "messages": merged,
             });
             if !system.is_empty() {
-                payload["system"] = json!(system);
+                // 启用 Anthropic Prompt Caching（ephemeral），跨批/跨章显著节省输入 Token 费用与首字延迟
+                payload["system"] = json!([
+                    {
+                        "type": "text",
+                        "text": system,
+                        "cache_control": { "type": "ephemeral" }
+                    }
+                ]);
             }
             if !is_reasoning {
                 payload["temperature"] = json!(profile.temperature);
@@ -419,22 +425,20 @@ struct ParsedProviderOutput {
 }
 
 fn extract_responses_text(parsed: &Value) -> String {
-    if let Some(s) = parsed.get("output_text").and_then(Value::as_str) {
-        if !s.is_empty() {
+    if let Some(s) = parsed.get("output_text").and_then(Value::as_str)
+        && !s.is_empty() {
             return s.to_string();
         }
-    }
     let mut parts = Vec::new();
     if let Some(outputs) = parsed.get("output").and_then(Value::as_array) {
         for item in outputs {
             if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
                 for block in content_arr {
                     let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(btype, "output_text" | "text" | "") {
-                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    if matches!(btype, "output_text" | "text" | "")
+                        && let Some(t) = block.get("text").and_then(Value::as_str) {
                             parts.push(t.to_string());
                         }
-                    }
                 }
             } else if let Some(t) = item.get("text").and_then(Value::as_str) {
                 parts.push(t.to_string());
@@ -535,11 +539,10 @@ fn parse_provider_response(
     body_text: &str,
     fallback_model: &str,
 ) -> Result<ParsedProviderOutput, LlmError> {
-    if api_format == LlmApiFormat::OpenaiResponses {
-        if let Some(sse) = parse_responses_sse_if_applicable(body_text, fallback_model) {
+    if api_format == LlmApiFormat::OpenaiResponses
+        && let Some(sse) = parse_responses_sse_if_applicable(body_text, fallback_model) {
             return Ok(sse);
         }
-    }
 
     let parsed: Value = serde_json::from_str(body_text)
         .map_err(|e| LlmError::new(format!("LLM 响应非合法 JSON：{e}"), Some(200), true))?;
@@ -615,11 +618,10 @@ fn parse_provider_response(
             let mut parts = Vec::new();
             if let Some(arr) = parsed.get("content").and_then(Value::as_array) {
                 for block in arr {
-                    if block.get("type").and_then(Value::as_str) == Some("text") {
-                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    if block.get("type").and_then(Value::as_str) == Some("text")
+                        && let Some(t) = block.get("text").and_then(Value::as_str) {
                             parts.push(t.to_string());
                         }
-                    }
                 }
             }
             let model = parsed
@@ -918,47 +920,59 @@ impl LlmClient {
                     });
 
                     if status == 200 {
-                        let out = parse_provider_response(
+                        match parse_provider_response(
                             active_format,
                             &body_text,
                             &self.profile.model,
-                        )?;
+                        ) {
+                            Ok(out) => {
+                                self.emit_req(LlmRequestEvent {
+                                    queue_id: String::new(),
+                                    request_id,
+                                    step_label: meta.step_label,
+                                    stage: meta.stage,
+                                    status: "done".to_string(),
+                                    model: out.model.clone(),
+                                    url,
+                                    attempt,
+                                    max_attempts,
+                                    proxy_mode: self.resolved_proxy.mode.clone(),
+                                    uses_proxy: self.resolved_proxy.uses_proxy,
+                                    proxy_url: self.resolved_proxy.display_proxy(),
+                                    route_reason: self.resolved_proxy.reason.clone(),
+                                    latency_ms: ms,
+                                    http_status: Some(200),
+                                    prompt_tokens: out.prompt_tokens,
+                                    cached_tokens: out.cached_tokens,
+                                    completion_tokens: out.completion_tokens,
+                                    chapter_id: meta.chapter_id,
+                                    chunk_index: meta.chunk_index,
+                                    chunk_total: meta.chunk_total,
+                                    message: format!("{ms} ms"),
+                                });
 
-                        self.emit_req(LlmRequestEvent {
-                            queue_id: String::new(),
-                            request_id,
-                            step_label: meta.step_label,
-                            stage: meta.stage,
-                            status: "done".to_string(),
-                            model: out.model.clone(),
-                            url,
-                            attempt,
-                            max_attempts,
-                            proxy_mode: self.resolved_proxy.mode.clone(),
-                            uses_proxy: self.resolved_proxy.uses_proxy,
-                            proxy_url: self.resolved_proxy.display_proxy(),
-                            route_reason: self.resolved_proxy.reason.clone(),
-                            latency_ms: ms,
-                            http_status: Some(200),
-                            prompt_tokens: out.prompt_tokens,
-                            cached_tokens: out.cached_tokens,
-                            completion_tokens: out.completion_tokens,
-                            chapter_id: meta.chapter_id,
-                            chunk_index: meta.chunk_index,
-                            chunk_total: meta.chunk_total,
-                            message: format!("{ms} ms"),
-                        });
-
-                        return Ok(LlmResponse {
-                            content: out.content,
-                            model: out.model,
-                            prompt_tokens: out.prompt_tokens,
-                            completion_tokens: out.completion_tokens,
-                            cached_tokens: out.cached_tokens,
-                            latency_ms: ms,
-                            uses_proxy: self.resolved_proxy.uses_proxy,
-                            proxy_url: self.resolved_proxy.display_proxy(),
-                        });
+                                return Ok(LlmResponse {
+                                    content: out.content,
+                                    model: out.model,
+                                    prompt_tokens: out.prompt_tokens,
+                                    completion_tokens: out.completion_tokens,
+                                    cached_tokens: out.cached_tokens,
+                                    latency_ms: ms,
+                                    uses_proxy: self.resolved_proxy.uses_proxy,
+                                    proxy_url: self.resolved_proxy.display_proxy(),
+                                });
+                            }
+                            Err(parse_err) => {
+                                let retryable = parse_err.retryable;
+                                last_err = Some(parse_err);
+                                if !retryable || attempt >= max_attempts {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt)))
+                                    .await;
+                                continue;
+                            }
+                        }
                     }
 
                     // 若站点停用 /chat/completions 并要求改用 /responses，自动切换为 Responses API 重试

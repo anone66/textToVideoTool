@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Music, Play, Plus, Trash2, Volume2 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { UiSelect, UiSlider } from "@/components/ui";
 import { api, pickFile } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
@@ -13,7 +14,16 @@ export function BgmPage() {
     refreshActiveProject,
     playSingle,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      bgmTracks: s.bgmTracks,
+      setBgmTracks: s.setBgmTracks,
+      activeProject: s.activeProject,
+      refreshActiveProject: s.refreshActiveProject,
+      playSingle: s.playSingle,
+      notify: s.notify,
+    }))
+  );
 
   const [bgmVolumeDraft, setBgmVolumeDraft] = useState<number>(
     activeProject?.book.bgm_volume_db ?? -18

@@ -157,7 +157,13 @@ CREATE TABLE IF NOT EXISTS storyboard_shots (
     updated_at         TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shots_chapter_order ON storyboard_shots(chapter_id, shot_index);
+CREATE INDEX IF NOT EXISTS idx_clips_cache_key ON clips(cache_key);
+CREATE INDEX IF NOT EXISTS idx_clips_segment_id ON clips(segment_id);
+CREATE INDEX IF NOT EXISTS idx_segments_speaker ON segments(speaker_id);
+CREATE INDEX IF NOT EXISTS idx_usage_logs_provider ON usage_logs(provider);
 "#;
+
+const CURRENT_DB_USER_VERSION: i32 = 4;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -173,21 +179,48 @@ pub enum StorageError {
 
 pub struct ProjectDatabase {
     pub db_path: PathBuf,
-    write_lock: Mutex<()>,
+    writer: Option<Mutex<Connection>>,
+    reader: Mutex<Connection>,
 }
 
 impl ProjectDatabase {
+    fn open_writer_conn(db_path: &Path) -> Result<Connection, StorageError> {
+        let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
+        Ok(conn)
+    }
+
+    fn open_reader_conn(db_path: &Path) -> Result<Connection, StorageError> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        let _ = conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -8000;");
+        Ok(conn)
+    }
+
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let db = Self {
+        let mut writer_conn = Self::open_writer_conn(&db_path)?;
+        Self::init_schema_if_needed(&mut writer_conn)?;
+        let reader_conn =
+            Self::open_reader_conn(&db_path).or_else(|_| Self::open_writer_conn(&db_path))?;
+        Ok(Self {
             db_path,
-            write_lock: Mutex::new(()),
-        };
-        db.init_schema()?;
-        Ok(db)
+            writer: Some(Mutex::new(writer_conn)),
+            reader: Mutex::new(reader_conn),
+        })
     }
 
     pub fn open_readonly(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -198,34 +231,25 @@ impl ProjectDatabase {
                 db_path.display()
             )));
         }
+        let reader_conn = Self::open_reader_conn(&db_path)?;
         Ok(Self {
             db_path,
-            write_lock: Mutex::new(()),
+            writer: None,
+            reader: Mutex::new(reader_conn),
         })
     }
 
-    fn connect(&self) -> Result<Connection, StorageError> {
-        let conn = Connection::open(&self.db_path)?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        Ok(conn)
-    }
-
-    fn connect_readonly(&self) -> Result<Connection, StorageError> {
-        let conn = Connection::open_with_flags(
-            &self.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        Ok(conn)
-    }
-
-    fn init_schema(&self) -> Result<(), StorageError> {
-        self.with_write(|conn| {
-            conn.execute_batch(SCHEMA_SQL)?;
-            Self::run_migrations(conn)?;
-            Ok(())
-        })
+    fn init_schema_if_needed(conn: &mut Connection) -> Result<(), StorageError> {
+        let current_ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if current_ver >= CURRENT_DB_USER_VERSION {
+            return Ok(());
+        }
+        conn.execute_batch(SCHEMA_SQL)?;
+        Self::run_migrations(conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {CURRENT_DB_USER_VERSION};"))?;
+        Ok(())
     }
 
     fn ensure_column(
@@ -292,6 +316,12 @@ impl ProjectDatabase {
             Self::ensure_column(conn, "segments", col, def)?;
         }
 
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_clips_cache_key ON clips(cache_key);
+             CREATE INDEX IF NOT EXISTS idx_clips_segment_id ON clips(segment_id);
+             CREATE INDEX IF NOT EXISTS idx_segments_speaker ON segments(speaker_id);
+             CREATE INDEX IF NOT EXISTS idx_usage_logs_provider ON usage_logs(provider);",
+        )?;
         let _ = conn.execute("UPDATE book SET schema_version = 2 WHERE schema_version < 2", []);
         Ok(())
     }
@@ -300,9 +330,7 @@ impl ProjectDatabase {
     where
         F: FnOnce(&Connection) -> Result<T, StorageError>,
     {
-        let conn = self
-            .connect_readonly()
-            .or_else(|_| self.connect())?;
+        let conn = self.reader.lock();
         f(&conn)
     }
 
@@ -310,8 +338,12 @@ impl ProjectDatabase {
     where
         F: FnOnce(&mut Connection) -> Result<T, StorageError>,
     {
-        let _guard = self.write_lock.lock();
-        let mut conn = self.connect()?;
-        f(&mut conn)
+        if let Some(writer) = &self.writer {
+            let mut conn = writer.lock();
+            f(&mut conn)
+        } else {
+            let mut conn = Self::open_writer_conn(&self.db_path)?;
+            f(&mut conn)
+        }
     }
 }

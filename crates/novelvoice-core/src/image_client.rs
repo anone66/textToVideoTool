@@ -120,6 +120,15 @@ pub fn detect_image_mime_and_ext(bytes: &[u8]) -> (&'static str, &'static str) {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return ("image/webp", "webp");
     }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return ("image/gif", "gif");
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return ("image/bmp", "bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return ("image/avif", "avif");
+    }
     ("image/png", "png")
 }
 
@@ -271,26 +280,24 @@ pub fn map_aspect_ratio_for_pipi(aspect_ratio: &str) -> String {
         return "1024x1024".to_string();
     }
     // 支持 W:H 比例写法（如 16:9 / 9:16 / 4:3 / 3:4）
-    if let Some((w, h)) = trimmed.split_once(':') {
-        if !w.is_empty()
+    if let Some((w, h)) = trimmed.split_once(':')
+        && !w.is_empty()
             && !h.is_empty()
             && w.chars().all(|c| c.is_ascii_digit())
             && h.chars().all(|c| c.is_ascii_digit())
         {
             return format!("{w}:{h}");
         }
-    }
     // 支持 WxH 像素写法
     let lower = trimmed.to_ascii_lowercase();
-    if let Some((w, h)) = lower.split_once('x') {
-        if !w.is_empty()
+    if let Some((w, h)) = lower.split_once('x')
+        && !w.is_empty()
             && !h.is_empty()
             && w.chars().all(|c| c.is_ascii_digit())
             && h.chars().all(|c| c.is_ascii_digit())
         {
             return format!("{w}x{h}");
         }
-    }
     map_aspect_ratio_to_openai_size(trimmed).to_string()
 }
 
@@ -327,11 +334,10 @@ pub fn extract_task_id(parsed: &Value) -> Option<String> {
         "/error/task_id",
         "/data/task_id",
     ] {
-        if let Some(v) = parsed.pointer(ptr) {
-            if let Some(id) = value_as_id_string(v) {
+        if let Some(v) = parsed.pointer(ptr)
+            && let Some(id) = value_as_id_string(v) {
                 return Some(id);
             }
-        }
     }
     None
 }
@@ -351,11 +357,10 @@ pub fn extract_openai_image_source(parsed: &Value) -> Option<OpenAiImageSource> 
         "/output/0/b64_json",
         "/b64_json",
     ] {
-        if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str) {
-            if !s.trim().is_empty() {
+        if let Some(s) = parsed.pointer(ptr).and_then(Value::as_str)
+            && !s.trim().is_empty() {
                 return Some(OpenAiImageSource::B64(s.trim().to_string()));
             }
-        }
     }
     for ptr in [
         "/data/0/url",
@@ -425,11 +430,10 @@ pub fn parse_image_json_lenient(body: &str) -> Result<Value, serde_json::Error> 
                     if payload.is_empty() || payload == "[DONE]" {
                         continue;
                     }
-                    if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                        if v.is_object() {
+                    if let Ok(v) = serde_json::from_str::<Value>(payload)
+                        && v.is_object() {
                             return Ok(v);
                         }
-                    }
                 }
             }
             Err(first_err)
@@ -530,8 +534,7 @@ pub fn parse_gemini_image_response(
     if let Some(finish) = parsed
         .pointer("/candidates/0/finishReason")
         .and_then(Value::as_str)
-    {
-        if matches!(
+        && matches!(
             finish,
             "SAFETY" | "IMAGE_SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "RECITATION"
         ) {
@@ -542,7 +545,6 @@ pub fn parse_gemini_image_response(
                 false,
             ));
         }
-    }
 
     let mut text_notes = Vec::new();
     if let Some(parts) = parsed
@@ -550,14 +552,13 @@ pub fn parse_gemini_image_response(
         .and_then(Value::as_array)
     {
         for part in parts {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                if !t.trim().is_empty() {
+            if let Some(t) = part.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty() {
                     text_notes.push(t.trim().to_string());
                 }
-            }
             let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
-            if let Some(obj) = inline {
-                if let Some(b64) = obj.get("data").and_then(Value::as_str) {
+            if let Some(obj) = inline
+                && let Some(b64) = obj.get("data").and_then(Value::as_str) {
                     let bytes = BASE64_STD.decode(b64.trim()).map_err(|e| {
                         ImageError::new(
                             format!("Gemini 返回图片 Base64 解码失败：{e}"),
@@ -585,7 +586,6 @@ pub fn parse_gemini_image_response(
                     };
                     return Ok((bytes, mime, det_ext.to_string(), model, note));
                 }
-            }
         }
     }
 
@@ -826,6 +826,11 @@ impl ImageClient {
 
         let request_id = format!("img_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let max_attempts = self.profile.max_retries.saturating_add(1).max(1);
+        let gemini_payload = if self.profile.api_format == ImageApiFormat::GeminiImage {
+            Some(build_gemini_image_payload(req, &loaded_refs))
+        } else {
+            None
+        };
         let mut last_err: Option<ImageError> = None;
 
         for attempt in 1..=max_attempts {
@@ -859,7 +864,10 @@ impl ImageClient {
 
             let t0 = Instant::now();
             let res = match self.profile.api_format {
-                ImageApiFormat::GeminiImage => self.send_gemini(&url, req, &loaded_refs).await,
+                ImageApiFormat::GeminiImage => {
+                    self.send_gemini(&url, gemini_payload.as_ref().unwrap())
+                        .await
+                }
                 ImageApiFormat::OpenaiImages => {
                     self.send_openai(
                         &url,
@@ -944,10 +952,8 @@ impl ImageClient {
     async fn send_gemini(
         &self,
         url: &str,
-        req: &ImageGenRequest,
-        loaded_refs: &[(String, String, Vec<u8>)],
+        payload: &Value,
     ) -> Result<ImageGenResponse, ImageError> {
-        let payload = build_gemini_image_payload(req, loaded_refs);
         let mut rb = self
             .client
             .post(url)
@@ -958,7 +964,7 @@ impl ImageClient {
         for (k, v) in &self.profile.extra_headers {
             rb = rb.header(k, v);
         }
-        let resp = rb.json(&payload).send().await.map_err(|e| {
+        let resp = rb.json(payload).send().await.map_err(|e| {
             ImageError::new(
                 format!("连接 Gemini 生图服务失败：{e}"),
                 ImageErrorKind::Network,
@@ -1176,9 +1182,9 @@ impl ImageClient {
         let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         // 皮皮智绘 502 / 504 上游超时若返回 task_id，优先轮询 /api/v1/tasks/{task_id} 避免重复扣费
-        if matches!(status, 502 | 504) {
-            if let Ok(err_json) = parse_image_json_lenient(&body) {
-                if let Some(task_id) = extract_task_id(&err_json) {
+        if matches!(status, 502 | 504)
+            && let Ok(err_json) = parse_image_json_lenient(&body)
+                && let Some(task_id) = extract_task_id(&err_json) {
                     return self
                         .poll_pipi_task(
                             &task_id,
@@ -1190,8 +1196,6 @@ impl ImageClient {
                         )
                         .await;
                 }
-            }
-        }
 
         if status >= 400 {
             return Err(classify_http_error(status, &body));
@@ -1231,8 +1235,8 @@ impl ImageClient {
         })?;
 
         // 兼容部分异步返回（200/202 仅返回 task_id 而尚无图片数据）
-        if extract_openai_image_source(&parsed).is_none() {
-            if let Some(task_id) = extract_task_id(&parsed) {
+        if extract_openai_image_source(&parsed).is_none()
+            && let Some(task_id) = extract_task_id(&parsed) {
                 return self
                     .poll_pipi_task(
                         &task_id,
@@ -1244,7 +1248,6 @@ impl ImageClient {
                     )
                     .await;
             }
-        }
 
         self.finalize_openai_image_response(&parsed).await
     }
@@ -1397,7 +1400,7 @@ impl ImageClient {
             if st >= 500 || st == 429 {
                 continue;
             }
-            let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            let Ok(parsed) = parse_image_json_lenient(&text) else {
                 continue;
             };
             if extract_openai_image_source(&parsed).is_some() {

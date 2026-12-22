@@ -1,12 +1,67 @@
 //! 脱敏日志初始化（按天滚动，自动屏蔽 API Key / Bearer Token）。
 
 use regex::Regex;
+use std::io::{self, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+fn runtime_secrets() -> &'static RwLock<Vec<String>> {
+    static SECRETS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    SECRETS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// 更新全局日志脱敏器需要屏蔽的明文密钥列表（在应用启动与密钥变更时调用）。
+pub fn update_log_redaction_secrets(secrets: Vec<String>) {
+    if let Ok(mut guard) = runtime_secrets().write() {
+        *guard = secrets.into_iter().filter(|s| s.len() >= 6).collect();
+    }
+}
+
+#[derive(Clone)]
+struct RedactingMakeWriter<M> {
+    inner: M,
+}
+
+struct RedactingWriter<W> {
+    inner: W,
+}
+
+impl<W: Write> Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let masked = {
+            let explicit = runtime_secrets()
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            mask_sensitive_text(&text, &explicit)
+        };
+        self.inner.write_all(masked.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<'a, M> MakeWriter<'a> for RedactingMakeWriter<M>
+where
+    M: MakeWriter<'a>,
+{
+    type Writer = RedactingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter {
+            inner: self.inner.make_writer(),
+        }
+    }
+}
 
 fn secret_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -47,8 +102,16 @@ pub fn init_logging(logs_dir: &Path) -> Option<WorkerGuard> {
 
     let _ = tracing_subscriber::registry()
         .with(env_filter)
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(non_blocking))
-        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(RedactingMakeWriter { inner: non_blocking }),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_writer(RedactingMakeWriter { inner: io::stdout }),
+        )
         .try_init();
 
     Some(guard)

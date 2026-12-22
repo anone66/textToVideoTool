@@ -106,7 +106,7 @@ pub fn resample_stereo(buf: AudioBufferF32, target_sr: u32) -> Result<AudioBuffe
     let num_frames = buf.num_frames();
     let mut left = Vec::with_capacity(num_frames);
     let mut right = Vec::with_capacity(num_frames);
-    for pair in buf.samples.chunks_exact(2) {
+    for pair in buf.samples.as_chunks::<2>().0 {
         left.push(pair[0]);
         right.push(pair[1]);
     }
@@ -121,32 +121,52 @@ pub fn resample_stereo(buf: AudioBufferF32, target_sr: u32) -> Result<AudioBuffe
     )
     .map_err(|e| AudioError::Message(format!("初始化重采样器失败：{e}")))?;
 
-    let mut out_left: Vec<f32> = Vec::with_capacity(
-        (num_frames as f64 * target_sr as f64 / buf.sample_rate as f64) as usize + 2048,
-    );
-    let mut out_right: Vec<f32> = Vec::with_capacity(out_left.capacity());
+    let expected_frames =
+        ((num_frames as f64 * target_sr as f64) / buf.sample_rate as f64).round() as usize;
+    let delay = resampler.output_delay();
+    let target_total_out = delay + expected_frames;
+
+    let mut out_left: Vec<f32> = Vec::with_capacity(target_total_out + 2048);
+    let mut out_right: Vec<f32> = Vec::with_capacity(target_total_out + 2048);
+
+    let mut in_bufs = vec![vec![0.0f32; chunk_size], vec![0.0f32; chunk_size]];
+    let mut out_bufs = resampler.output_buffer_allocate(true);
 
     let mut pos = 0usize;
     while pos < num_frames {
         let end = (pos + chunk_size).min(num_frames);
-        let mut c_l = left[pos..end].to_vec();
-        let mut c_r = right[pos..end].to_vec();
-        if c_l.len() < chunk_size {
-            c_l.resize(chunk_size, 0.0);
-            c_r.resize(chunk_size, 0.0);
+        let len = end - pos;
+        in_bufs[0][..len].copy_from_slice(&left[pos..end]);
+        in_bufs[1][..len].copy_from_slice(&right[pos..end]);
+        if len < chunk_size {
+            in_bufs[0][len..].fill(0.0);
+            in_bufs[1][len..].fill(0.0);
         }
-        let waves_out = resampler
-            .process(&[c_l, c_r], None)
+        let (_, out_len) = resampler
+            .process_into_buffer(&in_bufs, &mut out_bufs, None)
             .map_err(|e| AudioError::Message(format!("音频重采样失败：{e}")))?;
-        out_left.extend_from_slice(&waves_out[0]);
-        out_right.extend_from_slice(&waves_out[1]);
+        out_left.extend_from_slice(&out_bufs[0][..out_len]);
+        out_right.extend_from_slice(&out_bufs[1][..out_len]);
         pos = end;
     }
 
-    // 精确裁剪输出长度匹配原始时长，消除末尾 FFT 填充空白
-    let expected_frames =
-        ((num_frames as f64 * target_sr as f64) / buf.sample_rate as f64).round() as usize;
-    let delay = resampler.output_delay();
+    // 喂入尾部零填充以完整 flush FFT 重采样器内部 output_delay，避免句尾被截断 10~25ms
+    if out_left.len() < target_total_out {
+        in_bufs[0].fill(0.0);
+        in_bufs[1].fill(0.0);
+        while out_left.len() < target_total_out {
+            let (_, out_len) = resampler
+                .process_into_buffer(&in_bufs, &mut out_bufs, None)
+                .map_err(|e| AudioError::Message(format!("音频重采样尾部刷新失败：{e}")))?;
+            if out_len == 0 {
+                break;
+            }
+            out_left.extend_from_slice(&out_bufs[0][..out_len]);
+            out_right.extend_from_slice(&out_bufs[1][..out_len]);
+        }
+    }
+
+    // 精确裁剪输出长度匹配原始时长，消除首部 FFT 延迟与末尾填充空白
     let start = delay.min(out_left.len());
     let take = expected_frames.min(out_left.len().saturating_sub(start));
 
@@ -217,7 +237,10 @@ pub fn trim_silence_and_fade_with_profile(
             let cut_start = fa.saturating_sub(head_keep);
             let cut_end = (la + tail_keep).min(total_frames);
             if cut_end > cut_start && (cut_start > 0 || cut_end < total_frames) {
-                buf.samples = buf.samples[(cut_start * 2)..(cut_end * 2)].to_vec();
+                let src_start = cut_start * 2;
+                let src_end = cut_end * 2;
+                buf.samples.copy_within(src_start..src_end, 0);
+                buf.samples.truncate(src_end - src_start);
             }
         }
     }
@@ -313,16 +336,16 @@ pub fn level_clip_rms_with_profile(buf: &mut AudioBufferF32, profile: ClipDspPro
     applied_db
 }
 
-/// 专业 BGM 混音：立体声无缝循环 + 片头淡入 / 片尾尾音保持 + 淡出 + Lookahead 侧链自动闪避。
-pub fn mix_bgm_with_ducking(
-    voice: &AudioBufferF32,
+/// 专业 BGM 混音（原地版本，零额外全章大数组分配）：立体声无缝循环 + 片头淡入 / 片尾尾音保持 + 淡出 + 25ms Lookahead 侧链自动闪避。
+pub fn mix_bgm_with_ducking_in_place(
+    voice: &mut AudioBufferF32,
     bgm: &AudioBufferF32,
     bgm_volume_db: f64,
     fade_in_sec: f64,
     fade_out_sec: f64,
     tail_hold_sec: f64,
     enable_auto_ducking: bool,
-) -> AudioBufferF32 {
+) {
     let sr = voice.sample_rate;
     let voice_frames = voice.num_frames();
     let tail_frames = ((tail_hold_sec.max(0.0) * sr as f64).round()) as usize;
@@ -330,7 +353,11 @@ pub fn mix_bgm_with_ducking(
     let bgm_frames = bgm.num_frames();
 
     if total_frames == 0 || bgm_frames == 0 {
-        return voice.clone();
+        return;
+    }
+
+    if tail_frames > 0 {
+        voice.samples.resize(total_frames * 2, 0.0);
     }
 
     let total_dur = total_frames as f64 / sr as f64;
@@ -341,18 +368,17 @@ pub fn mix_bgm_with_ducking(
     let fade_out_start = total_frames.saturating_sub(fade_out_frames);
 
     let bgm_base_gain = 10.0_f32.powf((bgm_volume_db as f32) / 20.0);
+    let lookahead = ((0.025 * sr as f64).round() as usize).min(total_frames);
+    let attack_coeff = (-1.0 / (0.025 * sr as f32)).exp();
+    let release_coeff = (-1.0 / (0.380 * sr as f32)).exp();
+    let threshold = 10.0_f32.powf(-34.0 / 20.0);
+    let max_duck_gain = 10.0_f32.powf(-7.5 / 20.0);
+    let mut env = 0.0_f32;
 
-    // 若开启智能侧链闪避，预先计算带 25ms Lookahead 的人声包络（毫秒级极快）
-    let mut duck_gains: Vec<f32> = if enable_auto_ducking {
-        let lookahead = ((0.025 * sr as f64).round() as usize).min(total_frames);
-        let attack_coeff = (-1.0 / (0.025 * sr as f32)).exp();
-        let release_coeff = (-1.0 / (0.380 * sr as f32)).exp();
-        let threshold = 10.0_f32.powf(-34.0 / 20.0); // -34 dBFS 人声触发闪避
-        let max_duck_gain = 10.0_f32.powf(-7.5 / 20.0); // 人声朗读时额外柔和压低 7.5 dB
+    let loop_xfade = ((0.015 * sr as f64) as usize).min(bgm_frames / 8);
 
-        let mut env = 0.0_f32;
-        let mut gains = Vec::with_capacity(total_frames);
-        for f in 0..total_frames {
+    for f in 0..total_frames {
+        let duck_gain = if enable_auto_ducking {
             let probe_f = f + lookahead;
             let v_amp = if probe_f < voice_frames {
                 let l = voice.samples[probe_f * 2].abs();
@@ -366,28 +392,16 @@ pub fn mix_bgm_with_ducking(
             } else {
                 env = release_coeff * env + (1.0 - release_coeff) * v_amp;
             }
-            let g = if env <= threshold {
+            if env <= threshold {
                 1.0
             } else {
                 let over = ((env - threshold) / (threshold * 3.0)).clamp(0.0, 1.0);
-                // 余弦插值实现极其顺滑的音乐压低曲线
                 let smooth = 0.5 * (1.0 - (PI * over).cos());
                 1.0 - smooth * (1.0 - max_duck_gain)
-            };
-            gains.push(g);
-        }
-        gains
-    } else {
-        Vec::new()
-    };
-
-    // 淡化 BGM 循环接缝（首尾 15ms 交叉微渐变防止循环跳变）
-    let loop_xfade = ((0.015 * sr as f64) as usize).min(bgm_frames / 8);
-
-    let mut out = vec![0.0f32; total_frames * 2];
-    for f in 0..total_frames {
-        let vl = if f < voice_frames { voice.samples[f * 2] } else { 0.0 };
-        let vr = if f < voice_frames { voice.samples[f * 2 + 1] } else { 0.0 };
+            }
+        } else {
+            1.0
+        };
 
         let bf = f % bgm_frames;
         let mut bl = bgm.samples[bf * 2];
@@ -399,7 +413,7 @@ pub fn mix_bgm_with_ducking(
             br = br * t + bgm.samples[prev_f * 2 + 1] * (1.0 - t);
         }
 
-        let mut env_gain = bgm_base_gain;
+        let mut env_gain = bgm_base_gain * duck_gain;
         if fade_in_frames > 0 && f < fade_in_frames {
             let t = f as f32 / fade_in_frames as f32;
             env_gain *= 0.5 * (1.0 - (PI * t).cos());
@@ -409,20 +423,33 @@ pub fn mix_bgm_with_ducking(
             let t = (rem as f32 / fade_out_frames as f32).clamp(0.0, 1.0);
             env_gain *= 0.5 * (1.0 - (PI * t).cos());
         }
-        if !duck_gains.is_empty() {
-            env_gain *= duck_gains[f];
-        }
 
-        out[f * 2] = vl + bl * env_gain;
-        out[f * 2 + 1] = vr + br * env_gain;
+        voice.samples[f * 2] += bl * env_gain;
+        voice.samples[f * 2 + 1] += br * env_gain;
     }
+}
 
-    duck_gains.clear();
-    AudioBufferF32 {
-        sample_rate: sr,
-        channels: 2,
-        samples: out,
-    }
+/// 专业 BGM 混音：立体声无缝循环 + 片头淡入 / 片尾尾音保持 + 淡出 + Lookahead 侧链自动闪避。
+pub fn mix_bgm_with_ducking(
+    voice: &AudioBufferF32,
+    bgm: &AudioBufferF32,
+    bgm_volume_db: f64,
+    fade_in_sec: f64,
+    fade_out_sec: f64,
+    tail_hold_sec: f64,
+    enable_auto_ducking: bool,
+) -> AudioBufferF32 {
+    let mut cloned = voice.clone();
+    mix_bgm_with_ducking_in_place(
+        &mut cloned,
+        bgm,
+        bgm_volume_db,
+        fade_in_sec,
+        fade_out_sec,
+        tail_hold_sec,
+        enable_auto_ducking,
+    );
+    cloned
 }
 
 /// 测量立体声 `f32` 音频的 EBU R128 集成响度（LUFS）与 4x 过采样真峰值（dBTP）。
@@ -474,6 +501,7 @@ pub fn master_ebu_r128_two_pass(
     apply_transparent_peak_limiter(buf, ceiling);
 
     // 若 4x 过采样真峰值因间样本略超上限，再补一次极轻线性微调确保严格 <= ceiling_dbtp
+    // 线性恒定缩放对 LUFS 与 dBTP 的平移量完全等于 trim_db，无需再做第 3 遍全章扫描
     let (final_lufs, final_tp_db) = measure_loudness_lufs_and_true_peak(buf)?;
     if final_tp_db > ceiling_dbtp + 0.05 {
         let trim_db = ceiling_dbtp - final_tp_db;
@@ -481,54 +509,61 @@ pub fn master_ebu_r128_two_pass(
         for s in &mut buf.samples {
             *s *= trim_lin;
         }
-        return measure_loudness_lufs_and_true_peak(buf);
+        return Ok((final_lufs + trim_db, final_tp_db + trim_db));
     }
 
     Ok((final_lufs, final_tp_db))
 }
 
 fn apply_transparent_peak_limiter(buf: &mut AudioBufferF32, ceiling: f32) {
+    use std::collections::VecDeque;
+
     let frames = buf.num_frames();
     if frames == 0 {
         return;
     }
     let sr = buf.sample_rate.max(8000) as f32;
     let attack_frames = ((0.004 * sr) as usize).max(16); // 4ms Lookahead
+    let attack_step = 1.0_f32 / attack_frames as f32;
     let release_coeff = (-1.0 / (0.080 * sr)).exp(); // 80ms 平滑释放
 
-    // 计算每帧所需瞬时压限增益
-    let mut target_gains = vec![1.0_f32; frames];
-    for f in 0..frames {
-        let peak = buf.samples[f * 2].abs().max(buf.samples[f * 2 + 1].abs());
-        if peak > ceiling {
-            target_gains[f] = ceiling / peak;
-        }
-    }
+    // 单遍 O(N) 滑窗单调队列 Lookahead 峰值限制器：内存恒定 ~2 KB（替代原两份全章增益大数组）
+    let mut deque: VecDeque<(usize, f32)> = VecDeque::with_capacity(attack_frames + 2);
+    let mut win_end = 0usize;
+    let mut cur_gain = 1.0_f32;
 
-    // 向前传播 Lookahead 最小包络，避免突兀瞬态硬削波
-    let mut lookahead_gains = target_gains.clone();
-    for f in (0..frames).rev() {
-        let g = target_gains[f];
-        if g < 1.0 {
-            let start = f.saturating_sub(attack_frames);
-            for k in start..f {
-                let t = (k - start) as f32 / (f - start).max(1) as f32;
-                let ramp = 1.0 - (1.0 - g) * t;
-                if ramp < lookahead_gains[k] {
-                    lookahead_gains[k] = ramp;
+    for f in 0..frames {
+        let target_end = (f + attack_frames).min(frames - 1);
+        while win_end <= target_end {
+            let p = buf.samples[win_end * 2]
+                .abs()
+                .max(buf.samples[win_end * 2 + 1].abs());
+            let g = if p > ceiling { ceiling / p } else { 1.0 };
+            while let Some(&(_, back_g)) = deque.back() {
+                if back_g >= g {
+                    deque.pop_back();
+                } else {
+                    break;
                 }
             }
+            deque.push_back((win_end, g));
+            win_end += 1;
         }
-    }
+        while let Some(&(idx, _)) = deque.front() {
+            if idx < f {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
 
-    let mut cur_gain = 1.0_f32;
-    for f in 0..frames {
-        let tg = lookahead_gains[f];
-        if tg < cur_gain {
-            cur_gain = tg;
+        let min_future_gain = deque.front().map(|&(_, g)| g).unwrap_or(1.0);
+        if min_future_gain < cur_gain {
+            cur_gain = (cur_gain - (1.0 - min_future_gain) * attack_step).max(min_future_gain);
         } else {
-            cur_gain = release_coeff * cur_gain + (1.0 - release_coeff) * tg;
+            cur_gain = release_coeff * cur_gain + (1.0 - release_coeff) * min_future_gain;
         }
+
         let l = (buf.samples[f * 2] * cur_gain).clamp(-ceiling, ceiling);
         let r = (buf.samples[f * 2 + 1] * cur_gain).clamp(-ceiling, ceiling);
         buf.samples[f * 2] = l;
@@ -542,12 +577,16 @@ mod tests {
 
     #[test]
     fn dsp_profile_preserves_contrast_between_scream_and_groan() {
-        let mut scream_seg = Segment::default();
-        scream_seg.vocal_intensity = "scream".to_string();
+        let scream_seg = Segment {
+            vocal_intensity: "scream".to_string(),
+            ..Default::default()
+        };
         assert_eq!(dsp_profile_for_segment(&scream_seg), ClipDspProfile::Scream);
 
-        let mut groan_seg = Segment::default();
-        groan_seg.sfx_before = "groaning".to_string();
+        let groan_seg = Segment {
+            sfx_before: "groaning".to_string(),
+            ..Default::default()
+        };
         assert_eq!(dsp_profile_for_segment(&groan_seg), ClipDspProfile::Groan);
 
         // 同样偏低电平(-28 dBFS)的音频，Normal 会大幅拉高，而 Groan 只会温和抬升以保留低吟虚弱感
@@ -573,5 +612,30 @@ mod tests {
         let g_normal = level_clip_rms_with_profile(&mut normal_buf, ClipDspProfile::Normal);
         let g_groan = level_clip_rms_with_profile(&mut groan_buf, ClipDspProfile::Groan);
         assert!(g_normal > g_groan + 2.0, "Normal={g_normal}, Groan={g_groan}");
+    }
+
+    #[test]
+    fn resample_stereo_flushes_delay_without_tail_truncation() {
+        let sr_in = 24000u32;
+        let frames_in = 12000usize; // 0.5 秒
+        let mut samples = Vec::with_capacity(frames_in * 2);
+        for i in 0..frames_in {
+            let v = (2.0 * PI * 440.0 * (i as f32) / (sr_in as f32)).sin() * 0.4;
+            samples.push(v);
+            samples.push(v);
+        }
+        let raw = AudioBufferF32 {
+            sample_rate: sr_in,
+            channels: 2,
+            samples,
+        };
+        let out = resample_stereo(raw, TARGET_SAMPLE_RATE).unwrap();
+        let expected_frames =
+            ((frames_in as f64 * TARGET_SAMPLE_RATE as f64) / sr_in as f64).round() as usize;
+        assert_eq!(out.num_frames(), expected_frames);
+        // 末尾 20ms 应保留真实波形能量，而非被截断
+        let tail = &out.samples[out.samples.len().saturating_sub(1760)..];
+        let tail_peak = tail.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(tail_peak > 0.1, "重采样尾部能量过低，可能被截断：{tail_peak}");
     }
 }

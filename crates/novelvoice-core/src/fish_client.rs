@@ -230,13 +230,11 @@ impl FishAudioClient {
     }
 
     pub fn resolve_safe_latency(&self, model_id: &str, requested: &str) -> String {
-        if let Some(info) = self.catalog.get_fish_model_info(model_id) {
-            if let Some(arr) = info.get("allowed_latencies").and_then(Value::as_array) {
-                if arr.iter().any(|v| v.as_str() == Some(requested)) {
+        if let Some(info) = self.catalog.get_fish_model_info(model_id)
+            && let Some(arr) = info.get("allowed_latencies").and_then(Value::as_array)
+                && arr.iter().any(|v| v.as_str() == Some(requested)) {
                     return requested.to_string();
                 }
-            }
-        }
         "normal".to_string()
     }
 
@@ -421,11 +419,31 @@ impl FishAudioClient {
                 FishError::new(msg, Some(200), FishErrorKind::Network)
             })?;
             if bytes.is_empty() {
-                return Err(FishError::new(
+                let err = FishError::new(
                     "Fish Audio 返回了空音频内容",
                     Some(200),
                     FishErrorKind::Server,
-                ));
+                );
+                self.emit_request(FishRequestEvent {
+                    queue_id: String::new(),
+                    request_id,
+                    chapter_id: req.chapter_id.clone(),
+                    clip_id: req.clip_id.clone(),
+                    step_label,
+                    text_preview,
+                    model: chosen_model.to_string(),
+                    status: "failed".to_string(),
+                    attempt: req.attempt.max(1),
+                    max_attempts: req.max_attempts.max(1),
+                    uses_proxy: resolved_proxy.uses_proxy,
+                    proxy_url: resolved_proxy.display_proxy(),
+                    route_reason: resolved_proxy.reason.clone(),
+                    latency_ms: ms,
+                    http_status: Some(200),
+                    audio_bytes: 0,
+                    message: err.message.clone(),
+                });
+                return Err(err);
             }
             self.emit_request(FishRequestEvent {
                 queue_id: String::new(),
@@ -537,8 +555,9 @@ impl FishAudioClient {
         let status = resp.status().as_u16();
         if status != 200 {
             let txt = resp.text().await.unwrap_or_default();
+            let preview: String = txt.chars().take(200).collect();
             return Err(FishError::new(
-                format!("音色库返回 HTTP {status}: {}", &txt[..txt.len().min(200)]),
+                format!("音色库返回 HTTP {status}: {preview}"),
                 Some(status),
                 if status == 401 {
                     FishErrorKind::Auth

@@ -21,7 +21,8 @@ use novelvoice_domain::{
 use novelvoice_infra::{
     ConfigStore, PortablePaths, ProxyProbeResult, ProxyTarget, ResolvedProxy, ResourceCatalog,
     SecretStore, UpdateInfo, check_remote_update, download_update_zip, init_logging,
-    probe_proxy_endpoint, resolve_proxy_for_target, stage_update_zip,
+    probe_proxy_endpoint, replace_file_atomic, resolve_proxy_for_target, stage_update_zip,
+    unique_temp_path, update_log_redaction_secrets, validate_safe_id,
     write_windows_deferred_update_script,
 };
 use novelvoice_pipeline::{
@@ -35,15 +36,42 @@ use novelvoice_storage::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 static QUEUE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub struct ExportSession {
+    pub final_path: PathBuf,
+    pub tmp_path: PathBuf,
+    pub file: fs::File,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportSessionInfo {
+    pub session_id: String,
+    pub output_path: String,
+}
+
+fn allow_asset_dir_if_present(app: &AppHandle, raw_dir: &str) {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let dir = PathBuf::from(trimmed);
+    if dir.is_dir() {
+        if let Err(e) = app.asset_protocol_scope().allow_directory(&dir, true) {
+            tracing::warn!("注册资产目录白名单失败（{}）：{e}", dir.display());
+        }
+    }
+}
 
 pub struct QueueRuntime {
     pub gate: Arc<TaskControlGate>,
@@ -57,11 +85,13 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub secrets: Mutex<SecretStore>,
     pub active_project_id: Mutex<Option<String>>,
+    pub repos: Mutex<HashMap<String, Arc<ProjectRepository>>>,
     pub queues: Mutex<BTreeMap<String, QueueRuntime>>,
     pub queue_order: Mutex<Vec<String>>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
     pub fish_traces: Mutex<Vec<FishRequestEvent>>,
     pub image_traces: Mutex<Vec<ImageRequestEvent>>,
+    pub export_sessions: Mutex<HashMap<String, ExportSession>>,
     _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
@@ -73,6 +103,7 @@ impl AppState {
         let config_store = ConfigStore::new(paths.clone());
         let config = config_store.load_config();
         let secrets = SecretStore::open(paths.secrets_file());
+        update_log_redaction_secrets(secrets.all_values_for_masking());
         Self {
             paths,
             catalog,
@@ -80,27 +111,48 @@ impl AppState {
             config: Mutex::new(config),
             secrets: Mutex::new(secrets),
             active_project_id: Mutex::new(None),
+            repos: Mutex::new(HashMap::new()),
             queues: Mutex::new(BTreeMap::new()),
             queue_order: Mutex::new(Vec::new()),
             llm_traces: Mutex::new(Vec::new()),
             fish_traces: Mutex::new(Vec::new()),
             image_traces: Mutex::new(Vec::new()),
+            export_sessions: Mutex::new(HashMap::new()),
             _log_guard: log_guard,
         }
     }
 
-    fn open_active_repo(&self) -> Result<(Book, ProjectRepository), String> {
+    fn get_or_open_repo(&self, project_id: &str) -> Result<(Book, Arc<ProjectRepository>), String> {
+        let safe_id = validate_safe_id(project_id, "project_id")?;
+        if let Some(cached) = self.repos.lock().get(safe_id).cloned() {
+            if let Ok(Some(book)) = cached.get_book() {
+                return Ok((book, cached));
+            }
+            self.repos.lock().remove(safe_id);
+        }
+        let (book, repo) = ProjectManager::new(self.paths.clone())
+            .open_project(safe_id)
+            .map_err(|e| e.to_string())?;
+        let arc_repo = Arc::new(repo);
+        self.repos
+            .lock()
+            .insert(book.id.clone(), Arc::clone(&arc_repo));
+        Ok((book, arc_repo))
+    }
+
+    fn open_active_repo(&self) -> Result<(Book, Arc<ProjectRepository>), String> {
         let pid = self
             .active_project_id
             .lock()
             .clone()
             .ok_or_else(|| "请先打开一个小说项目".to_string())?;
-        ProjectManager::new(self.paths.clone())
-            .open_project(&pid)
-            .map_err(|e| e.to_string())
+        self.get_or_open_repo(&pid)
     }
 
-    fn open_repo_by_id_or_active(&self, book_id: Option<&str>) -> Result<(Book, ProjectRepository), String> {
+    fn open_repo_by_id_or_active(
+        &self,
+        book_id: Option<&str>,
+    ) -> Result<(Book, Arc<ProjectRepository>), String> {
         let pid = match book_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
             None => self
@@ -109,9 +161,7 @@ impl AppState {
                 .clone()
                 .ok_or_else(|| "请先打开一个小说项目".to_string())?,
         };
-        ProjectManager::new(self.paths.clone())
-            .open_project(&pid)
-            .map_err(|e| e.to_string())
+        self.get_or_open_repo(&pid)
     }
 }
 
@@ -187,6 +237,7 @@ fn save_config(state: State<'_, Arc<AppState>>, config: AppConfig) -> Result<App
 fn set_secret(state: State<'_, Arc<AppState>>, name: String, value: String) -> Result<bool, String> {
     let mut secrets = state.secrets.lock();
     secrets.set(&name, &value)?;
+    update_log_redaction_secrets(secrets.all_values_for_masking());
     Ok(secrets.has(&name))
 }
 
@@ -245,6 +296,7 @@ pub struct CreateProjectPayload {
 
 #[tauri::command]
 fn create_project(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     payload: CreateProjectPayload,
 ) -> Result<Book, String> {
@@ -279,6 +331,11 @@ fn create_project(
         }
     }
 
+    allow_asset_dir_if_present(&app, &book.export_dir);
+    state
+        .repos
+        .lock()
+        .insert(book.id.clone(), Arc::new(repo));
     *state.active_project_id.lock() = Some(book.id.clone());
     Ok(book)
 }
@@ -307,9 +364,13 @@ pub struct ProjectDetail {
 }
 
 #[tauri::command]
-fn open_project(state: State<'_, Arc<AppState>>, project_id: String) -> Result<ProjectDetail, String> {
-    let mgr = ProjectManager::new(state.paths.clone());
-    let (book, repo) = mgr.open_project(&project_id).map_err(|e| e.to_string())?;
+fn open_project(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+) -> Result<ProjectDetail, String> {
+    let (book, repo) = state.get_or_open_repo(&project_id)?;
+    allow_asset_dir_if_present(&app, &book.export_dir);
     *state.active_project_id.lock() = Some(book.id.clone());
 
     let chapters = repo.list_chapters().map_err(|e| e.to_string())?;
@@ -362,15 +423,22 @@ fn delete_project(
             *active = None;
         }
     }
+    // 先释放缓存的 SQLite 连接句柄，再删除磁盘目录（防止 Windows 文件占用报错）
+    state.repos.lock().remove(project_id.trim());
     ProjectManager::new(state.paths.clone())
         .delete_project(&project_id, keep_exports)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn update_book(state: State<'_, Arc<AppState>>, mut book: Book) -> Result<Book, String> {
+fn update_book(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mut book: Book,
+) -> Result<Book, String> {
     let (_, repo) = state.open_active_repo()?;
     repo.save_book(&mut book).map_err(|e| e.to_string())?;
+    allow_asset_dir_if_present(&app, &book.export_dir);
     Ok(book)
 }
 
@@ -441,6 +509,9 @@ fn batch_export_chapters(
 
 #[tauri::command]
 fn save_character(state: State<'_, Arc<AppState>>, character: Character) -> Result<(), String> {
+    if !character.id.trim().is_empty() {
+        validate_safe_id(&character.id, "character_id")?;
+    }
     let (_, repo) = state.open_active_repo()?;
     repo.upsert_character(&character, false)
         .map_err(|e| e.to_string())
@@ -1187,7 +1258,7 @@ async fn start_pipeline(
     };
 
     let orchestrator = Arc::new(PipelineOrchestrator {
-        repo: Arc::new(repo),
+        repo,
         clip_cache,
         catalog: state.catalog.clone(),
         config: cfg,
@@ -1735,7 +1806,7 @@ async fn generate_character_sheet(
     let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
     let pdir = state.paths.project_dir(&book.id);
     let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
-    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+    let sched = VisualScheduler::new(repo, img_cache, state.catalog.clone(), img_cli, pdir);
     sched.generate_character_sheet(&book, &ch, force, None).await
 }
 
@@ -1776,7 +1847,7 @@ async fn batch_generate_character_sheets(
     let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
     let pdir = state.paths.project_dir(&book.id);
     let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
-    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+    let sched = VisualScheduler::new(repo, img_cache, state.catalog.clone(), img_cli, pdir);
 
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -1817,11 +1888,14 @@ fn upload_character_ref_image(
     if bytes.is_empty() {
         return Err("图片文件为空".to_string());
     }
+    let safe_char_id = validate_safe_id(&ch.id, "character_id")?;
     let (_, ext) = detect_image_mime_and_ext(&bytes);
     let dir = state.paths.project_character_images_dir(&book.id);
     fs::create_dir_all(&dir).map_err(|e| format!("创建角色图片目录失败：{e}"))?;
-    let dst = dir.join(format!("{}.{ext}", ch.id));
-    fs::write(&dst, &bytes).map_err(|e| format!("写入角色图片失败：{e}"))?;
+    let dst = dir.join(format!("{safe_char_id}.{ext}"));
+    let tmp = unique_temp_path(&dst, "ref");
+    fs::write(&tmp, &bytes).map_err(|e| format!("写入角色图片失败：{e}"))?;
+    replace_file_atomic(&tmp, &dst).map_err(|e| format!("替换角色图片失败：{e}"))?;
 
     let path_str = dst.to_string_lossy().to_string();
     repo.update_character_visual(
@@ -2061,7 +2135,7 @@ async fn generate_single_shot_image(
     let img_cli = build_image_client_for_app(&app, state.inner(), Some(&book.image_profile_id))?;
     let pdir = state.paths.project_dir(&book.id);
     let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
-    let sched = VisualScheduler::new(Arc::new(repo), img_cache, state.catalog.clone(), img_cli, pdir);
+    let sched = VisualScheduler::new(repo, img_cache, state.catalog.clone(), img_cli, pdir);
     let (updated, _) = sched
         .generate_single_shot(&book, &chapter, &shot, prev_ref.as_deref(), force, None)
         .await
@@ -2123,7 +2197,7 @@ async fn run_chapter_visuals(
     let pdir = state.paths.project_dir(&book.id);
     let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
     let sched = Arc::new(VisualScheduler::new(
-        Arc::new(repo),
+        Arc::clone(&repo),
         img_cache,
         state.catalog.clone(),
         img_cli,
@@ -2206,17 +2280,22 @@ fn apply_update_zip_impl(
     state: &AppState,
     zip_path: &Path,
 ) -> Result<(bool, String), String> {
-    let stage = std::env::temp_dir().join(format!("nv_stage_{}", std::process::id()));
+    let stage_dir = tempfile::Builder::new()
+        .prefix("nv_stage_")
+        .tempdir()
+        .map_err(|e| format!("创建更新暂存目录失败：{e}"))?;
+    let stage = stage_dir.path().to_path_buf();
     let staged_root = stage_update_zip(zip_path, &stage).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let persisted_stage = stage_dir.keep();
         let script = write_windows_deferred_update_script(
             &staged_root,
             &state.paths.app_root,
             std::process::id(),
-            &stage,
+            &persisted_stage,
             true,
         )
         .map_err(|e| e.to_string())?;
@@ -2253,7 +2332,7 @@ fn apply_update_zip_impl(
             &state.paths.app_root,
         )
         .map_err(|e| e.to_string())?;
-        let _ = fs::remove_dir_all(&stage);
+        drop(stage_dir);
         Ok((
             false,
             format!("已完成无损更新（更新 {} 项，data/ 未受影响），重启后生效。", items.len()),
@@ -2262,36 +2341,168 @@ fn apply_update_zip_impl(
 }
 
 #[tauri::command]
-fn write_binary_file_chunk(
-    path: String,
-    chunk_base64: String,
-    append: bool,
-) -> Result<usize, String> {
-    use base64::Engine as _;
-    use std::io::Write as _;
+async fn open_video_export_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    default_name: String,
+) -> Result<Option<ExportSessionInfo>, String> {
+    let clean_name = default_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>();
+    let safe_name = if clean_name.trim().is_empty() {
+        "chapter.mp4".to_string()
+    } else if clean_name.to_ascii_lowercase().ends_with(".mp4") {
+        clean_name
+    } else {
+        format!("{clean_name}.mp4")
+    };
 
-    let dest = PathBuf::from(path.trim());
-    if dest.as_os_str().is_empty() {
-        return Err("导出文件路径为空".to_string());
+    let app_clone = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_clone
+            .dialog()
+            .file()
+            .set_file_name(&safe_name)
+            .add_filter("MP4 视频文件", &["mp4"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| format!("打开保存对话框失败：{e}"))?;
+
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let mut final_path = file_path
+        .into_path()
+        .map_err(|e| format!("解析导出文件路径失败：{e}"))?;
+    if final_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| !e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(true)
+    {
+        final_path.set_extension("mp4");
     }
-    if let Some(parent) = dest.parent() {
+
+    if let Some(parent) = final_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
         }
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(chunk_base64.trim())
-        .map_err(|e| format!("解码视频数据块失败：{e}"))?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
+    let tmp_path = unique_temp_path(&final_path, "mp4");
+    let file = fs::OpenOptions::new()
+        .create_new(true)
         .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(&dest)
-        .map_err(|e| format!("打开导出文件失败（{}）：{e}", dest.display()))?;
-    file.write_all(&bytes)
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时导出文件失败（{}）：{e}", tmp_path.display()))?;
+
+    let session_id = uuid::Uuid::new_v4().simple().to_string();
+    let output_path = final_path.to_string_lossy().to_string();
+    state.export_sessions.lock().insert(
+        session_id.clone(),
+        ExportSession {
+            final_path,
+            tmp_path,
+            file,
+        },
+    );
+    Ok(Some(ExportSessionInfo {
+        session_id,
+        output_path,
+    }))
+}
+
+#[tauri::command]
+fn write_binary_export_chunk(
+    state: State<'_, Arc<AppState>>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<usize, String> {
+    let session_id = request
+        .headers()
+        .get("x-export-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少导出会话标识 x-export-session-id".to_string())?;
+
+    let position: Option<u64> = match request
+        .headers()
+        .get("x-export-position")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            raw.parse::<u64>()
+                .map_err(|e| format!("非法写入偏移 x-export-position：{e}"))?,
+        ),
+        None => None,
+    };
+
+    let bytes: &[u8] = match request.body() {
+        tauri::ipc::InvokeBody::Raw(b) => b.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => {
+            return Err("导出数据块必须使用原始二进制格式传输".to_string());
+        }
+    };
+
+    let mut sessions = state.export_sessions.lock();
+    let session = sessions
+        .get_mut(session_id)
+        .ok_or_else(|| "无效或已关闭的视频导出会话".to_string())?;
+    if let Some(pos) = position {
+        session
+            .file
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("定位导出文件偏移失败：{e}"))?;
+    }
+    session
+        .file
+        .write_all(bytes)
         .map_err(|e| format!("写入导出文件失败：{e}"))?;
     Ok(bytes.len())
+}
+
+#[tauri::command]
+fn finish_binary_export_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<String, String> {
+    let mut session = state
+        .export_sessions
+        .lock()
+        .remove(session_id.trim())
+        .ok_or_else(|| "找不到待提交的视频导出会话".to_string())?;
+    session
+        .file
+        .flush()
+        .map_err(|e| format!("刷新导出文件缓冲失败：{e}"))?;
+    let final_path = session.final_path;
+    let tmp_path = session.tmp_path;
+    drop(session.file);
+    replace_file_atomic(&tmp_path, &final_path)
+        .map_err(|e| format!("原子提交导出文件失败（{}）：{e}", final_path.display()))?;
+    Ok(final_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn abort_binary_export_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    if let Some(session) = state.export_sessions.lock().remove(session_id.trim()) {
+        let tmp_path = session.tmp_path;
+        drop(session.file);
+        let _ = fs::remove_file(tmp_path);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2311,22 +2522,42 @@ async fn download_and_apply_update(
     sha256: String,
 ) -> Result<(bool, String), String> {
     let proxy_cfg = state.config.lock().proxy.clone();
-    let dest_zip = std::env::temp_dir().join(format!("nv_update_dl_{}.zip", std::process::id()));
+    let dl_tmp = tempfile::Builder::new()
+        .prefix("nv_update_dl_")
+        .suffix(".zip")
+        .tempfile()
+        .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
+    let dest_zip = dl_tmp.path().to_path_buf();
     let saved_zip = download_update_zip(&download_url, &sha256, &dest_zip, &proxy_cfg)
         .await
         .map_err(|e| e.to_string())?;
     let res = apply_update_zip_impl(&app, state.inner(), &saved_zip);
-    let _ = fs::remove_file(&saved_zip);
+    drop(dl_tmp);
     res
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = Arc::new(AppState::bootstrap());
+    let setup_paths = state.paths.clone();
     tauri::Builder::default()
         .manage(state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let scope = app.asset_protocol_scope();
+            for dir in [
+                setup_paths.projects_dir(),
+                setup_paths.bgm_dir(),
+                setup_paths.voice_samples_dir(),
+            ] {
+                let _ = fs::create_dir_all(&dir);
+                if let Err(e) = scope.allow_directory(&dir, true) {
+                    tracing::warn!("注册资产目录白名单失败（{}）：{e}", dir.display());
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             save_config,
@@ -2379,7 +2610,10 @@ pub fn run() {
             run_chapter_visuals,
             export_chapters_bundle,
             export_jianying_drafts,
-            write_binary_file_chunk,
+            open_video_export_session,
+            write_binary_export_chunk,
+            finish_binary_export_session,
+            abort_binary_export_session,
             check_update,
             apply_local_update_zip,
             download_and_apply_update,

@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { BookPlus, FileText, Sparkles, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { UiSelect } from "@/components/ui";
 import { api, pickFile } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
@@ -16,7 +17,18 @@ export function NewProjectDialog() {
     refreshProjects,
     setNav,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      showNewProjectDialog: s.showNewProjectDialog,
+      setShowNewProjectDialog: s.setShowNewProjectDialog,
+      bootstrap: s.bootstrap,
+      config: s.config,
+      openProject: s.openProject,
+      refreshProjects: s.refreshProjects,
+      setNav: s.setNav,
+      notify: s.notify,
+    }))
+  );
 
   const [title, setTitle] = useState("");
   const [author, setAuthor] = useState("");
@@ -28,6 +40,13 @@ export function NewProjectDialog() {
   const [chapterPattern, setChapterPattern] = useState("");
   const [preview, setPreview] = useState<ImportPreviewResult | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (showNewProjectDialog && config) {
+      setWorkflowMode(config.default_workflow_mode ?? "auto");
+      setFishModel(config.fish.model ?? "s3-pro-free");
+    }
+  }, [showNewProjectDialog, config]);
 
   const handleChooseFile = async () => {
     const picked = await pickFile([{ name: "简体中文小说 TXT", extensions: ["txt"] }]);

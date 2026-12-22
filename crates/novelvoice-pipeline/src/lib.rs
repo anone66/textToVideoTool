@@ -81,4 +81,33 @@ mod tests {
         assert!(backoff.as_millis() >= 2000);
         assert_eq!(limiter.consecutive_rate_limits().await, 1);
     }
+
+    #[tokio::test]
+    async fn adaptive_rate_limiter_concurrent_permits_never_deadlock_or_exceed_cap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let limiter = Arc::new(AdaptiveRateLimiter::new(3, 0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..24 {
+            let lim = Arc::clone(&limiter);
+            let act = Arc::clone(&active);
+            let pk = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = lim.acquire_permit().await;
+                let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                act.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(peak.load(Ordering::SeqCst) <= 3);
+    }
 }

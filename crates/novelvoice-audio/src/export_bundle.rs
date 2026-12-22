@@ -164,20 +164,22 @@ pub fn export_chapter_bundle(
 
     for (idx, shot) in aligned_shots.iter().enumerate() {
         let mut rel_image = String::new();
-        if options.include_images && shot.status == ShotStatus::Done && !shot.image_path.is_empty() {
-            let src = Path::new(&shot.image_path);
-            if src.is_file() {
-                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
-                let fname = format!("shot_{:04}.{ext}", idx + 1);
-                let dst = images_dir.join(&fname);
-                fs::copy(src, &dst)?;
-                rel_image = format!("images/{fname}");
-                exported_images += 1;
+        if options.include_images {
+            if shot.status == ShotStatus::Done && !shot.image_path.is_empty() {
+                let src = Path::new(&shot.image_path);
+                if src.is_file() {
+                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png");
+                    let fname = format!("shot_{:04}.{ext}", idx + 1);
+                    let dst = images_dir.join(&fname);
+                    fs::copy(src, &dst)?;
+                    rel_image = format!("images/{fname}");
+                    exported_images += 1;
+                } else {
+                    missing_shots += 1;
+                }
             } else {
                 missing_shots += 1;
             }
-        } else if !aligned_shots.is_empty() {
-            missing_shots += 1;
         }
 
         shot_manifest_items.push(json!({
@@ -223,9 +225,11 @@ pub fn export_chapter_bundle(
             "shots": shot_manifest_items,
         });
         let dst = chapter_dir.join("timeline.json");
-        let tmp = dst.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(&manifest).unwrap_or_default())?;
-        fs::rename(&tmp, &dst)?;
+        let tmp = novelvoice_infra::unique_temp_path(&dst, "json");
+        let json_text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| AudioError::Message(format!("序列化 timeline.json 失败：{e}")))?;
+        fs::write(&tmp, json_text.as_bytes())?;
+        novelvoice_infra::replace_file_atomic(&tmp, &dst)?;
         timeline_json_path = Some(dst);
     }
 

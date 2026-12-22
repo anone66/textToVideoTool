@@ -9,11 +9,19 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { api, openExternalUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
 export function UpdateDialog() {
-  const { showUpdateDialog, setShowUpdateDialog, availableUpdate, notify } = useAppStore();
+  const { showUpdateDialog, setShowUpdateDialog, availableUpdate, notify } = useAppStore(
+    useShallow((s) => ({
+      showUpdateDialog: s.showUpdateDialog,
+      setShowUpdateDialog: s.setShowUpdateDialog,
+      availableUpdate: s.availableUpdate,
+      notify: s.notify,
+    }))
+  );
   const [installing, setInstalling] = useState(false);
 
   if (!availableUpdate) return null;

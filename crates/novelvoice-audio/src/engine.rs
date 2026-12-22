@@ -14,10 +14,10 @@ use std::sync::OnceLock;
 use crate::decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo};
 use crate::dsp::{
     ClipDspProfile, TARGET_SAMPLE_RATE, dsp_profile_for_segment, level_clip_rms_with_profile,
-    master_ebu_r128_two_pass, mix_bgm_with_ducking, resample_stereo,
+    master_ebu_r128_two_pass, mix_bgm_with_ducking_in_place, resample_stereo,
     trim_silence_and_fade_with_profile,
 };
-use crate::encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_lyrics_tags};
+use crate::encode::{AudioMetadata, encode_mp3_with_lyrics, encode_wav};
 use crate::subtitle::{
     allocate_clip_group_timings, build_subtitle_cues, write_lrc_file, write_srt_file,
 };
@@ -274,15 +274,13 @@ impl AudioEngine {
             }
 
             let mut next_is_same_group = false;
-            if !active_merged_leader.is_empty() && idx + 1 < segments.len() {
-                if let Some(next_clip) = clips_by_segment.get(&segments[idx + 1].id) {
-                    if next_clip.status == ClipStatus::Skipped
+            if !active_merged_leader.is_empty() && idx + 1 < segments.len()
+                && let Some(next_clip) = clips_by_segment.get(&segments[idx + 1].id)
+                    && next_clip.status == ClipStatus::Skipped
                         && next_clip.cache_key == format!("merged:{active_merged_leader}")
                     {
                         next_is_same_group = true;
                     }
-                }
-            }
 
             let next_seg = segments.get(idx + 1);
             let eff_pause = resolve_effective_pause_ms(seg, next_seg, export_settings);
@@ -431,10 +429,10 @@ impl AudioEngine {
                     }
                 }
                 TimelineItem::SilenceMs(ms) => {
-                    let sil = AudioBufferF32::silence(TARGET_SAMPLE_RATE, *ms);
-                    let frames = (sil.samples.len() / 2) as u64;
-                    voice_samples.extend_from_slice(&sil.samples);
-                    cursor_frames += frames;
+                    let frames =
+                        ((TARGET_SAMPLE_RATE as f64 * (*ms as f64)) / 1000.0).round() as usize;
+                    voice_samples.resize(voice_samples.len() + frames * 2, 0.0);
+                    cursor_frames += frames as u64;
                 }
             }
         }
@@ -457,8 +455,8 @@ impl AudioEngine {
             let bgm_path = plan.fixed_bgm_path.as_ref().unwrap();
             let raw_bgm = decode_audio_to_f32_stereo(bgm_path)?;
             let resampled_bgm = resample_stereo(raw_bgm, TARGET_SAMPLE_RATE)?;
-            master_buf = mix_bgm_with_ducking(
-                &master_buf,
+            mix_bgm_with_ducking_in_place(
+                &mut master_buf,
                 &resampled_bgm,
                 plan.bgm_volume_db,
                 plan.fade_in_sec,
@@ -477,17 +475,19 @@ impl AudioEngine {
         let eff_sub = subtitle_settings.unwrap_or(&default_sub);
         let subtitle_cues = build_subtitle_cues(&timeline_entries, eff_sub);
 
-        // 7. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV）
+        // 7. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV；MP3 将 ID3 与歌词合并一次写入）
         let duration_sec = master_buf.duration_sec();
         let duration_ms = (duration_sec * 1000.0).round().max(0.0) as u64;
         let fmt = export_settings.format.to_ascii_lowercase();
         match fmt.as_str() {
             "wav" => encode_wav(&master_buf, output_path)?,
             _ => {
-                encode_mp3(&master_buf, output_path, eff_bitrate, Some(meta))?;
-                if subtitle_settings.is_some_and(|s| s.embed_mp3_lyrics) {
-                    let _ = write_mp3_lyrics_tags(output_path, &subtitle_cues, meta);
-                }
+                let embed_cues = if subtitle_settings.is_some_and(|s| s.embed_mp3_lyrics) {
+                    Some(subtitle_cues.as_slice())
+                } else {
+                    None
+                };
+                encode_mp3_with_lyrics(&master_buf, output_path, eff_bitrate, Some(meta), embed_cues)?;
             }
         }
 

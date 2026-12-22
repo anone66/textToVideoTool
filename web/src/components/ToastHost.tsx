@@ -1,8 +1,11 @@
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "@/store/useAppStore";
 
 export function ToastHost() {
-  const { toasts, dismissToast } = useAppStore();
+  const { toasts, dismissToast } = useAppStore(
+    useShallow((s) => ({ toasts: s.toasts, dismissToast: s.dismissToast }))
+  );
   if (toasts.length === 0) return null;
 
   return (

@@ -156,11 +156,10 @@ pub fn export_chapter_jianying_draft(
     }
 
     // 确保末镜覆盖到全章时长
-    if let Some(last) = merged_clips.last_mut() {
-        if duration_ms > last.1 {
+    if let Some(last) = merged_clips.last_mut()
+        && duration_ms > last.1 {
             last.1 = duration_ms;
         }
-    }
     if duration_ms == 0 {
         duration_ms = merged_clips.last().map(|c| c.1).unwrap_or(0);
     }
@@ -169,9 +168,12 @@ pub fn export_chapter_jianying_draft(
     let mut video_segments: Vec<Value> = Vec::new();
     let mut cover_path_str = String::new();
 
+    let mut prev_video_end_ms: u64 = 0;
     for (start_ms, end_ms, img_path, shot_id) in &merged_clips {
-        let clip_dur_ms = end_ms.saturating_sub(*start_ms).max(100);
-        let start_us = *start_ms * 1000;
+        let adj_start = (*start_ms).max(prev_video_end_ms);
+        let clip_dur_ms = end_ms.saturating_sub(adj_start).max(100);
+        prev_video_end_ms = adj_start + clip_dur_ms;
+        let start_us = adj_start * 1000;
         let dur_us = clip_dur_ms * 1000;
         let mat_id = new_jy_id();
         let path_str = normalize_draft_media_path(img_path);
@@ -235,9 +237,12 @@ pub fn export_chapter_jianying_draft(
 
     let mut text_materials: Vec<Value> = Vec::new();
     let mut text_segments: Vec<Value> = Vec::new();
+    let mut prev_cue_end_ms: u64 = 0;
     for cue in &cues {
-        let cue_dur_ms = cue.end_ms.saturating_sub(cue.start_ms).max(100);
-        let start_us = cue.start_ms * 1000;
+        let adj_start = cue.start_ms.max(prev_cue_end_ms);
+        let cue_dur_ms = cue.end_ms.saturating_sub(adj_start).max(100);
+        prev_cue_end_ms = adj_start + cue_dur_ms;
+        let start_us = adj_start * 1000;
         let dur_us = cue_dur_ms * 1000;
         let mat_id = new_jy_id();
         let text_len = cue.text.chars().count();
@@ -368,18 +373,21 @@ pub fn export_chapter_jianying_draft(
         "draft_removable_storage_device": ""
     });
 
-    fs::write(
-        draft_dir.join("draft_content.json"),
-        serde_json::to_string_pretty(&draft_content).unwrap_or_default(),
-    )?;
-    fs::write(
-        draft_dir.join("draft_meta_info.json"),
-        serde_json::to_string_pretty(&draft_meta).unwrap_or_default(),
-    )?;
-    fs::write(
-        draft_dir.join("draft_agency_config.json"),
-        "{}",
-    )?;
+    let draft_content_json = serde_json::to_string_pretty(&draft_content)
+        .map_err(|e| AudioError::Message(format!("序列化 draft_content.json 失败：{e}")))?;
+    let draft_meta_json = serde_json::to_string_pretty(&draft_meta)
+        .map_err(|e| AudioError::Message(format!("序列化 draft_meta_info.json 失败：{e}")))?;
+
+    for (name, content) in [
+        ("draft_content.json", draft_content_json.as_str()),
+        ("draft_meta_info.json", draft_meta_json.as_str()),
+        ("draft_agency_config.json", "{}"),
+    ] {
+        let dst = draft_dir.join(name);
+        let tmp = novelvoice_infra::unique_temp_path(&dst, "json");
+        fs::write(&tmp, content.as_bytes())?;
+        novelvoice_infra::replace_file_atomic(&tmp, &dst)?;
+    }
 
     Ok(JianyingDraftExportResult {
         chapter_id: chapter.id.clone(),

@@ -81,7 +81,7 @@ pub fn probe_duration_fast(path: &Path) -> f64 {
     ) else {
         return 0.0;
     };
-    let format = probed.format;
+    let mut format = probed.format;
     let Some(track) = format
         .tracks()
         .iter()
@@ -91,20 +91,46 @@ pub fn probe_duration_fast(path: &Path) -> f64 {
     };
 
     let params = &track.codec_params;
-    if let (Some(n_frames), Some(sr)) = (params.n_frames, params.sample_rate) {
-        if sr > 0 && n_frames > 0 {
+    if let (Some(n_frames), Some(sr)) = (params.n_frames, params.sample_rate)
+        && sr > 0 && n_frames > 0 {
             return n_frames as f64 / sr as f64;
         }
-    }
     if let (Some(n_frames), Some(tb)) = (params.n_frames, params.time_base) {
         let time = tb.calc_time(n_frames);
         return time.seconds as f64 + time.frac;
     }
 
-    // 若容器未写总帧数（例如部分无 Xing 头的 CBR MP3），退回到快速解码计数
-    decode_audio_to_f32_stereo(path)
-        .map(|b| b.duration_sec())
-        .unwrap_or(0.0)
+    // 若容器未写总帧数（例如部分无 Xing 头的 CBR MP3），流式累加帧数而不把 PCM 采样存入内存
+    let track_id = track.id;
+    let mut sample_rate = params.sample_rate.unwrap_or(44100);
+    let Ok(mut decoder) =
+        symphonia::default::get_codecs().make(params, &DecoderOptions::default())
+    else {
+        return 0.0;
+    };
+    let mut total_frames: u64 = 0;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        if let Ok(decoded) = decoder.decode(&packet) {
+            sample_rate = decoded.spec().rate.max(1);
+            total_frames = total_frames.saturating_add(decoded.frames() as u64);
+        }
+    }
+    if sample_rate == 0 {
+        0.0
+    } else {
+        total_frames as f64 / sample_rate as f64
+    }
 }
 
 /// 将任意受支持音频文件完整解码为交错立体声 `f32` PCM。
@@ -186,7 +212,7 @@ pub fn decode_audio_to_f32_stereo(path: &Path) -> Result<AudioBufferF32, AudioEr
         }
 
         let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
-        if buf.len() < frames * src_channels {
+        if buf.capacity() < frames * src_channels {
             *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         }
         buf.copy_interleaved_ref(decoded);

@@ -16,6 +16,8 @@ import type {
   VoiceBookmark,
 } from "@/types/models";
 
+let openProjectSeq = 0;
+
 export type NavKey = "home" | "chapters" | "roles" | "review" | "bgm" | "queue" | "settings";
 
 export interface PlaylistItem {
@@ -91,6 +93,8 @@ interface AppStoreState {
   init: () => Promise<void>;
   refreshProjects: () => Promise<void>;
   openProject: (projectId: string) => Promise<void>;
+  clearActiveProjectIfDeleted: (projectId: string) => void;
+  markSecretConfigured: (keyName: string, configured: boolean) => void;
   refreshActiveProject: () => Promise<void>;
   saveConfig: (next: AppConfig) => Promise<void>;
   refreshProxyRoutes: () => Promise<void>;
@@ -261,15 +265,46 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   openProject: async (projectId) => {
     if (!isTauriRuntime()) return;
+    const reqSeq = ++openProjectSeq;
+    const prevBookId = get().activeProject?.book.id ?? null;
     try {
       const detail = await api.openProject(projectId);
-      set({ activeProject: detail });
-      if (detail.chapters.length > 0 && !get().reviewChapterId) {
-        set({ reviewChapterId: detail.chapters[0].id });
-      }
+      if (reqSeq !== openProjectSeq) return;
+      const switchedProject = prevBookId !== detail.book.id;
+      const curReviewId = get().reviewChapterId;
+      const keepReviewId =
+        !switchedProject &&
+        curReviewId !== null &&
+        detail.chapters.some((c) => c.id === curReviewId);
+      set({
+        activeProject: detail,
+        reviewChapterId: keepReviewId ? curReviewId : (detail.chapters[0]?.id ?? null),
+      });
     } catch (err) {
+      if (reqSeq !== openProjectSeq) return;
       get().notify("error", `打开项目失败：${String(err)}`);
     }
+  },
+
+  clearActiveProjectIfDeleted: (projectId) => {
+    const active = get().activeProject;
+    if (active && active.book.id === projectId) {
+      set({ activeProject: null, reviewChapterId: null });
+    }
+  },
+
+  markSecretConfigured: (keyName, configured) => {
+    const boot = get().bootstrap;
+    if (!boot) return;
+    set({
+      bootstrap: {
+        ...boot,
+        secrets_status: {
+          ...boot.secrets_status,
+          [keyName]: configured,
+        },
+      },
+    });
   },
 
   refreshActiveProject: async () => {
@@ -281,6 +316,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   saveConfig: async (next) => {
+    const prevConfig = get().config;
     applyThemeToDom(next.theme);
     set({ config: next });
     if (!isTauriRuntime()) return;
@@ -289,7 +325,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const routes = await api.inspectProxyRoutes().catch(() => null);
       set({ config: saved, proxyRoutes: routes });
     } catch (err) {
+      if (prevConfig) {
+        applyThemeToDom(prevConfig.theme);
+        set({ config: prevConfig });
+      }
       get().notify("error", `保存配置失败：${String(err)}`);
+      throw err;
     }
   },
 

@@ -1,14 +1,26 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { AppShell } from "@/components/AppShell";
 import { api, isTauriRuntime } from "@/lib/tauri";
-import { BgmPage } from "@/pages/BgmPage";
-import { ChaptersPage } from "@/pages/ChaptersPage";
 import { HomePage } from "@/pages/HomePage";
-import { QueuePage } from "@/pages/QueuePage";
-import { ReviewPage } from "@/pages/ReviewPage";
-import { RolesPage } from "@/pages/RolesPage";
-import { SettingsPage } from "@/pages/SettingsPage";
 import { useAppStore } from "@/store/useAppStore";
+
+const BgmPage = lazy(() => import("@/pages/BgmPage").then((m) => ({ default: m.BgmPage })));
+const ChaptersPage = lazy(() =>
+  import("@/pages/ChaptersPage").then((m) => ({ default: m.ChaptersPage }))
+);
+const QueuePage = lazy(() =>
+  import("@/pages/QueuePage").then((m) => ({ default: m.QueuePage }))
+);
+const ReviewPage = lazy(() =>
+  import("@/pages/ReviewPage").then((m) => ({ default: m.ReviewPage }))
+);
+const RolesPage = lazy(() =>
+  import("@/pages/RolesPage").then((m) => ({ default: m.RolesPage }))
+);
+const SettingsPage = lazy(() =>
+  import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
 
 export function App() {
   const {
@@ -19,21 +31,44 @@ export function App() {
     pushLlmTrace,
     pushFishTrace,
     pushImageTrace,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      nav: s.nav,
+      init: s.init,
+      upsertQueueSnapshot: s.upsertQueueSnapshot,
+      handleQueueFinished: s.handleQueueFinished,
+      pushLlmTrace: s.pushLlmTrace,
+      pushFishTrace: s.pushFishTrace,
+      pushImageTrace: s.pushImageTrace,
+    }))
+  );
 
   useEffect(() => {
     void init();
     if (!isTauriRuntime()) return;
 
+    let disposed = false;
     const unlisteners: (() => void)[] = [];
-    api.onPipelineProgress((snap) => upsertQueueSnapshot(snap)).then((u) => unlisteners.push(u));
-    api.onPipelineFinished((ev) => void handleQueueFinished(ev)).then((u) => unlisteners.push(u));
-    api.onLlmTrace((ev) => pushLlmTrace(ev)).then((u) => unlisteners.push(u));
-    api.onFishTrace((ev) => pushFishTrace(ev)).then((u) => unlisteners.push(u));
-    api.onImageTrace((ev) => pushImageTrace(ev)).then((u) => unlisteners.push(u));
+    const register = (p: Promise<() => void>) => {
+      p.then((u) => {
+        if (disposed) {
+          u();
+        } else {
+          unlisteners.push(u);
+        }
+      }).catch(() => {});
+    };
+
+    register(api.onPipelineProgress((snap) => upsertQueueSnapshot(snap)));
+    register(api.onPipelineFinished((ev) => void handleQueueFinished(ev)));
+    register(api.onLlmTrace((ev) => pushLlmTrace(ev)));
+    register(api.onFishTrace((ev) => pushFishTrace(ev)));
+    register(api.onImageTrace((ev) => pushImageTrace(ev)));
 
     return () => {
+      disposed = true;
       for (const u of unlisteners) u();
+      unlisteners.length = 0;
     };
   }, [init, upsertQueueSnapshot, handleQueueFinished, pushLlmTrace, pushFishTrace, pushImageTrace]);
 
@@ -56,7 +91,19 @@ export function App() {
     }
   };
 
-  return <AppShell>{renderPage()}</AppShell>;
+  return (
+    <AppShell>
+      <Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center text-sm text-[var(--nv-text-muted)]">
+            页面加载中...
+          </div>
+        }
+      >
+        {renderPage()}
+      </Suspense>
+    </AppShell>
+  );
 }
 
 export default App;

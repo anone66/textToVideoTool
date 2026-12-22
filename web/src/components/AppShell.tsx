@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen,
   FileEdit,
@@ -55,7 +56,29 @@ export function AppShell({ children }: { children: ReactNode }) {
     activeQueueId,
     toggleTheme,
     bootstrap,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      nav: s.nav,
+      setNav: s.setNav,
+      sidebarCollapsed: s.sidebarCollapsed,
+      toggleSidebar: s.toggleSidebar,
+      searchQuery: s.searchQuery,
+      setSearchQuery: s.setSearchQuery,
+      setShowNewProjectDialog: s.setShowNewProjectDialog,
+      availableUpdate: s.availableUpdate,
+      setShowUpdateDialog: s.setShowUpdateDialog,
+      confirmDialog: s.confirmDialog,
+      resolveConfirm: s.resolveConfirm,
+      activeProject: s.activeProject,
+      config: s.config,
+      proxyRoutes: s.proxyRoutes,
+      refreshProxyRoutes: s.refreshProxyRoutes,
+      queues: s.queues,
+      activeQueueId: s.activeQueueId,
+      toggleTheme: s.toggleTheme,
+      bootstrap: s.bootstrap,
+    }))
+  );
 
   const runningQueues = queues.filter((q) => q.is_running);
   const currentQueue =

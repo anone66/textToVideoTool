@@ -303,140 +303,179 @@ impl PipelineOrchestrator {
             let b_id = book.id.clone();
             let b_title = book.title.clone();
 
+            let last_emit = Arc::new(Mutex::new((
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+                String::new(),
+            )));
             Arc::new(move || {
                 let Some(cb) = &hook else { return };
-                let tr_map = tracks.lock();
-                let u = usage_totals.lock().clone();
-                let (re_st, re_det) = role_state.lock().clone();
                 let is_finished = finished_flag.load(Ordering::SeqCst);
-
-                let mut ch_rows = Vec::with_capacity(chapters_meta.len());
-                let mut done = 0usize;
-                let mut failed = 0usize;
-                let mut cancelled = 0usize;
-                let mut review_waiting = 0usize;
-                let mut annot_done = 0usize;
-                let mut synth_done = 0usize;
-                let mut export_done = 0usize;
-                let mut llm_chunks_done = 0usize;
-                let mut llm_chunks_total = 0usize;
-                let mut synth_clips_done = 0usize;
-                let mut synth_clips_total = 0usize;
-                let mut score_sum = 0.0f64;
-
-                for (cid, idx, title) in &chapters_meta {
-                    let t = tr_map.get(cid).cloned().unwrap_or_default();
-                    let ctrl = gate.chapter_control_state(cid);
-                    let terminal = is_terminal_stage(&t.stage, &wf);
-
-                    // 关键修复：门控状态为暂停/中止且章节尚未进入终态时，始终以门控状态为权威展示，
-                    // 彻底杜绝在途请求完成回调把“已暂停/已中止”覆盖回“生成中”。
-                    let eff_stage = if !terminal
-                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                let q_state_probe = gate.queue_control_state();
+                {
+                    let mut le = last_emit.lock();
+                    let state_changed = le.1 != q_state_probe;
+                    if !is_finished
+                        && !state_changed
+                        && le.0.elapsed() < std::time::Duration::from_millis(50)
                     {
-                        ctrl.to_string()
-                    } else {
-                        t.stage.clone()
-                    };
-
-                    let eff_llm_status = if !terminal
-                        && t.llm_status == "running"
-                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
-                    {
-                        if ctrl == "pausing" || ctrl == "paused" {
-                            "paused".to_string()
-                        } else {
-                            "cancelled".to_string()
-                        }
-                    } else {
-                        t.llm_status.clone()
-                    };
-
-                    let eff_synth_status = if !terminal
-                        && t.synth_status == "running"
-                        && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
-                    {
-                        if ctrl == "pausing" || ctrl == "paused" {
-                            "paused".to_string()
-                        } else {
-                            "cancelled".to_string()
-                        }
-                    } else {
-                        t.synth_status.clone()
-                    };
-
-                    if matches!(t.llm_status.as_str(), "done" | "skipped") {
-                        annot_done += 1;
+                        return;
                     }
-                    if matches!(t.synth_status.as_str(), "done" | "skipped") {
-                        synth_done += 1;
-                    }
-                    if t.export_status == "done" {
-                        export_done += 1;
-                    }
-
-                    llm_chunks_done += t.llm_done;
-                    llm_chunks_total += t.llm_total;
-                    synth_clips_done += t.synth_done;
-                    synth_clips_total += t.synth_total;
-
-                    let weight = match t.stage.as_str() {
-                        "done" => {
-                            done += 1;
-                            1.0
-                        }
-                        "annotated" => {
-                            review_waiting += 1;
-                            if wf == "review" { 1.0 } else { 0.35 }
-                        }
-                        "failed" => {
-                            failed += 1;
-                            0.0
-                        }
-                        "cancelled" => {
-                            cancelled += 1;
-                            0.0
-                        }
-                        "exporting" | "waiting_export" => 0.9,
-                        "visual_planning" => 0.92,
-                        "visual_generating" => {
-                            0.92 + 0.07 * (t.visual_done as f64 / t.visual_total.max(1) as f64)
-                        }
-                        "synthesizing" | "waiting_synth" => {
-                            0.35 + 0.5 * (t.synth_done as f64 / t.synth_total.max(1) as f64)
-                        }
-                        "annotating" => {
-                            0.35 * (t.llm_done as f64 / t.llm_total.max(1) as f64)
-                        }
-                        _ => 0.0,
-                    };
-                    score_sum += weight;
-
-                    ch_rows.push(ChapterStageProgress {
-                        chapter_id: cid.clone(),
-                        chapter_index: *idx,
-                        title: title.clone(),
-                        stage_label: stage_label(&eff_stage).to_string(),
-                        stage: eff_stage,
-                        progress_done: t.progress_done,
-                        progress_total: t.progress_total,
-                        detail: t.detail,
-                        control_state: ctrl.to_string(),
-                        inflight_count: gate.chapter_inflight(cid),
-                        llm_done: t.llm_done,
-                        llm_total: t.llm_total,
-                        llm_status: eff_llm_status,
-                        llm_tokens: t.llm_tokens,
-                        synth_done: t.synth_done,
-                        synth_total: t.synth_total,
-                        synth_status: eff_synth_status,
-                        fish_chars: t.fish_chars,
-                        export_status: t.export_status,
-                        visual_done: t.visual_done,
-                        visual_total: t.visual_total,
-                        visual_status: t.visual_status,
-                    });
+                    le.0 = std::time::Instant::now();
+                    le.1 = q_state_probe.to_string();
                 }
+
+                let (ch_rows, done, failed, cancelled, review_waiting, annot_done, synth_done, export_done, llm_chunks_done, llm_chunks_total, synth_clips_done, synth_clips_total, score_sum, u, re_st, re_det) = {
+                    let tr_map = tracks.lock();
+                    let u = usage_totals.lock().clone();
+                    let (re_st, re_det) = role_state.lock().clone();
+
+                    let mut ch_rows = Vec::with_capacity(chapters_meta.len());
+                    let mut done = 0usize;
+                    let mut failed = 0usize;
+                    let mut cancelled = 0usize;
+                    let mut review_waiting = 0usize;
+                    let mut annot_done = 0usize;
+                    let mut synth_done = 0usize;
+                    let mut export_done = 0usize;
+                    let mut llm_chunks_done = 0usize;
+                    let mut llm_chunks_total = 0usize;
+                    let mut synth_clips_done = 0usize;
+                    let mut synth_clips_total = 0usize;
+                    let mut score_sum = 0.0f64;
+
+                    for (cid, idx, title) in &chapters_meta {
+                        let t = tr_map.get(cid).cloned().unwrap_or_default();
+                        let ctrl = gate.chapter_control_state(cid);
+                        let terminal = is_terminal_stage(&t.stage, &wf);
+
+                        // 关键修复：门控状态为暂停/中止且章节尚未进入终态时，始终以门控状态为权威展示，
+                        // 彻底杜绝在途请求完成回调把“已暂停/已中止”覆盖回“生成中”。
+                        let eff_stage = if !terminal
+                            && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                        {
+                            ctrl.to_string()
+                        } else {
+                            t.stage.clone()
+                        };
+
+                        let eff_llm_status = if !terminal
+                            && t.llm_status == "running"
+                            && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                        {
+                            if ctrl == "pausing" || ctrl == "paused" {
+                                "paused".to_string()
+                            } else {
+                                "cancelled".to_string()
+                            }
+                        } else {
+                            t.llm_status.clone()
+                        };
+
+                        let eff_synth_status = if !terminal
+                            && t.synth_status == "running"
+                            && matches!(ctrl, "pausing" | "paused" | "cancelling" | "cancelled")
+                        {
+                            if ctrl == "pausing" || ctrl == "paused" {
+                                "paused".to_string()
+                            } else {
+                                "cancelled".to_string()
+                            }
+                        } else {
+                            t.synth_status.clone()
+                        };
+
+                        if matches!(t.llm_status.as_str(), "done" | "skipped") {
+                            annot_done += 1;
+                        }
+                        if matches!(t.synth_status.as_str(), "done" | "skipped") {
+                            synth_done += 1;
+                        }
+                        if t.export_status == "done" {
+                            export_done += 1;
+                        }
+
+                        llm_chunks_done += t.llm_done;
+                        llm_chunks_total += t.llm_total;
+                        synth_clips_done += t.synth_done;
+                        synth_clips_total += t.synth_total;
+
+                        let weight = match t.stage.as_str() {
+                            "done" => {
+                                done += 1;
+                                1.0
+                            }
+                            "annotated" => {
+                                review_waiting += 1;
+                                if wf == "review" { 1.0 } else { 0.35 }
+                            }
+                            "failed" => {
+                                failed += 1;
+                                0.0
+                            }
+                            "cancelled" => {
+                                cancelled += 1;
+                                0.0
+                            }
+                            "exporting" | "waiting_export" => 0.9,
+                            "visual_planning" => 0.92,
+                            "visual_generating" => {
+                                0.92 + 0.07 * (t.visual_done as f64 / t.visual_total.max(1) as f64)
+                            }
+                            "synthesizing" | "waiting_synth" => {
+                                0.35 + 0.5 * (t.synth_done as f64 / t.synth_total.max(1) as f64)
+                            }
+                            "annotating" => {
+                                0.35 * (t.llm_done as f64 / t.llm_total.max(1) as f64)
+                            }
+                            _ => 0.0,
+                        };
+                        score_sum += weight;
+
+                        ch_rows.push(ChapterStageProgress {
+                            chapter_id: cid.clone(),
+                            chapter_index: *idx,
+                            title: title.clone(),
+                            stage_label: stage_label(&eff_stage).to_string(),
+                            stage: eff_stage,
+                            progress_done: t.progress_done,
+                            progress_total: t.progress_total,
+                            detail: t.detail,
+                            control_state: ctrl.to_string(),
+                            inflight_count: gate.chapter_inflight(cid),
+                            llm_done: t.llm_done,
+                            llm_total: t.llm_total,
+                            llm_status: eff_llm_status,
+                            llm_tokens: t.llm_tokens,
+                            synth_done: t.synth_done,
+                            synth_total: t.synth_total,
+                            synth_status: eff_synth_status,
+                            fish_chars: t.fish_chars,
+                            export_status: t.export_status,
+                            visual_done: t.visual_done,
+                            visual_total: t.visual_total,
+                            visual_status: t.visual_status,
+                        });
+                    }
+                    (
+                        ch_rows,
+                        done,
+                        failed,
+                        cancelled,
+                        review_waiting,
+                        annot_done,
+                        synth_done,
+                        export_done,
+                        llm_chunks_done,
+                        llm_chunks_total,
+                        synth_clips_done,
+                        synth_clips_total,
+                        score_sum,
+                        u,
+                        re_st,
+                        re_det,
+                    )
+                };
+                // 此时已释放 tracks / usage_totals / role_state 全部锁，再执行外部 IPC 回调避免持锁阻塞与死锁风险
 
                 let total = chapters_meta.len().max(1);
                 let overall = ((score_sum / total as f64) * 100.0).round().clamp(0.0, 100.0) as u32;
@@ -520,8 +559,8 @@ impl PipelineOrchestrator {
         // 0. 角色圣经准备（按需，受队列门控约束）
         let existing_chars = self.repo.list_characters().map_err(|e| e.to_string())?;
         let has_non_special = existing_chars.iter().any(|c| !c.is_special);
-        if !has_non_special && !control_gate.is_global_cancelled() {
-            if let Some(llm) = &self.llm_client {
+        if !has_non_special && !control_gate.is_global_cancelled()
+            && let Some(llm) = &self.llm_client {
                 *role_state.lock() = ("running".into(), "正在抽取核心出场角色...".into());
                 emit_snapshot();
                 let annotator =
@@ -564,7 +603,6 @@ impl PipelineOrchestrator {
                 }
                 emit_snapshot();
             }
-        }
 
         let llm_conc = self
             .llm_client
@@ -747,14 +785,18 @@ impl PipelineOrchestrator {
                             for nc in &res.new_characters {
                                 let _ = orch.repo.upsert_character(nc, false);
                             }
-                            let _ = orch.repo.replace_chapter_segments(&ch.id, &res.segments);
-                            let _ = orch.repo.update_chapter_status(
+                            if let Err(e) = orch.repo.replace_chapter_segments(&ch.id, &res.segments) {
+                                tracing::warn!("保存章节分段失败（{}）：{e}", ch.id);
+                            }
+                            if let Err(e) = orch.repo.update_chapter_status(
                                 &ch.id,
                                 ChapterStatus::Annotated,
                                 Some(""),
                                 Some(&res.summary),
                                 None,
-                            );
+                            ) {
+                                tracing::warn!("更新章节批注状态失败（{}）：{e}", ch.id);
+                            }
                             update_track(&|t| {
                                 t.llm_status = "done".to_string();
                                 if t.llm_total == 0 {
@@ -804,7 +846,7 @@ impl PipelineOrchestrator {
                 }
 
                 if workflow_mode == WorkflowMode::Review
-                    && !matches!(ch.status, ChapterStatus::Reviewed)
+                    && (!matches!(ch.status, ChapterStatus::Reviewed) || force_reannotate)
                 {
                     update_track(&|t| {
                         t.stage = "annotated".to_string();
@@ -1085,8 +1127,8 @@ impl PipelineOrchestrator {
                             None,
                             None,
                         );
-                        if let Ok(mut existing_shots) = orch.repo.list_chapter_shots(&ch.id) {
-                            if !existing_shots.is_empty() {
+                        if let Ok(mut existing_shots) = orch.repo.list_chapter_shots(&ch.id)
+                            && !existing_shots.is_empty() {
                                 align_shots_to_timeline(
                                     &mut existing_shots,
                                     &ch_timeline.entries,
@@ -1094,7 +1136,6 @@ impl PipelineOrchestrator {
                                 );
                                 let _ = orch.repo.replace_chapter_shots(&ch.id, &existing_shots);
                             }
-                        }
 
                         // ---------- 阶段 4（可选）：上下文分镜规划 + 双参考图生图 ----------
                         let mut visual_tail_note = String::new();
@@ -1105,6 +1146,7 @@ impl PipelineOrchestrator {
                                 {
                                     let mut shots =
                                         orch.repo.list_chapter_shots(&ch.id).unwrap_or_default();
+                                    let mut freshly_planned = false;
                                     let mut plan_err_msg: Option<String> = None;
 
                                     // 统一调用全文分镜导演（整章一次 LLM 统筹规划，保证看到全章内容且至少产出 1 个高细节分镜）
@@ -1138,11 +1180,14 @@ impl PipelineOrchestrator {
                                                         let _ = orch.repo.add_usage_log(ul);
                                                     }
                                                     if !plan_res.cancelled {
-                                                        let _ = orch.repo.replace_chapter_shots(
+                                                        if let Err(e) = orch.repo.replace_chapter_shots(
                                                             &ch.id,
                                                             &plan_res.shots,
-                                                        );
+                                                        ) {
+                                                            tracing::warn!("保存分镜结果失败（{}）：{e}", ch.id);
+                                                        }
                                                         shots = plan_res.shots;
+                                                        freshly_planned = true;
                                                     }
                                                 }
                                                 Err(e) => {
@@ -1182,13 +1227,15 @@ impl PipelineOrchestrator {
                                         });
                                         visual_tail_note = " · LLM 判断本章无需额外出图".to_string();
                                     } else if !gate.is_cancelled(&ch.id) {
-                                        // 确保分镜时间戳与刚导出的音频时间轴精确对齐
-                                        align_shots_to_timeline(
-                                            &mut shots,
-                                            &ch_timeline.entries,
-                                            ch_timeline.duration_ms,
-                                        );
-                                        let _ = orch.repo.replace_chapter_shots(&ch.id, &shots);
+                                        // 仅对已有旧分镜重新对齐并落库（刚由 plan_chapter 规划的分镜已完成对齐与落库）
+                                        if !freshly_planned {
+                                            align_shots_to_timeline(
+                                                &mut shots,
+                                                &ch_timeline.entries,
+                                                ch_timeline.duration_ms,
+                                            );
+                                            let _ = orch.repo.replace_chapter_shots(&ch.id, &shots);
+                                        }
 
                                         let total_s = shots.len();
                                         update_track(&|t| {
@@ -1226,6 +1273,11 @@ impl PipelineOrchestrator {
                                                 })),
                                             )
                                             .await;
+                                        if gate.is_cancelled(&ch.id)
+                                            || vsum.halted_kind == "cancelled"
+                                        {
+                                            return mark_cancelled();
+                                        }
                                         update_track(&|t| {
                                             t.visual_done = vsum.done_shots;
                                             t.visual_total = vsum.total_shots;
@@ -1271,13 +1323,18 @@ impl PipelineOrchestrator {
                             }
                         }
 
-                        let _ = orch.repo.update_chapter_status(
+                        if gate.is_cancelled(&ch.id) {
+                            return mark_cancelled();
+                        }
+                        if let Err(e) = orch.repo.update_chapter_status(
                             &ch.id,
                             ChapterStatus::Done,
                             Some(""),
                             None,
                             Some(&p_str),
-                        );
+                        ) {
+                            tracing::warn!("更新章节完成状态失败（{}）：{e}", ch.id);
+                        }
                         update_track(&|t| {
                             t.stage = "done".to_string();
                             t.export_status = "done".to_string();

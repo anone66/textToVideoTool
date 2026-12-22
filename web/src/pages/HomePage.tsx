@@ -1,4 +1,5 @@
 import { BookOpen, FolderOpen, Plus, Sparkles, Trash2 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { api } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
@@ -7,13 +8,27 @@ export function HomePage() {
     projects,
     activeProject,
     openProject,
+    clearActiveProjectIfDeleted,
     refreshProjects,
     setNav,
     setShowNewProjectDialog,
     confirmAction,
     notify,
     bootstrap,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      projects: s.projects,
+      activeProject: s.activeProject,
+      openProject: s.openProject,
+      clearActiveProjectIfDeleted: s.clearActiveProjectIfDeleted,
+      refreshProjects: s.refreshProjects,
+      setNav: s.setNav,
+      setShowNewProjectDialog: s.setShowNewProjectDialog,
+      confirmAction: s.confirmAction,
+      notify: s.notify,
+      bootstrap: s.bootstrap,
+    }))
+  );
 
   const handleDelete = async (id: string, title: string) => {
     const confirmed = await confirmAction({
@@ -25,6 +40,7 @@ export function HomePage() {
     if (!confirmed) return;
     try {
       await api.deleteProject(id, true);
+      clearActiveProjectIfDeleted(id);
       await refreshProjects();
       notify("success", `已删除项目《${title}》`);
     } catch (err) {

@@ -50,17 +50,20 @@ fn pick_color(name: &str) -> String {
     ROLE_PALETTE[sum % ROLE_PALETTE.len()].to_string()
 }
 
+fn is_allowed_bracket_tag(inner: &str, catalog: &ResourceCatalog) -> bool {
+    catalog.pauses_ref().contains(inner)
+        || catalog.emotions_ref().contains(inner)
+        || catalog.tones_ref().contains(inner)
+        || catalog.sfx_ref().contains(inner)
+}
+
 pub fn strip_allowed_inline_tags(text: &str, catalog: &ResourceCatalog) -> String {
-    let mut allowed_brackets = catalog.pauses();
-    allowed_brackets.extend(catalog.emotions());
-    allowed_brackets.extend(catalog.tones());
-    allowed_brackets.extend(catalog.sfx());
-    let allowed_scoped = catalog.scoped_tags();
+    let allowed_scoped = catalog.scoped_tags_ref();
 
     let s = bracket_tag_re()
         .replace_all(text, |caps: &regex::Captures<'_>| {
             let inner = caps[1].trim().to_ascii_lowercase();
-            if allowed_brackets.contains(&inner) {
+            if is_allowed_bracket_tag(&inner, catalog) {
                 String::new()
             } else {
                 caps[0].to_string()
@@ -85,11 +88,7 @@ pub fn sanitize_inline_tags(
     catalog: &ResourceCatalog,
     max_tags: usize,
 ) -> (String, bool) {
-    let mut allowed_brackets = catalog.pauses();
-    allowed_brackets.extend(catalog.emotions());
-    allowed_brackets.extend(catalog.tones());
-    allowed_brackets.extend(catalog.sfx());
-    let allowed_scoped = catalog.scoped_tags();
+    let allowed_scoped = catalog.scoped_tags_ref();
 
     let mut repaired = false;
     let mut tag_count = 0usize;
@@ -100,7 +99,7 @@ pub fn sanitize_inline_tags(
         let m = caps.get(0).unwrap();
         s.push_str(&text[last..m.start()]);
         let inner = caps[1].trim().to_ascii_lowercase();
-        if !allowed_brackets.contains(&inner) || tag_count >= max_tags {
+        if !is_allowed_bracket_tag(&inner, catalog) || tag_count >= max_tags {
             repaired = true;
         } else {
             tag_count += 1;
@@ -340,10 +339,9 @@ fn parse_pause_ms_value(item: &Value) -> Option<i32> {
         i
     } else if let Some(f) = v.as_f64() {
         f.round() as i64
-    } else if let Some(s) = v.as_str() {
-        s.trim().parse::<i64>().ok()?
     } else {
-        return None;
+        let s = v.as_str()?;
+        s.trim().parse::<i64>().ok()?
     };
     if raw < 0 {
         return None;
@@ -360,15 +358,25 @@ pub(crate) fn apply_model_pause_ms(
     item: &Value,
     batch_has_explicit_pauses: bool,
 ) {
-    if let Some(ms) = parse_pause_ms_value(item) {
-        if ms > 0 || batch_has_explicit_pauses {
+    if let Some(ms) = parse_pause_ms_value(item)
+        && (ms > 0 || batch_has_explicit_pauses) {
             target.pause_after_ms = ms;
         }
-    }
 }
 
-fn format_role_bible(characters: &[Character]) -> String {
+fn format_role_bible_for_text(characters: &[Character], chapter_text: &str) -> String {
     let mut sorted = characters.to_vec();
+    // 长篇小说角色表超过 25 个时按章裁剪：保留特殊角色、主/配角，以及姓名/别名在本章出现的次要角色
+    if sorted.len() > 25 && !chapter_text.is_empty() {
+        sorted.retain(|c| {
+            c.is_special
+                || c.importance != "minor"
+                || (!c.name.is_empty() && chapter_text.contains(&c.name))
+                || c.aliases
+                    .iter()
+                    .any(|a| !a.is_empty() && chapter_text.contains(a.as_str()))
+        });
+    }
     sorted.sort_by(|a, b| (!a.is_special, &a.id).cmp(&(!b.is_special, &b.id)));
     let rows: Vec<Value> = sorted
         .iter()
@@ -453,11 +461,10 @@ impl NovelAnnotator {
         max_chars_input: usize,
         control_gate: Option<Arc<TaskControlGate>>,
     ) -> Result<(Vec<Character>, Vec<UsageLog>), LlmError> {
-        if let Some(gate) = &control_gate {
-            if !gate.wait_if_paused("").await {
+        if let Some(gate) = &control_gate
+            && !gate.wait_if_paused("").await {
                 return Err(LlmError::new("任务已中止", None, false));
             }
-        }
         let mut excerpt_parts = Vec::new();
         let mut used = 0usize;
         for ch in chapters {
@@ -485,7 +492,7 @@ impl NovelAnnotator {
             .map_err(|e| LlmError::new(format!("加载角色抽取提示词失败：{e}"), None, false))?;
         let user_prompt = format!(
             "【已有角色表】\n{}\n\n【小说正文节选】\n{}",
-            format_role_bible(existing_characters),
+            format_role_bible_for_text(existing_characters, ""),
             excerpt_parts.join("\n\n")
         );
 
@@ -683,18 +690,30 @@ impl NovelAnnotator {
                 ),
             },
         ];
+        if let Some(gate) = &control_gate
+            && !gate.wait_if_paused("").await {
+                return Err(LlmError::new("任务已中止", None, false));
+            }
         let _inflight = control_gate.as_ref().map(|g| g.track_llm_inflight(""));
-        let (data, resp) = llm_client
-            .chat_json(
-                &messages,
-                None,
-                LlmCallMeta {
-                    step_label: format!("补全 {} 个角色外貌设定", missing_chars.len()),
-                    stage: "role_appearance".to_string(),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let call_fut = llm_client.chat_json(
+            &messages,
+            None,
+            LlmCallMeta {
+                step_label: format!("补全 {} 个角色外貌设定", missing_chars.len()),
+                stage: "role_appearance".to_string(),
+                ..Default::default()
+            },
+        );
+        let (data, resp) = if let Some(gate) = &control_gate {
+            tokio::select! {
+                _ = gate.wait_cancelled("") => {
+                    return Err(LlmError::new("任务已中止", None, false));
+                }
+                r = call_fut => r?,
+            }
+        } else {
+            call_fut.await?
+        };
         drop(_inflight);
 
         let mut map = HashMap::new();
@@ -886,7 +905,12 @@ impl NovelAnnotator {
         }
 
         let system_prompt = Arc::new(self.build_annotate_system_prompt(enable_on_demand_visual)?);
-        let role_bible = Arc::new(format_role_bible(characters));
+        let chapter_body = if chapter.clean_text.is_empty() {
+            &chapter.raw_text
+        } else {
+            &chapter.clean_text
+        };
+        let role_bible = Arc::new(format_role_bible_for_text(characters, chapter_body));
         let mut prev_lines = Vec::new();
         if !prev_summary.trim().is_empty() {
             prev_lines.push(format!("前章剧情摘要：{}", prev_summary.trim()));
@@ -969,12 +993,11 @@ impl NovelAnnotator {
                     }
                     // 每次发起请求前均经过门控：暂停态立刻挂起，中止态立刻退出
                     let permit = loop {
-                        if let Some(gate) = &gate_opt {
-                            if !gate.wait_if_paused(&ch_id).await {
+                        if let Some(gate) = &gate_opt
+                            && !gate.wait_if_paused(&ch_id).await {
                                 was_cancelled = true;
                                 break None;
                             }
-                        }
                         let acquired = if let Some(gate) = &gate_opt {
                             tokio::select! {
                                 _ = gate.wait_cancelled(&ch_id) => {
@@ -1018,10 +1041,11 @@ impl NovelAnnotator {
                         })
                         .collect();
 
+                    // 静态前缀（角色表 + 前情摘要）放在最前，动态块位置放在后面，最大化 DeepSeek/OpenAI/Gemini 前缀 KV-Cache 命中
                     let mut user_parts = vec![
                         format!("【角色表】\n{rb}"),
-                        format!("【章节位置】\n章节：《{ch_title}》 · 第 {b_idx}/{total_batches} 块"),
                         format!("【前情摘要】\n{prev_ctx}"),
+                        format!("【章节位置】\n章节：《{ch_title}》 · 第 {b_idx}/{total_batches} 块"),
                     ];
                     if !before_payload.is_empty() {
                         user_parts.push(format!(
@@ -1093,6 +1117,12 @@ impl NovelAnnotator {
                                 return Err(e);
                             }
                             error_feedback = format!("上次响应格式错误：{e}。请只输出合法 JSON。");
+                            if attempt == 2 {
+                                let done_now = done_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                                if let Some(cb) = &progress_cb {
+                                    cb(done_now, total_batches, 0, 0, 0);
+                                }
+                            }
                             continue;
                         }
                     };
@@ -1113,24 +1143,21 @@ impl NovelAnnotator {
                     let mut new_char_meta = HashMap::new();
                     if let Some(arr) = data.get("new_characters").and_then(Value::as_array) {
                         for nc in arr {
-                            if let Some(name) = nc.get("name").and_then(Value::as_str).map(str::trim) {
-                                if !name.is_empty() {
+                            if let Some(name) = nc.get("name").and_then(Value::as_str).map(str::trim)
+                                && !name.is_empty() {
                                     new_char_meta.insert(name.to_string(), nc.clone());
                                 }
-                            }
                         }
                     }
 
-                    if attempt == 0 {
-                        if let Some(sum) = data.get("summary").and_then(Value::as_str) {
-                            if !sum.trim().is_empty() {
+                    if attempt == 0
+                        && let Some(sum) = data.get("summary").and_then(Value::as_str)
+                            && !sum.trim().is_empty() {
                                 batch_summary = sum.trim().to_string();
                             }
-                        }
-                    }
 
-                    if enable_on_demand_visual {
-                        if let Some(arr) = data.get("visual_triggers").and_then(Value::as_array) {
+                    if enable_on_demand_visual
+                        && let Some(arr) = data.get("visual_triggers").and_then(Value::as_array) {
                             for vt in arr {
                                 let seg_id = vt
                                     .get("segment_id")
@@ -1195,16 +1222,14 @@ impl NovelAnnotator {
                                 });
                             }
                         }
-                    }
 
                     let mut returned_by_id = HashMap::new();
                     if let Some(arr) = data.get("segments").and_then(Value::as_array) {
                         for item in arr {
-                            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) {
-                                if !id.is_empty() {
+                            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim)
+                                && !id.is_empty() {
                                     returned_by_id.insert(id.to_string(), item.clone());
                                 }
-                            }
                         }
                     }
 
@@ -1219,6 +1244,7 @@ impl NovelAnnotator {
                         let annot_raw = item
                             .get("annotated")
                             .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
                             .unwrap_or(&seg.raw_text);
                         let (cleaned, state, reason) =
                             validate_verbatim(&seg.raw_text, annot_raw, &catalog, max_tags);
@@ -1260,10 +1286,26 @@ impl NovelAnnotator {
 
         let mut outputs = Vec::with_capacity(handles.len());
         let mut any_cancelled = false;
-        for handle in handles {
-            let res = handle
+        let mut handle_iter = handles.into_iter();
+        while let Some(handle) = handle_iter.next() {
+            let res = match handle
                 .await
-                .map_err(|e| LlmError::new(format!("并发标注任务异常：{e}"), None, false))??;
+                .map_err(|e| LlmError::new(format!("并发标注任务异常：{e}"), None, false))
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    for rest in handle_iter {
+                        rest.abort();
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    for rest in handle_iter {
+                        rest.abort();
+                    }
+                    return Err(e);
+                }
+            };
             if res.5 {
                 any_cancelled = true;
             }
@@ -1315,8 +1357,8 @@ impl NovelAnnotator {
                 let raw_speaker = item.get("speaker").and_then(Value::as_str).unwrap_or("");
                 let (mut speaker_id, new_name) =
                     resolve_speaker_id(raw_speaker, &working_chars, target.seg_type);
-                if speaker_id.is_empty() {
-                    if let Some(name) = new_name {
+                if speaker_id.is_empty()
+                    && let Some(name) = new_name {
                         let meta = new_char_meta.get(&name);
                         let new_char = Character {
                             id: format!("char_{}", &Uuid::new_v4().simple().to_string()[..8]),
@@ -1375,7 +1417,6 @@ impl NovelAnnotator {
                         working_chars.push(new_char.clone());
                         new_characters.push(new_char);
                     }
-                }
 
                 target.speaker_id = if speaker_id.is_empty() {
                     if target.seg_type == SegmentType::Narration {

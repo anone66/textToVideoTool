@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -21,9 +22,9 @@ import {
   X,
 } from "lucide-react";
 import { UiSelect, UiSwitch } from "@/components/ui";
-import { api, pickSaveFile, toAssetUrl } from "@/lib/tauri";
-import { exportChapterToMp4 } from "@/lib/videoExporter";
+import { api, toAssetUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
+import { usePlaybackStore } from "@/store/usePlaybackStore";
 import type {
   Chapter,
   ChapterTimeline,
@@ -45,12 +46,26 @@ export function ReviewPage() {
     reviewChapterId,
     openReviewChapter,
     playSingle,
-    currentPlaybackTrackId,
-    currentPlaybackMs,
     refreshActiveProject,
     bootstrap,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeProject: s.activeProject,
+      reviewChapterId: s.reviewChapterId,
+      openReviewChapter: s.openReviewChapter,
+      playSingle: s.playSingle,
+      refreshActiveProject: s.refreshActiveProject,
+      bootstrap: s.bootstrap,
+      notify: s.notify,
+    }))
+  );
+  const { currentPlaybackTrackId, currentPlaybackMs } = usePlaybackStore(
+    useShallow((s) => ({
+      currentPlaybackTrackId: s.currentPlaybackTrackId,
+      currentPlaybackMs: s.currentPlaybackMs,
+    }))
+  );
 
   const [viewMode, setViewMode] = useState<"script" | "storyboard">("script");
   const [chapter, setChapter] = useState<Chapter | null>(null);
@@ -71,6 +86,23 @@ export function ReviewPage() {
   const [imgBust, setImgBust] = useState(0);
   const [previewMap, setPreviewMap] = useState<Record<string, string>>({});
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const videoAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      videoAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxUrl(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxUrl]);
 
   const chapters = activeProject?.chapters ?? [];
   const characters = activeProject?.characters ?? [];
@@ -116,9 +148,11 @@ export function ReviewPage() {
   );
 
   const loadChapterData = async (cid: string) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const data = await api.getChapterReviewData(cid);
+      if (seq !== loadSeqRef.current) return;
       setChapter(data.chapter);
       setSegments(data.segments);
       setTimeline(data.timeline);
@@ -133,9 +167,12 @@ export function ReviewPage() {
         setShotDraft(null);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       notify("error", `加载审校数据失败：${String(err)}`);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -144,7 +181,22 @@ export function ReviewPage() {
     void loadChapterData(reviewChapterId);
   }, [reviewChapterId]);
 
-  // 边听边看同步：当底部播放器正在播放当前章节成品音频时，自动切换到当前时间点对应的分镜与字幕
+  const isShotDraftDirty = useMemo(() => {
+    if (!shotDraft) return false;
+    const saved = shots.find((s) => s.id === shotDraft.id);
+    if (!saved) return false;
+    return (
+      saved.visual_prompt !== shotDraft.visual_prompt ||
+      saved.location !== shotDraft.location ||
+      saved.time_weather !== shotDraft.time_weather ||
+      saved.shot_type !== shotDraft.shot_type ||
+      saved.scene_id !== shotDraft.scene_id ||
+      saved.use_prev_scene_ref !== shotDraft.use_prev_scene_ref ||
+      saved.character_ids.join(",") !== shotDraft.character_ids.join(",")
+    );
+  }, [shotDraft, shots]);
+
+  // 边听边看同步：当底部播放器正在播放当前章节成品音频时，自动切换到当前时间点对应的分镜与字幕（不覆盖未保存编辑）
   const isPlayingCurrentChapter = Boolean(
     chapter && currentPlaybackTrackId === `chapter_preview:${chapter.id}`
   );
@@ -158,7 +210,7 @@ export function ReviewPage() {
   }, [isPlayingCurrentChapter, timeline, currentPlaybackMs]);
 
   useEffect(() => {
-    if (!isPlayingCurrentChapter || shots.length === 0) return;
+    if (!isPlayingCurrentChapter || shots.length === 0 || isShotDraftDirty) return;
     const hit = shots.find(
       (s) => currentPlaybackMs >= s.start_ms && currentPlaybackMs < s.end_ms
     );
@@ -166,7 +218,7 @@ export function ReviewPage() {
       setSelectedShotId(hit.id);
       setShotDraft(hit);
     }
-  }, [isPlayingCurrentChapter, currentPlaybackMs, shots]);
+  }, [isPlayingCurrentChapter, currentPlaybackMs, shots, selectedShotId, isShotDraftDirty]);
 
   const segToShotMap = useMemo(() => {
     const m = new Map<string, { shot: StoryboardShot; isFirstInShot: boolean }>();
@@ -199,6 +251,7 @@ export function ReviewPage() {
     try {
       await api.updateSegment(next);
     } catch (err) {
+      setSegments((prev) => prev.map((s) => (s.id === seg.id ? seg : s)));
       notify("error", `保存片段修改失败：${String(err)}`);
     }
   };
@@ -428,21 +481,24 @@ export function ReviewPage() {
     }
     const safeTitle = chapter.title.replace(/[\\/:*?"<>|]/g, "_").trim() || "chapter";
     const defaultName = `${String(chapter.chapter_index).padStart(3, "0")}_${safeTitle}.mp4`;
-    const savePath = await pickSaveFile(defaultName, [
-      { name: "MP4 视频文件", extensions: ["mp4"] },
-    ]);
-    if (!savePath) return;
+    const session = await api.openVideoExportSession(defaultName);
+    if (!session) return;
 
+    const controller = new AbortController();
+    videoAbortRef.current = controller;
     setVideoExporting(true);
     setVideoProgress({ stage: "正在准备导出...", percent: 2 });
     try {
+      const { exportChapterToMp4 } = await import("@/lib/videoExporter");
       const res = await exportChapterToMp4({
         audioPath: chapter.export_path,
         shots,
         cues: timeline?.cues ?? [],
         aspectRatio: activeProject.book.aspect_ratio || "16:9",
         includeSubtitles: videoBurnSubtitles,
-        outputPath: savePath,
+        sessionId: session.session_id,
+        outputPath: session.output_path,
+        signal: controller.signal,
         onProgress: (stage, percent) => setVideoProgress({ stage, percent }),
       });
       const sizeMb = (res.bytesWritten / 1024 / 1024).toFixed(2);
@@ -451,8 +507,16 @@ export function ReviewPage() {
         `已导出视频（${res.width}×${res.height} · ${sizeMb} MB · ${res.framesEncoded} 帧）：${res.outputPath}`
       );
     } catch (err) {
-      notify("error", `导出 MP4 视频失败：${String(err)}`);
+      await api.abortBinaryExportSession(session.session_id).catch(() => {});
+      if (controller.signal.aborted) {
+        notify("info", "已取消 MP4 视频导出");
+      } else {
+        notify("error", `导出 MP4 视频失败：${String(err)}`);
+      }
     } finally {
+      if (videoAbortRef.current === controller) {
+        videoAbortRef.current = null;
+      }
       setVideoExporting(false);
       setTimeout(() => setVideoProgress(null), 2500);
     }
@@ -720,9 +784,12 @@ export function ReviewPage() {
                             step={50}
                             min={0}
                             max={3000}
-                            onBlur={(e) =>
-                              patchSegment(seg, { pause_after_ms: Number(e.target.value) || 0 })
-                            }
+                            onBlur={(e) => {
+                              const nextVal = Number(e.target.value) || 0;
+                              if (nextVal !== seg.pause_after_ms) {
+                                void patchSegment(seg, { pause_after_ms: nextVal });
+                              }
+                            }}
                             className="w-16 rounded-md border border-[var(--nv-border)] bg-[var(--nv-surface)] px-1.5 py-0.5 text-xs tabular-nums"
                           />
                           ms

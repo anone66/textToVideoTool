@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useShallow } from "zustand/react/shallow";
 import {
   CheckSquare,
   Clapperboard,
@@ -53,7 +55,21 @@ export function ChaptersPage() {
     setActiveQueueId,
     confirmAction,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeProject: s.activeProject,
+      bootstrap: s.bootstrap,
+      searchQuery: s.searchQuery,
+      refreshActiveProject: s.refreshActiveProject,
+      openReviewChapter: s.openReviewChapter,
+      playPlaylist: s.playPlaylist,
+      setNav: s.setNav,
+      upsertQueueSnapshot: s.upsertQueueSnapshot,
+      setActiveQueueId: s.setActiveQueueId,
+      confirmAction: s.confirmAction,
+      notify: s.notify,
+    }))
+  );
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [filterStatus, setFilterStatus] = useState<string>("all");
@@ -62,6 +78,13 @@ export function ChaptersPage() {
   const [busy, setBusy] = useState(false);
   const [showVisualBar, setShowVisualBar] = useState(false);
   const lastClickedIdxRef = useRef<number | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const activeBookId = activeProject?.book.id ?? null;
+  useEffect(() => {
+    setSelected(new Set());
+    lastClickedIdxRef.current = null;
+  }, [activeBookId]);
 
   const chapters = activeProject?.chapters ?? [];
   const filtered = useMemo(() => {
@@ -74,6 +97,16 @@ export function ChaptersPage() {
       );
     });
   }, [chapters, searchQuery, filterStatus]);
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((c) => selected.has(c.id));
+
+  const rowVirtualizer = useVirtualizer({
+    count: filtered.length,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => 56,
+    overscan: 12,
+  });
 
   const minChapterIndex = filtered.length > 0 ? filtered[0].chapter_index : 1;
   const maxChapterIndex =
@@ -110,10 +143,18 @@ export function ChaptersPage() {
   };
 
   const toggleAll = () => {
-    if (selected.size === filtered.length && filtered.length > 0) {
-      setSelected(new Set());
+    if (allFilteredSelected) {
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const c of filtered) next.delete(c.id);
+        return next;
+      });
     } else {
-      setSelected(new Set(filtered.map((c) => c.id)));
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const c of filtered) next.add(c.id);
+        return next;
+      });
     }
   };
 
@@ -571,6 +612,7 @@ export function ChaptersPage() {
               <span className="block font-medium text-[var(--nv-text-muted)]">自定义画风提示词</span>
               <div className="flex gap-1.5">
                 <input
+                  key={`${activeProject.book.id}:${activeProject.book.visual_style_preset}:${activeProject.book.visual_style_prompt}`}
                   defaultValue={activeProject.book.visual_style_prompt}
                   onBlur={(e) => {
                     if (e.target.value !== activeProject.book.visual_style_prompt) {
@@ -674,8 +716,13 @@ export function ChaptersPage() {
 
       {/* 表头 */}
       <div className="grid grid-cols-[44px_76px_1fr_92px_100px_148px] items-center border-b border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-6 py-2.5 text-xs font-medium text-[var(--nv-text-muted)]">
-        <button onClick={toggleAll} className="flex items-center justify-center">
-          {selected.size === filtered.length && filtered.length > 0 ? (
+        <button
+          onClick={toggleAll}
+          aria-label={allFilteredSelected ? "取消全选当前列表" : "全选当前列表"}
+          title={allFilteredSelected ? "取消全选当前列表" : "全选当前列表"}
+          className="flex items-center justify-center"
+        >
+          {allFilteredSelected ? (
             <CheckSquare className="h-4 w-4 text-[var(--nv-primary)]" />
           ) : (
             <Square className="h-4 w-4" />
@@ -688,107 +735,118 @@ export function ChaptersPage() {
         <span className="text-right">操作</span>
       </div>
 
-      {/* 列表体 */}
-      <div className="flex-1 overflow-y-auto divide-y divide-[var(--nv-border)]">
-        {filtered.map((ch, rowIdx) => {
-          const isSel = selected.has(ch.id);
-          const meta = STATUS_META[ch.status] ?? STATUS_META.raw;
-          return (
-            <div
-              key={ch.id}
-              className={`grid grid-cols-[44px_76px_1fr_92px_100px_148px] items-center px-6 py-3 text-sm transition hover:bg-[var(--nv-canvas)]/70 ${
-                isSel ? "bg-[var(--nv-primary-soft)]/35" : ""
-              }`}
-            >
-              <button
-                onClick={(e) => toggleOne(ch.id, rowIdx, e.shiftKey)}
-                title="点击勾选，按住 Shift 点击可连续范围勾选"
-                className="flex items-center justify-center"
+      {/* 虚拟滚动列表体（支持数千章流畅滚动） */}
+      <div ref={listScrollRef} className="flex-1 overflow-y-auto">
+        <div
+          className="relative w-full"
+          style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+        >
+          {rowVirtualizer.getVirtualItems().map((vRow) => {
+            const rowIdx = vRow.index;
+            const ch = filtered[rowIdx];
+            if (!ch) return null;
+            const isSel = selected.has(ch.id);
+            const meta = STATUS_META[ch.status] ?? STATUS_META.raw;
+            return (
+              <div
+                key={ch.id}
+                data-index={rowIdx}
+                ref={rowVirtualizer.measureElement}
+                style={{ transform: `translateY(${vRow.start}px)` }}
+                className={`absolute left-0 top-0 grid w-full grid-cols-[44px_76px_1fr_92px_100px_148px] items-center border-b border-[var(--nv-border)] px-6 py-3 text-sm transition hover:bg-[var(--nv-canvas)]/70 ${
+                  isSel ? "bg-[var(--nv-primary-soft)]/35" : ""
+                }`}
               >
-                {isSel ? (
-                  <CheckSquare className="h-4 w-4 text-[var(--nv-primary)]" />
-                ) : (
-                  <Square className="h-4 w-4 text-[var(--nv-text-muted)]" />
-                )}
-              </button>
-              <span className="font-mono text-xs text-[var(--nv-text-muted)]">
-                #{String(ch.chapter_index).padStart(3, "0")}
-              </span>
-              <div className="min-w-0 pr-4">
-                <div className="truncate font-medium">
-                  {ch.volume_name && (
-                    <span className="mr-1.5 text-xs text-[var(--nv-text-muted)]">
-                      [{ch.volume_name}]
+                <button
+                  onClick={(e) => toggleOne(ch.id, rowIdx, e.shiftKey)}
+                  title="点击勾选，按住 Shift 点击可连续范围勾选"
+                  className="flex items-center justify-center"
+                >
+                  {isSel ? (
+                    <CheckSquare className="h-4 w-4 text-[var(--nv-primary)]" />
+                  ) : (
+                    <Square className="h-4 w-4 text-[var(--nv-text-muted)]" />
+                  )}
+                </button>
+                <span className="font-mono text-xs text-[var(--nv-text-muted)]">
+                  #{String(ch.chapter_index).padStart(3, "0")}
+                </span>
+                <div className="min-w-0 pr-4">
+                  <div className="truncate font-medium">
+                    {ch.volume_name && (
+                      <span className="mr-1.5 text-xs text-[var(--nv-text-muted)]">
+                        [{ch.volume_name}]
+                      </span>
+                    )}
+                    {ch.title}
+                  </div>
+                  {ch.error_message && (
+                    <div className="truncate text-xs text-[var(--nv-danger)]">
+                      {ch.error_message}
+                    </div>
+                  )}
+                </div>
+                <span className="pr-4 text-right text-xs tabular-nums text-[var(--nv-text-muted)]">
+                  {ch.char_count.toLocaleString()}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${meta.tone}`}>
+                    {meta.label}
+                  </span>
+                  {ch.subtitle_srt_path && (
+                    <span
+                      title="已生成精准字幕"
+                      className="inline-flex items-center rounded-full bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-600"
+                    >
+                      <Subtitles className="h-2.5 w-2.5 mr-0.5" />
+                      SRT
                     </span>
                   )}
-                  {ch.title}
-                </div>
-                {ch.error_message && (
-                  <div className="truncate text-xs text-[var(--nv-danger)]">
-                    {ch.error_message}
-                  </div>
-                )}
-              </div>
-              <span className="pr-4 text-right text-xs tabular-nums text-[var(--nv-text-muted)]">
-                {ch.char_count.toLocaleString()}
-              </span>
-              <div className="flex flex-wrap items-center gap-1">
-                <span className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${meta.tone}`}>
-                  {meta.label}
-                </span>
-                {ch.subtitle_srt_path && (
-                  <span
-                    title="已生成精准字幕"
-                    className="inline-flex items-center rounded-full bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-600"
-                  >
-                    <Subtitles className="h-2.5 w-2.5 mr-0.5" />
-                    SRT
-                  </span>
-                )}
-                {ch.visual_status && ch.visual_status !== "none" && (
-                  <span
-                    title={`分镜状态：${ch.visual_status}`}
-                    className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                      ch.visual_status === "done"
-                        ? "bg-emerald-500/12 text-emerald-600"
+                  {ch.visual_status && ch.visual_status !== "none" && (
+                    <span
+                      title={`分镜状态：${ch.visual_status}`}
+                      className={`inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                        ch.visual_status === "done"
+                          ? "bg-emerald-500/12 text-emerald-600"
+                          : ch.visual_status === "partial"
+                            ? "bg-amber-500/15 text-amber-600"
+                            : "bg-indigo-500/12 text-indigo-500"
+                      }`}
+                    >
+                      <ImageIcon className="h-2.5 w-2.5 mr-0.5" />
+                      {ch.visual_status === "done"
+                        ? "配图完成"
                         : ch.visual_status === "partial"
-                          ? "bg-amber-500/15 text-amber-600"
-                          : "bg-indigo-500/12 text-indigo-500"
-                    }`}
-                  >
-                    <ImageIcon className="h-2.5 w-2.5 mr-0.5" />
-                    {ch.visual_status === "done"
-                      ? "配图完成"
-                      : ch.visual_status === "partial"
-                        ? "部分缺图"
-                        : ch.visual_status === "planned"
-                          ? "已分镜"
-                          : "出图中"}
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center justify-end gap-1.5">
-                {ch.status === "done" && ch.export_path && (
+                          ? "部分缺图"
+                          : ch.visual_status === "planned"
+                            ? "已分镜"
+                            : "出图中"}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  {ch.status === "done" && ch.export_path && (
+                    <button
+                      onClick={() => playDoneFrom(ch.id)}
+                      title="加入底部循环播放器试听"
+                      className="inline-flex items-center gap-1 rounded-lg bg-[var(--nv-primary-soft)] px-2.5 py-1 text-xs font-medium text-[var(--nv-primary)] hover:bg-[var(--nv-primary)] hover:text-white"
+                    >
+                      <Play className="h-3 w-3" />
+                      播放
+                    </button>
+                  )}
                   <button
-                    onClick={() => playDoneFrom(ch.id)}
-                    title="加入底部循环播放器试听"
-                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--nv-primary-soft)] px-2.5 py-1 text-xs font-medium text-[var(--nv-primary)] hover:bg-[var(--nv-primary)] hover:text-white"
+                    onClick={() => openReviewChapter(ch.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--nv-border)] px-2.5 py-1 text-xs font-medium hover:border-[var(--nv-primary)]"
                   >
-                    <Play className="h-3 w-3" />
-                    播放
+                    <FileEdit className="h-3 w-3" />
+                    审校
                   </button>
-                )}
-                <button
-                  onClick={() => openReviewChapter(ch.id)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--nv-border)] px-2.5 py-1 text-xs font-medium hover:border-[var(--nv-primary)]"
-                >
-                  <FileEdit className="h-3 w-3" />
-                  审校
-                </button>
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
       </div>
     </div>
   );

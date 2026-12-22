@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   Image as ImageIcon,
   Layers,
@@ -46,7 +47,16 @@ function parseIdList(csv: string): string[] {
 
 export function RolesPage() {
   const { activeProject, config, saveConfig, refreshActiveProject, playSingle, notify } =
-    useAppStore();
+    useAppStore(
+      useShallow((s) => ({
+        activeProject: s.activeProject,
+        config: s.config,
+        saveConfig: s.saveConfig,
+        refreshActiveProject: s.refreshActiveProject,
+        playSingle: s.playSingle,
+        notify: s.notify,
+      }))
+    );
 
   const [viewTab, setViewTab] = useState<"roles" | "pool">("roles");
   const [selectedId, setSelectedId] = useState<string>("narrator");
@@ -242,6 +252,12 @@ export function RolesPage() {
   const handleSaveVoicePool = async () => {
     if (!config) return;
     const elderList = parseIdList(elderPool);
+    const existingFemaleElder = config.voice_pool.pools?.female_elder ?? [];
+    const existingMaleElder = config.voice_pool.pools?.male_elder ?? [];
+    // 若用户曾为 female_elder 单独配置过不同音色，保留独立项不被覆盖
+    const preserveFemaleElder =
+      existingFemaleElder.length > 0 &&
+      existingFemaleElder.join(",") !== existingMaleElder.join(",");
     const nextConfig = {
       ...config,
       voice_pool: {
@@ -255,14 +271,18 @@ export function RolesPage() {
           male_elder: elderList,
           female_young: parseIdList(femaleYoungPool),
           female_middle: parseIdList(femaleMiddlePool),
-          female_elder: elderList,
+          female_elder: preserveFemaleElder ? existingFemaleElder : elderList,
           child: parseIdList(childPool),
           system: parseIdList(systemPool),
         },
       },
     };
-    await saveConfig(nextConfig);
-    notify("success", "全局兜底音色池已保存，未单独绑定的角色将按性别年龄自动匹配兜底音色");
+    try {
+      await saveConfig(nextConfig);
+      notify("success", "全局兜底音色池已保存，未单独绑定的角色将按性别年龄自动匹配兜底音色");
+    } catch {
+      // saveConfig 内部已提示并回滚
+    }
   };
 
   const appendToCsv = (current: string, id: string) => {

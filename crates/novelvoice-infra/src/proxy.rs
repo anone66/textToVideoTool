@@ -52,12 +52,11 @@ pub fn mask_proxy_url(url_str: &str) -> String {
     if url_str.is_empty() {
         return String::new();
     }
-    if let Ok(mut parsed) = Url::parse(url_str) {
-        if parsed.password().is_some() {
+    if let Ok(mut parsed) = Url::parse(url_str)
+        && parsed.password().is_some() {
             let _ = parsed.set_password(Some("***"));
             return parsed.to_string().trim_end_matches('/').to_string();
         }
-    }
     url_str.to_string()
 }
 
@@ -312,14 +311,13 @@ impl ResolvedProxy {
     }
 
     pub fn short_label(&self) -> String {
-        if self.uses_proxy {
-            if let Some(proxy) = &self.effective_proxy {
+        if self.uses_proxy
+            && let Some(proxy) = &self.effective_proxy {
                 if let (Some((host, port)), Ok(u)) = (proxy_host_port(proxy), Url::parse(proxy)) {
                     return format!("代理 {}://{host}:{port}", u.scheme());
                 }
                 return format!("代理 {}", self.display_proxy());
             }
-        }
         "直连".to_string()
     }
 
@@ -447,8 +445,8 @@ pub fn resolve_proxy_for_target(
         target_url.trim()
     };
 
-    if let Some(np) = sys.get("no_proxy") {
-        if matches_no_proxy(check_url, np) {
+    if let Some(np) = sys.get("no_proxy")
+        && matches_no_proxy(check_url, np) {
             return ResolvedProxy {
                 target,
                 mode: "system".to_string(),
@@ -460,7 +458,6 @@ pub fn resolve_proxy_for_target(
                 raw_configured: raw_custom,
             };
         }
-    }
 
     let is_http = check_url.starts_with("http://");
     let chosen = if is_http {
@@ -471,8 +468,8 @@ pub fn resolve_proxy_for_target(
             .or_else(|| sys.get("http_proxy"))
     };
 
-    if let Some(raw_sys) = chosen {
-        if let Ok(norm) = normalize_proxy_url(raw_sys) {
+    if let Some(raw_sys) = chosen
+        && let Ok(norm) = normalize_proxy_url(raw_sys) {
             return ResolvedProxy {
                 target,
                 mode: "system".to_string(),
@@ -484,7 +481,6 @@ pub fn resolve_proxy_for_target(
                 raw_configured: raw_custom,
             };
         }
-    }
 
     ResolvedProxy {
         target,

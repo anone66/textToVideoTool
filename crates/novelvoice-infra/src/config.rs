@@ -2,9 +2,10 @@
 
 use novelvoice_domain::{AppConfig, BgmTrack, VoiceBookmark};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 use tracing::warn;
 
@@ -18,6 +19,24 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
 }
 
+#[derive(Debug)]
+struct ParsedCatalogCache {
+    fish_models: Vec<Value>,
+    fish_models_by_id: HashMap<String, Value>,
+    valid_fish_model_ids: HashSet<String>,
+    emotions: HashSet<String>,
+    tones: HashSet<String>,
+    sfx: HashSet<String>,
+    pauses: HashSet<String>,
+    scoped_tags: HashSet<String>,
+    bgm_moods: HashSet<String>,
+    llm_presets: Vec<Value>,
+    image_presets: Vec<Value>,
+    visual_styles: Vec<Value>,
+    ad_patterns: Vec<String>,
+    reasoning_models: HashSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResourceCatalog {
     pub paths: PortablePaths,
@@ -27,9 +46,22 @@ pub struct ResourceCatalog {
     pub image_presets_data: Value,
     pub visual_styles_data: Value,
     pub chapter_patterns_data: Value,
+    parsed: Arc<ParsedCatalogCache>,
 }
 
 impl ResourceCatalog {
+    fn extract_string_set(data: &Value, key: &str) -> HashSet<String> {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn load(paths: PortablePaths) -> Result<Self, ConfigError> {
         let fish_models_data = Self::load_json(&paths.resources_dir, "fish_models.json")?;
         let fish_tags_data = Self::load_json(&paths.resources_dir, "fish_tags.json")?;
@@ -39,6 +71,73 @@ impl ResourceCatalog {
         let visual_styles_data = Self::load_json(&paths.resources_dir, "visual_styles.json")
             .unwrap_or_else(|_| serde_json::json!({ "styles": [] }));
         let chapter_patterns_data = Self::load_json(&paths.resources_dir, "chapter_patterns.json")?;
+
+        let fish_models: Vec<Value> = fish_models_data
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut fish_models_by_id = HashMap::with_capacity(fish_models.len());
+        let mut valid_fish_model_ids = HashSet::with_capacity(fish_models.len());
+        for m in &fish_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                fish_models_by_id.insert(id.to_string(), m.clone());
+                valid_fish_model_ids.insert(id.to_string());
+            }
+        }
+        let llm_presets: Vec<Value> = llm_presets_data
+            .get("presets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut reasoning_models = HashSet::new();
+        for preset in &llm_presets {
+            if let Some(arr) = preset.get("reasoning_models").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        reasoning_models.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        let image_presets = image_presets_data
+            .get("presets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let visual_styles = visual_styles_data
+            .get("styles")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let ad_patterns = chapter_patterns_data
+            .get("ad_patterns")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let parsed = Arc::new(ParsedCatalogCache {
+            fish_models,
+            fish_models_by_id,
+            valid_fish_model_ids,
+            emotions: Self::extract_string_set(&fish_tags_data, "emotions"),
+            tones: Self::extract_string_set(&fish_tags_data, "tones"),
+            sfx: Self::extract_string_set(&fish_tags_data, "sfx"),
+            pauses: Self::extract_string_set(&fish_tags_data, "pauses"),
+            scoped_tags: Self::extract_string_set(&fish_tags_data, "scoped_tags"),
+            bgm_moods: Self::extract_string_set(&fish_tags_data, "bgm_moods"),
+            llm_presets,
+            image_presets,
+            visual_styles,
+            ad_patterns,
+            reasoning_models,
+        });
+
         Ok(Self {
             paths,
             fish_models_data,
@@ -47,6 +146,7 @@ impl ResourceCatalog {
             image_presets_data,
             visual_styles_data,
             chapter_patterns_data,
+            parsed,
         })
     }
 
@@ -57,95 +157,87 @@ impl ResourceCatalog {
     }
 
     pub fn fish_models(&self) -> Vec<Value> {
-        self.fish_models_data
-            .get("models")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        self.parsed.fish_models.clone()
     }
 
     pub fn get_fish_model_info(&self, model_id: &str) -> Option<Value> {
-        let models = self.fish_models();
-        if let Some(m) = models
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some(model_id))
-        {
+        if let Some(m) = self.parsed.fish_models_by_id.get(model_id) {
             return Some(m.clone());
         }
         // 绝不静默回退到付费模型，兜底使用 s3-pro-free
-        models
-            .iter()
-            .find(|m| m.get("id").and_then(Value::as_str) == Some("s3-pro-free"))
-            .or_else(|| models.first())
+        self.parsed
+            .fish_models_by_id
+            .get("s3-pro-free")
+            .or_else(|| self.parsed.fish_models.first())
             .cloned()
     }
 
     pub fn valid_fish_model_ids(&self) -> HashSet<String> {
-        self.fish_models()
-            .into_iter()
-            .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
-            .collect()
+        self.parsed.valid_fish_model_ids.clone()
     }
 
-    fn string_set(&self, key: &str) -> HashSet<String> {
-        self.fish_tags_data
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+    pub fn valid_fish_model_ids_ref(&self) -> &HashSet<String> {
+        &self.parsed.valid_fish_model_ids
+    }
+
+    pub fn emotions_ref(&self) -> &HashSet<String> {
+        &self.parsed.emotions
+    }
+
+    pub fn tones_ref(&self) -> &HashSet<String> {
+        &self.parsed.tones
+    }
+
+    pub fn sfx_ref(&self) -> &HashSet<String> {
+        &self.parsed.sfx
+    }
+
+    pub fn pauses_ref(&self) -> &HashSet<String> {
+        &self.parsed.pauses
+    }
+
+    pub fn scoped_tags_ref(&self) -> &HashSet<String> {
+        &self.parsed.scoped_tags
+    }
+
+    pub fn bgm_moods_ref(&self) -> &HashSet<String> {
+        &self.parsed.bgm_moods
     }
 
     pub fn emotions(&self) -> HashSet<String> {
-        self.string_set("emotions")
+        self.parsed.emotions.clone()
     }
 
     pub fn tones(&self) -> HashSet<String> {
-        self.string_set("tones")
+        self.parsed.tones.clone()
     }
 
     pub fn sfx(&self) -> HashSet<String> {
-        self.string_set("sfx")
+        self.parsed.sfx.clone()
     }
 
     pub fn pauses(&self) -> HashSet<String> {
-        self.string_set("pauses")
+        self.parsed.pauses.clone()
     }
 
     pub fn scoped_tags(&self) -> HashSet<String> {
-        self.string_set("scoped_tags")
+        self.parsed.scoped_tags.clone()
     }
 
     pub fn bgm_moods(&self) -> HashSet<String> {
-        self.string_set("bgm_moods")
+        self.parsed.bgm_moods.clone()
     }
 
     pub fn llm_presets(&self) -> Vec<Value> {
-        self.llm_presets_data
-            .get("presets")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        self.parsed.llm_presets.clone()
     }
 
     pub fn image_presets(&self) -> Vec<Value> {
-        self.image_presets_data
-            .get("presets")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        self.parsed.image_presets.clone()
     }
 
     pub fn visual_styles(&self) -> Vec<Value> {
-        self.visual_styles_data
-            .get("styles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        self.parsed.visual_styles.clone()
     }
 
     pub fn resolve_visual_style_prompt(&self, preset_id: &str, custom_prompt: &str) -> String {
@@ -153,7 +245,8 @@ impl ResourceCatalog {
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        self.visual_styles()
+        self.parsed
+            .visual_styles
             .iter()
             .find(|s| s.get("id").and_then(Value::as_str) == Some(preset_id))
             .and_then(|s| s.get("prompt").and_then(Value::as_str))
@@ -162,16 +255,7 @@ impl ResourceCatalog {
     }
 
     pub fn ad_patterns(&self) -> Vec<String> {
-        self.chapter_patterns_data
-            .get("ad_patterns")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.parsed.ad_patterns.clone()
     }
 
     pub fn is_reasoning_model(&self, model_name: &str) -> bool {
@@ -179,16 +263,13 @@ impl ResourceCatalog {
         if lower.contains("reasoner") || lower.starts_with("o1") || lower.starts_with("o3") {
             return true;
         }
-        self.llm_presets().iter().any(|preset| {
-            preset
-                .get("reasoning_models")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(model_name)))
-        })
+        self.parsed.reasoning_models.contains(model_name)
     }
 
     pub fn load_prompt(&self, name: &str) -> Result<String, ConfigError> {
-        let custom = self.paths.prompts_dir().join(format!("{name}.txt"));
+        let safe_name = crate::paths::validate_safe_id(name, "prompt")
+            .map_err(|msg| ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)))?;
+        let custom = self.paths.prompts_dir().join(format!("{safe_name}.txt"));
         if custom.is_file() {
             return Ok(fs::read_to_string(custom)?);
         }
@@ -196,7 +277,7 @@ impl ResourceCatalog {
             .paths
             .resources_dir
             .join("prompts")
-            .join(format!("{name}.txt"));
+            .join(format!("{safe_name}.txt"));
         Ok(fs::read_to_string(builtin)?)
     }
 }
@@ -219,10 +300,10 @@ impl ConfigStore {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = target.with_extension("tmp");
+        let tmp = crate::paths::unique_temp_path(target, "json");
         let text = serde_json::to_string_pretty(value)?;
         fs::write(&tmp, text.as_bytes())?;
-        fs::rename(&tmp, target)?;
+        crate::paths::replace_file_atomic(&tmp, target)?;
         Ok(())
     }
 

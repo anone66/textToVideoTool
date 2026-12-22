@@ -10,9 +10,11 @@ import {
   X,
   AudioWaveform,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { UiSlider } from "@/components/ui";
 import { toAudioUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
+import { usePlaybackStore } from "@/store/usePlaybackStore";
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "0:00";
@@ -31,12 +33,26 @@ export function AudioPlayerDock() {
     loopMode,
     playbackRate,
     setCurrentTrackIndex,
-    setPlaybackPosition,
     toggleLoopMode,
     setPlaybackRate,
     closePlayer,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      playlist: s.playlist,
+      currentTrackIndex: s.currentTrackIndex,
+      playTrigger: s.playTrigger,
+      loopMode: s.loopMode,
+      playbackRate: s.playbackRate,
+      setCurrentTrackIndex: s.setCurrentTrackIndex,
+      toggleLoopMode: s.toggleLoopMode,
+      setPlaybackRate: s.setPlaybackRate,
+      closePlayer: s.closePlayer,
+      notify: s.notify,
+    }))
+  );
+  const setPlaybackPosition = usePlaybackStore((s) => s.setPlaybackPosition);
+  const resetPlaybackPosition = usePlaybackStore((s) => s.resetPlaybackPosition);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -53,11 +69,16 @@ export function AudioPlayerDock() {
     el.pause();
     el.src = src;
     el.currentTime = 0;
-    el.playbackRate = playbackRate;
+    el.defaultPlaybackRate = playbackRate;
     el.volume = volume;
     el.load();
+    // HTMLMediaElement.load() 会重置 playbackRate，因此必须在 load() 之后重新施加倍速
+    el.playbackRate = playbackRate;
     el.play()
-      .then(() => setPlaying(true))
+      .then(() => {
+        el.playbackRate = playbackRate;
+        setPlaying(true);
+      })
       .catch((err) => {
         setPlaying(false);
         if (err && typeof err === "object" && "name" in err && err.name === "AbortError") {
@@ -69,6 +90,7 @@ export function AudioPlayerDock() {
 
   useEffect(() => {
     if (audioRef.current) {
+      audioRef.current.defaultPlaybackRate = playbackRate;
       audioRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
@@ -128,12 +150,16 @@ export function AudioPlayerDock() {
           setCurrentTime(sec);
           setPlaybackPosition(track.id, Math.round(sec * 1000));
         }}
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+        onLoadedMetadata={(e) => {
+          e.currentTarget.playbackRate = playbackRate;
+          setDuration(e.currentTarget.duration);
+        }}
         onEnded={handleEnded}
         onPause={() => setPlaying(false)}
         onPlay={() => setPlaying(true)}
         onError={() => {
           setPlaying(false);
+          resetPlaybackPosition();
           notify("error", `音频加载失败（${track.title}），请确认文件存在或网络/代理正常`);
         }}
       />

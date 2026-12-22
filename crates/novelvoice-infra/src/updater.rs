@@ -228,17 +228,13 @@ pub async fn check_remote_update(
                 } else {
                     None
                 }
-            }) {
-                if let Ok(r) = client.get(sha_url).send().await {
-                    if r.status().is_success() {
-                        if let Ok(txt) = r.text().await {
-                            if let Some(cap) = sha256_re().captures(&txt) {
+            })
+                && let Ok(r) = client.get(sha_url).send().await
+                    && r.status().is_success()
+                        && let Ok(txt) = r.text().await
+                            && let Some(cap) = sha256_re().captures(&txt) {
                                 sha256_hex = cap[1].to_ascii_lowercase();
                             }
-                        }
-                    }
-                }
-            }
         }
 
         let notes: String = obj
@@ -322,6 +318,23 @@ pub async fn download_update_zip(
             "当前发布版本未提供便携版 ZIP 下载地址，请前往 GitHub Release 页面手动下载。".to_string(),
         ));
     }
+    let parsed_url = reqwest::Url::parse(url)
+        .map_err(|e| UpdateError::Message(format!("更新包下载地址格式无效：{e}")))?;
+    let is_local_http = parsed_url.scheme() == "http"
+        && matches!(parsed_url.host_str(), Some("127.0.0.1" | "localhost"));
+    if parsed_url.scheme() != "https" && !is_local_http {
+        return Err(UpdateError::Message(
+            "出于安全考虑，在线更新仅允许 HTTPS 下载地址。".to_string(),
+        ));
+    }
+
+    let exp = expected_sha256.trim().to_ascii_lowercase();
+    if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UpdateError::Message(
+            "缺少有效的 64 位 SHA-256 校验值，已拒绝在线自动安装（可前往 Release 页面手动核验后使用本地更新包）。"
+                .to_string(),
+        ));
+    }
 
     let resolved = resolve_proxy_for_target(proxy_settings, ProxyTarget::Update, url);
     let builder = reqwest::Client::builder()
@@ -357,17 +370,20 @@ pub async fn download_update_zip(
             "下载的更新包体积异常过小，已中止更新。".to_string(),
         ));
     }
+    const MAX_DOWNLOAD_ZIP_BYTES: usize = 256 * 1024 * 1024;
+    if bytes.len() > MAX_DOWNLOAD_ZIP_BYTES {
+        return Err(UpdateError::Message(
+            "下载的更新包体积超出安全上限（256 MB），已中止更新。".to_string(),
+        ));
+    }
 
-    let exp = expected_sha256.trim().to_ascii_lowercase();
-    if !exp.is_empty() {
-        let actual = hex::encode(Sha256::digest(&bytes));
-        if actual != exp {
-            let exp_short: String = exp.chars().take(12).collect();
-            let act_short: String = actual.chars().take(12).collect();
-            return Err(UpdateError::Message(format!(
-                "在线更新包 SHA-256 校验失败（期望 {exp_short}...，实际 {act_short}...），已终止安装。"
-            )));
-        }
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if actual != exp {
+        let exp_short: String = exp.chars().take(12).collect();
+        let act_short: String = actual.chars().take(12).collect();
+        return Err(UpdateError::Message(format!(
+            "在线更新包 SHA-256 校验失败（期望 {exp_short}...，实际 {act_short}...），已终止安装。"
+        )));
     }
 
     if let Some(parent) = dest_zip.parent() {
@@ -420,8 +436,19 @@ fn stage_update_zip_inner(zip_path: &Path, staging_dir: &Path, depth: u8) -> Res
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|_| UpdateError::Message("所选文件不是有效的 ZIP 更新压缩包。".to_string()))?;
 
+    const MAX_ZIP_ENTRIES: usize = 2_000;
+    const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(UpdateError::Message(format!(
+            "更新包条目数超出安全上限（{} > {}），已中止解压。",
+            archive.len(),
+            MAX_ZIP_ENTRIES
+        )));
+    }
+    let mut total_extracted: u64 = 0;
+
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| UpdateError::Message(format!("读取更新包条目失败：{e}")))?;
         let rel = sanitize_zip_relpath(entry.name())?;
@@ -435,8 +462,17 @@ fn stage_update_zip_inner(zip_path: &Path, staging_dir: &Path, depth: u8) -> Res
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let remaining = MAX_ZIP_UNCOMPRESSED_BYTES.saturating_sub(total_extracted);
+            let mut limited = entry.take(remaining.saturating_add(1));
             let mut out = File::create(&target)?;
-            io::copy(&mut entry, &mut out)?;
+            let copied = io::copy(&mut limited, &mut out)?;
+            total_extracted = total_extracted.saturating_add(copied);
+            if total_extracted > MAX_ZIP_UNCOMPRESSED_BYTES {
+                let _ = fs::remove_dir_all(staging_dir);
+                return Err(UpdateError::Message(
+                    "更新包解压总大小超出安全上限（512 MB），已中止解压。".to_string(),
+                ));
+            }
         }
     }
 
@@ -597,7 +633,21 @@ fn clean_windows_path(path: &Path) -> String {
 }
 
 fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut escaped = String::with_capacity(s.len() + 2);
+    escaped.push('\'');
+    for ch in s.chars() {
+        match ch {
+            // PowerShell 将 ASCII 单引号与 Unicode 弯引号均视作单引号分隔符
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                escaped.push(ch);
+                escaped.push(ch);
+            }
+            '\r' | '\n' | '\0' => {}
+            _ => escaped.push(ch),
+        }
+    }
+    escaped.push('\'');
+    escaped
 }
 
 /// 生成 Windows 静默后台无损更新 PowerShell 脚本：
@@ -833,5 +883,32 @@ mod tests {
         assert!(content.contains(r"'D:\工具\NovelVoice'"));
         assert!(content.contains(r"'D:\工具\NovelVoice\NovelVoice.exe'"));
         assert!(content.contains("-ieq 'data'"));
+    }
+
+    #[test]
+    fn ps_single_quote_escapes_unicode_smart_quotes() {
+        let quoted = ps_single_quote("C:\\demo‘test’path'1\n2");
+        assert!(quoted.contains("‘‘"));
+        assert!(quoted.contains("’’"));
+        assert!(quoted.contains("''"));
+        assert!(!quoted.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn download_update_zip_enforces_https_and_sha256() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("pkg.zip");
+        let proxy = ProxySettings::default();
+        let fake_sha = "a".repeat(64);
+
+        let err_http = download_update_zip("http://example.com/app.zip", &fake_sha, &dest, &proxy)
+            .await
+            .unwrap_err();
+        assert!(err_http.to_string().contains("HTTPS"));
+
+        let err_sha = download_update_zip("https://example.com/app.zip", "", &dest, &proxy)
+            .await
+            .unwrap_err();
+        assert!(err_sha.to_string().contains("SHA-256"));
     }
 }

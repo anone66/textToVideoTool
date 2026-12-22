@@ -1,4 +1,4 @@
-import { ArrayBufferTarget, Muxer } from "mp4-muxer";
+import { Muxer, StreamTarget } from "mp4-muxer";
 import { api, toAssetUrl } from "@/lib/tauri";
 import type { StoryboardShot, SubtitleCue } from "@/types/models";
 
@@ -8,7 +8,9 @@ export interface ChapterVideoExportOptions {
   cues: SubtitleCue[];
   aspectRatio: string;
   includeSubtitles: boolean;
+  sessionId: string;
   outputPath: string;
+  signal?: AbortSignal;
   onProgress?: (stage: string, percent: number) => void;
 }
 
@@ -32,16 +34,6 @@ function resolveCanvasSize(aspectRatio: string): { width: number; height: number
     default:
       return { width: 1280, height: 720 };
   }
-}
-
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const step = 0x8000;
-  for (let i = 0; i < bytes.length; i += step) {
-    const sub = bytes.subarray(i, Math.min(i + step, bytes.length));
-    binary += String.fromCharCode(...sub);
-  }
-  return btoa(binary);
 }
 
 function wrapSubtitleLines(
@@ -143,25 +135,36 @@ function drawFrameToCanvas(
 }
 
 async function pickSupportedVideoConfig(width: number, height: number): Promise<VideoEncoderConfig> {
-  const candidates = ["avc1.4d002a", "avc1.640028", "avc1.42001f", "avc1.42E01E"];
-  for (const codec of candidates) {
-    const cfg: VideoEncoderConfig = {
-      codec,
-      width,
-      height,
-      bitrate: width * height >= 1280 * 720 ? 2_500_000 : 1_800_000,
-      framerate: 25,
-    };
-    try {
-      const support = await VideoEncoder.isConfigSupported(cfg);
-      if (support.supported) {
-        return cfg;
+  // 720p/1080p 需要 H.264 Level 3.1+ (avc1.42001f / 4d002a / 640028)，硬件失败时自动回退软件编码
+  const candidates = ["avc1.4d002a", "avc1.640028", "avc1.42001f"];
+  const accelModes: HardwareAcceleration[] = ["no-preference", "prefer-software"];
+  for (const hardwareAcceleration of accelModes) {
+    for (const codec of candidates) {
+      const cfg: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate: width * height >= 1280 * 720 ? 2_500_000 : 1_800_000,
+        framerate: 25,
+        hardwareAcceleration,
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(cfg);
+        if (support.supported) {
+          return cfg;
+        }
+      } catch {
+        // try next codec profile
       }
-    } catch {
-      // try next codec profile
     }
   }
   throw new Error("当前系统 WebView2 不支持 H.264 WebCodecs 视频编码");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error("已取消视频导出");
+  }
 }
 
 async function resampleAudioBuffer(
@@ -189,7 +192,7 @@ async function pickSupportedAudioConfig(
   workingBuffer: AudioBuffer;
 }> {
   const channels = Math.min(2, Math.max(1, audioBuffer.numberOfChannels));
-  const aacRates = [audioBuffer.sampleRate, 48000, 44100];
+  const aacRates = Array.from(new Set([audioBuffer.sampleRate, 48000, 44100]));
   for (const rate of aacRates) {
     const cfg: AudioEncoderConfig = {
       codec: "mp4a.40.2",
@@ -239,8 +242,9 @@ export async function exportChapterToMp4(
     opts.onProgress?.(stage, Math.max(0, Math.min(100, Math.round(pct))));
   };
 
+  throwIfAborted(opts.signal);
   report("正在读取并解码章节音频...", 4);
-  const audioResp = await fetch(toAssetUrl(opts.audioPath));
+  const audioResp = await fetch(toAssetUrl(opts.audioPath), { signal: opts.signal });
   if (!audioResp.ok) {
     throw new Error(`读取章节音频失败（HTTP ${audioResp.status}）`);
   }
@@ -248,181 +252,243 @@ export async function exportChapterToMp4(
   const audioCtx = new AudioContext();
   let decodedAudio: AudioBuffer;
   try {
-    decodedAudio = await audioCtx.decodeAudioData(audioRaw.slice(0));
+    decodedAudio = await audioCtx.decodeAudioData(audioRaw);
   } finally {
     await audioCtx.close().catch(() => {});
   }
 
+  throwIfAborted(opts.signal);
   const durationMs = Math.max(500, Math.round(decodedAudio.duration * 1000));
   const { width, height } = resolveCanvasSize(opts.aspectRatio);
 
-  // 预加载所有已生成的分镜图片（自动防空缺延展，杜绝黑屏闪烁）
-  report("正在加载分镜图片资源...", 12);
+  // 仅保存每个镜头对应的有效图片路径（前向/后向兜底），按镜头切换懒加载单张 ImageBitmap，避免整章图片同时常驻显存
   const sortedShots = [...opts.shots].sort((a, b) => a.shot_index - b.shot_index);
-  const bitmapCache = new Map<string, ImageBitmap>();
-  const uniquePaths = Array.from(
-    new Set(
-      sortedShots
-        .filter((s) => s.status === "done" && s.image_path)
-        .map((s) => s.image_path)
-    )
+  const resolvedShotPaths: (string | null)[] = sortedShots.map((s) =>
+    s.status === "done" && s.image_path ? s.image_path : null
   );
-  for (let i = 0; i < uniquePaths.length; i++) {
-    const p = uniquePaths[i];
-    try {
-      const r = await fetch(toAssetUrl(p));
-      if (r.ok) {
-        const blob = await r.blob();
-        const bmp = await createImageBitmap(blob);
-        bitmapCache.set(p, bmp);
-      }
-    } catch {
-      // 跳过损坏的单张图，由邻近镜兜底
-    }
-    report("正在加载分镜图片资源...", 12 + ((i + 1) / Math.max(1, uniquePaths.length)) * 10);
+  let lastValidPath: string | null = null;
+  for (let i = 0; i < resolvedShotPaths.length; i++) {
+    if (resolvedShotPaths[i]) lastValidPath = resolvedShotPaths[i];
+    else if (lastValidPath) resolvedShotPaths[i] = lastValidPath;
+  }
+  let nextValidPath: string | null = null;
+  for (let i = resolvedShotPaths.length - 1; i >= 0; i--) {
+    if (resolvedShotPaths[i]) nextValidPath = resolvedShotPaths[i];
+    else if (nextValidPath) resolvedShotPaths[i] = nextValidPath;
   }
 
-  const resolvedShotBitmaps: (ImageBitmap | null)[] = sortedShots.map((s) =>
-    s.image_path ? bitmapCache.get(s.image_path) ?? null : null
-  );
-  // 前向/后向无缝兜底
-  let lastValid: ImageBitmap | null = null;
-  for (let i = 0; i < resolvedShotBitmaps.length; i++) {
-    if (resolvedShotBitmaps[i]) lastValid = resolvedShotBitmaps[i];
-    else if (lastValid) resolvedShotBitmaps[i] = lastValid;
-  }
-  let nextValid: ImageBitmap | null = null;
-  for (let i = resolvedShotBitmaps.length - 1; i >= 0; i--) {
-    if (resolvedShotBitmaps[i]) nextValid = resolvedShotBitmaps[i];
-    else if (nextValid) resolvedShotBitmaps[i] = nextValid;
-  }
-
-  const findShotBitmapAt = (ms: number): ImageBitmap | null => {
+  let shotCursor = 0;
+  const findShotPathAt = (ms: number): string | null => {
     if (sortedShots.length === 0) return null;
-    for (let i = 0; i < sortedShots.length; i++) {
-      const sh = sortedShots[i];
-      if (ms >= sh.start_ms && ms < sh.end_ms) {
-        return resolvedShotBitmaps[i];
-      }
+    while (shotCursor + 1 < sortedShots.length && ms >= sortedShots[shotCursor].end_ms) {
+      shotCursor++;
     }
-    return resolvedShotBitmaps[resolvedShotBitmaps.length - 1] ?? null;
+    const sh = sortedShots[shotCursor];
+    if (ms >= sh.start_ms && ms < sh.end_ms) {
+      return resolvedShotPaths[shotCursor];
+    }
+    return resolvedShotPaths[resolvedShotPaths.length - 1] ?? null;
   };
 
+  let cueCursor = 0;
   const findSubtitleAt = (ms: number): string => {
     if (!opts.includeSubtitles || opts.cues.length === 0) return "";
-    for (let i = 0; i < opts.cues.length; i++) {
-      const c = opts.cues[i];
-      if (ms >= c.start_ms && ms < c.end_ms) {
-        return c.text;
-      }
+    while (cueCursor + 1 < opts.cues.length && ms >= opts.cues[cueCursor].end_ms) {
+      cueCursor++;
+    }
+    const c = opts.cues[cueCursor];
+    if (c && ms >= c.start_ms && ms < c.end_ms) {
+      return c.text;
     }
     return "";
   };
 
-  // 构建事件驱动帧时间点（每次画面/字幕变化 + 每 2 秒保底关键帧，极速编码且拖拽精准）
-  const eventSet = new Set<number>([0]);
+  // 构建事件驱动帧时间点：始终保留所有镜头切换与字幕起止边界，仅对 2 秒保底关键帧做 40ms 邻近去重，防止吞掉字幕起始点
+  const boundarySet = new Set<number>([0]);
   for (const sh of sortedShots) {
-    if (sh.start_ms > 0 && sh.start_ms < durationMs) eventSet.add(sh.start_ms);
+    if (sh.start_ms > 0 && sh.start_ms < durationMs) boundarySet.add(sh.start_ms);
   }
   if (opts.includeSubtitles) {
     for (const c of opts.cues) {
-      if (c.start_ms > 0 && c.start_ms < durationMs) eventSet.add(c.start_ms);
-      if (c.end_ms > 0 && c.end_ms < durationMs) eventSet.add(c.end_ms);
+      if (c.start_ms > 0 && c.start_ms < durationMs) boundarySet.add(c.start_ms);
+      if (c.end_ms > 0 && c.end_ms < durationMs) boundarySet.add(c.end_ms);
     }
   }
+  const boundaries = Array.from(boundarySet).sort((a, b) => a - b);
+  const mergedSet = new Set<number>(boundaries);
+  let bPtr = 0;
   for (let t = 2000; t < durationMs; t += 2000) {
-    eventSet.add(t);
-  }
-  const rawTimes = Array.from(eventSet).sort((a, b) => a - b);
-  const frameTimes: number[] = [];
-  for (const t of rawTimes) {
-    if (frameTimes.length === 0 || t - frameTimes[frameTimes.length - 1] >= 40) {
-      frameTimes.push(t);
+    while (bPtr < boundaries.length && boundaries[bPtr] < t - 40) {
+      bPtr++;
+    }
+    const nearBoundary =
+      (bPtr < boundaries.length && Math.abs(boundaries[bPtr] - t) < 40) ||
+      (bPtr > 0 && Math.abs(boundaries[bPtr - 1] - t) < 40);
+    if (!nearBoundary) {
+      mergedSet.add(t);
     }
   }
+  const frameTimes = Array.from(mergedSet).sort((a, b) => a - b);
 
-  const videoConfig = await pickSupportedVideoConfig(width, height);
-  const { encoderConfig: audioConfig, muxerCodec, workingBuffer } =
-    await pickSupportedAudioConfig(decodedAudio);
+  let videoEncoder: VideoEncoder | null = null;
+  let audioEncoder: AudioEncoder | null = null;
+  let activeBitmap: ImageBitmap | null = null;
+  let activeBitmapPath: string | null = null;
+  const brokenPaths = new Set<string>();
 
-  const target = new ArrayBufferTarget();
-  const muxer = new Muxer({
-    target,
-    video: {
-      codec: "avc",
-      width,
-      height,
-    },
-    audio: {
-      codec: muxerCodec,
-      numberOfChannels: audioConfig.numberOfChannels,
-      sampleRate: audioConfig.sampleRate,
-    },
-    fastStart: "in-memory",
-    firstTimestampBehavior: "offset",
-  });
+  const closeActiveBitmap = () => {
+    const bmp = activeBitmap;
+    activeBitmap = null;
+    activeBitmapPath = null;
+    if (bmp) {
+      try {
+        bmp.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
 
-  let encodeError: Error | null = null;
-  const videoEncoder = new VideoEncoder({
-    output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-    error: (err) => {
-      encodeError = err instanceof Error ? err : new Error(String(err));
-    },
-  });
-  videoEncoder.configure(videoConfig);
-
-  const audioEncoder = new AudioEncoder({
-    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-    error: (err) => {
-      encodeError = err instanceof Error ? err : new Error(String(err));
-    },
-  });
-  audioEncoder.configure(audioConfig);
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    throw new Error("无法创建 2D Canvas 渲染上下文");
-  }
+  const loadBitmapLazy = async (imgPath: string | null): Promise<ImageBitmap | null> => {
+    if (!imgPath || brokenPaths.has(imgPath)) return null;
+    if (imgPath === activeBitmapPath) return activeBitmap;
+    closeActiveBitmap();
+    try {
+      const r = await fetch(toAssetUrl(imgPath), { signal: opts.signal });
+      if (!r.ok) {
+        brokenPaths.add(imgPath);
+        return null;
+      }
+      const blob = await r.blob();
+      activeBitmap = await createImageBitmap(blob);
+      activeBitmapPath = imgPath;
+      return activeBitmap;
+    } catch (err) {
+      if (opts.signal?.aborted) throw err;
+      brokenPaths.add(imgPath);
+      return null;
+    }
+  };
 
   try {
-    // 1. 编码视频帧
-    report(`正在渲染并编码视频画面（共 ${frameTimes.length} 帧）...`, 25);
+    const videoConfig = await pickSupportedVideoConfig(width, height);
+    const { encoderConfig: audioConfig, muxerCodec, workingBuffer } =
+      await pickSupportedAudioConfig(decodedAudio);
+
+    let encodeError: Error | null = null;
+    let totalWritten = 0;
+    let maxFileSize = 0;
+    let writeChain: Promise<void> = Promise.resolve();
+
+    // 使用 StreamTarget + 1 MiB 缓冲块直接流式写入 Rust 托管文件句柄，峰值内存恒定低水位
+    const target = new StreamTarget({
+      chunked: true,
+      chunkSize: 1024 * 1024,
+      onData: (data, position) => {
+        const copy = data.slice();
+        const endPos = position + copy.byteLength;
+        if (endPos > maxFileSize) maxFileSize = endPos;
+        writeChain = writeChain.then(async () => {
+          if (encodeError) return;
+          try {
+            totalWritten += await api.writeBinaryExportChunk(opts.sessionId, copy, position);
+          } catch (err) {
+            encodeError = err instanceof Error ? err : new Error(String(err));
+          }
+        });
+      },
+    });
+
+    const muxer = new Muxer({
+      target,
+      video: {
+        codec: "avc",
+        width,
+        height,
+      },
+      audio: {
+        codec: muxerCodec,
+        numberOfChannels: audioConfig.numberOfChannels,
+        sampleRate: audioConfig.sampleRate,
+      },
+      fastStart: false,
+      firstTimestampBehavior: "offset",
+    });
+
+    videoEncoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (err) => {
+        encodeError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+    videoEncoder.configure(videoConfig);
+
+    audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      error: (err) => {
+        encodeError = err instanceof Error ? err : new Error(String(err));
+      },
+    });
+    audioEncoder.configure(audioConfig);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("无法创建 2D Canvas 渲染上下文");
+    }
+
+    // 1. 编码视频帧（跳过完全一致画面的冗余重绘）
+    report(`正在渲染并编码视频画面（共 ${frameTimes.length} 帧）...`, 14);
     let lastKeyframeMs = -10_000;
+    let lastDrawnKey = "\0";
     for (let i = 0; i < frameTimes.length; i++) {
+      throwIfAborted(opts.signal);
       if (encodeError) throw encodeError;
       const startMs = frameTimes[i];
       const nextMs = i + 1 < frameTimes.length ? frameTimes[i + 1] : durationMs;
-      const durMs = Math.max(40, nextMs - startMs);
-      const bmp = findShotBitmapAt(startMs);
+      const durMs = Math.max(16, nextMs - startMs);
+      const shotPath = findShotPathAt(startMs);
       const subText = findSubtitleAt(startMs);
+      const drawKey = `${shotPath ?? ""}\u001f${subText}`;
 
-      drawFrameToCanvas(ctx, width, height, bmp, subText, opts.includeSubtitles);
+      if (drawKey !== lastDrawnKey) {
+        const bmp = await loadBitmapLazy(shotPath);
+        drawFrameToCanvas(ctx, width, height, bmp, subText, opts.includeSubtitles);
+        lastDrawnKey = drawKey;
+      }
 
       const frame = new VideoFrame(canvas, {
         timestamp: startMs * 1000,
         duration: durMs * 1000,
       });
-      const isKey = i === 0 || startMs - lastKeyframeMs >= 4000;
-      if (isKey) lastKeyframeMs = startMs;
-      videoEncoder.encode(frame, { keyFrame: isKey });
-      frame.close();
+      try {
+        const isKey = i === 0 || startMs - lastKeyframeMs >= 4000;
+        if (isKey) lastKeyframeMs = startMs;
+        videoEncoder.encode(frame, { keyFrame: isKey });
+      } finally {
+        frame.close();
+      }
 
       while (videoEncoder.encodeQueueSize > 8) {
+        throwIfAborted(opts.signal);
+        if (encodeError) throw encodeError;
         await new Promise((r) => setTimeout(r, 8));
       }
       if (i % 10 === 0 || i === frameTimes.length - 1) {
         report(
           `正在编码视频画面 (${i + 1}/${frameTimes.length})...`,
-          25 + ((i + 1) / frameTimes.length) * 40
+          14 + ((i + 1) / frameTimes.length) * 52
         );
         await new Promise((r) => setTimeout(r, 0));
       }
     }
 
-    // 2. 编码音频流
+    // 视频编码完成后立刻释放当前分镜图显存
+    closeActiveBitmap();
+
+    // 2. 编码音频流（复用单块 Float32Array 缓冲区）
     report("正在编码音频轨道...", 68);
     const chCount = audioConfig.numberOfChannels;
     const totalFrames = workingBuffer.length;
@@ -434,11 +500,13 @@ export async function exportChapterToMp4(
         workingBuffer.getChannelData(Math.min(c, workingBuffer.numberOfChannels - 1))
       );
     }
+    const reusablePlanar = new Float32Array(chunkFrames * chCount);
 
     for (let offset = 0; offset < totalFrames; offset += chunkFrames) {
+      throwIfAborted(opts.signal);
       if (encodeError) throw encodeError;
       const len = Math.min(chunkFrames, totalFrames - offset);
-      const planar = new Float32Array(len * chCount);
+      const planar = len === chunkFrames ? reusablePlanar : new Float32Array(len * chCount);
       for (let c = 0; c < chCount; c++) {
         planar.set(channelsData[c].subarray(offset, offset + len), c * len);
       }
@@ -450,68 +518,60 @@ export async function exportChapterToMp4(
         timestamp: Math.round((offset / sampleRate) * 1_000_000),
         data: planar,
       });
-      audioEncoder.encode(audioData);
-      audioData.close();
+      try {
+        audioEncoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
 
       while (audioEncoder.encodeQueueSize > 16) {
+        throwIfAborted(opts.signal);
+        if (encodeError) throw encodeError;
         await new Promise((r) => setTimeout(r, 8));
       }
       if ((offset / chunkFrames) % 24 === 0) {
-        report("正在编码音频轨道...", 68 + (offset / Math.max(1, totalFrames)) * 18);
+        report("正在编码音频轨道...", 68 + (offset / Math.max(1, totalFrames)) * 22);
         await new Promise((r) => setTimeout(r, 0));
       }
     }
 
-    report("正在封装 MP4 文件...", 88);
+    report("正在封装并提交 MP4 文件...", 92);
     await videoEncoder.flush();
     await audioEncoder.flush();
+    throwIfAborted(opts.signal);
     if (encodeError) throw encodeError;
     muxer.finalize();
 
-    // 3. 分块写入本地磁盘
-    const mp4Bytes = new Uint8Array(target.buffer);
-    const writeChunkBytes = 1024 * 1024; // 1 MB / chunk
-    let written = 0;
-    for (let pos = 0; pos < mp4Bytes.length; pos += writeChunkBytes) {
-      const slice = mp4Bytes.subarray(pos, Math.min(pos + writeChunkBytes, mp4Bytes.length));
-      const b64 = uint8ToBase64(slice);
-      written += await api.writeBinaryFileChunk({
-        path: opts.outputPath,
-        chunkBase64: b64,
-        append: pos > 0,
-      });
-      report(
-        "正在写入 MP4 文件...",
-        90 + (written / Math.max(1, mp4Bytes.length)) * 10
-      );
-    }
+    // 等待全部流式写盘完成并原子提交目标文件
+    await writeChain;
+    throwIfAborted(opts.signal);
+    if (encodeError) throw encodeError;
+    const finalPath = await api.finishBinaryExportSession(opts.sessionId);
 
     report("导出完成", 100);
     return {
-      outputPath: opts.outputPath,
-      bytesWritten: written,
+      outputPath: finalPath,
+      bytesWritten: Math.max(maxFileSize, totalWritten),
       durationSec: durationMs / 1000,
       width,
       height,
       framesEncoded: frameTimes.length,
     };
   } finally {
-    try {
-      videoEncoder.close();
-    } catch {
-      // ignore
-    }
-    try {
-      audioEncoder.close();
-    } catch {
-      // ignore
-    }
-    for (const bmp of bitmapCache.values()) {
+    if (videoEncoder) {
       try {
-        bmp.close();
+        if (videoEncoder.state !== "closed") videoEncoder.close();
       } catch {
         // ignore
       }
     }
+    if (audioEncoder) {
+      try {
+        if (audioEncoder.state !== "closed") audioEncoder.close();
+      } catch {
+        // ignore
+      }
+    }
+    closeActiveBitmap();
   }
 }

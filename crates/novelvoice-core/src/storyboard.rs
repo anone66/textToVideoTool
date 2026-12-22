@@ -179,11 +179,10 @@ pub fn build_shots_from_visual_triggers(
         if tr.visual_prompt.trim().is_empty() {
             continue;
         }
-        if let Some(&pos) = pos_by_id.get(tr.segment_id.trim()) {
-            if seen_pos.insert(pos) {
+        if let Some(&pos) = pos_by_id.get(tr.segment_id.trim())
+            && seen_pos.insert(pos) {
                 positioned.push((pos, tr));
             }
-        }
     }
     if positioned.is_empty() {
         return Vec::new();
@@ -235,11 +234,10 @@ pub fn build_shots_from_visual_triggers(
             } else {
                 name_to_id.get(key).cloned()
             };
-            if let Some(cid) = resolved {
-                if !char_ids.contains(&cid) {
+            if let Some(cid) = resolved
+                && !char_ids.contains(&cid) {
                     char_ids.push(cid);
                 }
-            }
             if char_ids.len() >= 3 {
                 break;
             }
@@ -333,18 +331,15 @@ fn parse_start_index(item: &Value) -> Option<usize> {
     if let Some(u) = v.as_u64() {
         return Some(u as usize);
     }
-    if let Some(i) = v.as_i64() {
-        if i >= 1 {
+    if let Some(i) = v.as_i64()
+        && i >= 1 {
             return Some(i as usize);
         }
-    }
-    if let Some(s) = v.as_str() {
-        if let Ok(u) = s.trim().trim_start_matches('#').parse::<usize>() {
-            if u >= 1 {
+    if let Some(s) = v.as_str()
+        && let Ok(u) = s.trim().trim_start_matches('#').parse::<usize>()
+            && u >= 1 {
                 return Some(u);
             }
-        }
-    }
     None
 }
 
@@ -390,11 +385,10 @@ pub fn validate_and_normalize_batch_shots(
                 } else {
                     char_name_to_id.get(raw).cloned()
                 };
-                if let Some(cid) = resolved {
-                    if !out.contains(&cid) {
+                if let Some(cid) = resolved
+                    && !out.contains(&cid) {
                         out.push(cid);
                     }
-                }
                 if out.len() >= 3 {
                     break;
                 }
@@ -661,12 +655,11 @@ pub fn validate_and_normalize_batch_shots(
                 if matches!(
                     granularity,
                     ShotGranularity::Smart | ShotGranularity::OnDemand
-                ) {
-                    if let Some(last) = normalized.last_mut() {
+                )
+                    && let Some(last) = normalized.last_mut() {
                         last.segment_ids.push(seg.id.clone());
                         continue;
                     }
-                }
                 let mut cids = Vec::new();
                 if valid_char_ids.contains(&seg.speaker_id) {
                     cids.push(seg.speaker_id.clone());
@@ -808,12 +801,11 @@ impl StoryboardDirector {
         for s in segments {
             if s.seg_type == SegmentType::SceneBreak {
                 saw_break = true;
-            } else if !s.raw_text.trim().is_empty() {
-                if saw_break {
+            } else if !s.raw_text.trim().is_empty()
+                && saw_break {
                     scene_break_before.insert(s.id.clone());
                     saw_break = false;
                 }
-            }
         }
         let char_name_by_id: HashMap<&str, &str> = characters
             .iter()
@@ -841,8 +833,31 @@ impl StoryboardDirector {
                 char_name_to_id.insert(a.clone(), c.id.clone());
             }
         }
+        let chapter_full_text: String = segments
+            .iter()
+            .map(|s| s.raw_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chapter_speakers: HashSet<&str> =
+            segments.iter().map(|s| s.speaker_id.as_str()).collect();
+        let prompt_chars: Vec<&Character> = if non_special_chars.len() > 25 {
+            non_special_chars
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.importance != "minor"
+                        || chapter_speakers.contains(c.id.as_str())
+                        || (!c.name.is_empty() && chapter_full_text.contains(&c.name))
+                        || c.aliases
+                            .iter()
+                            .any(|a| !a.is_empty() && chapter_full_text.contains(a.as_str()))
+                })
+                .collect()
+        } else {
+            non_special_chars.clone()
+        };
         let role_visual_json = serde_json::to_string(
-            &non_special_chars
+            &prompt_chars
                 .iter()
                 .map(|c| {
                     json!({
@@ -878,15 +893,14 @@ impl StoryboardDirector {
         };
 
         for (b_idx, batch) in batches.into_iter().enumerate() {
-            if let Some(gate) = &control_gate {
-                if !gate.wait_if_paused(&chapter.id).await {
+            if let Some(gate) = &control_gate
+                && !gate.wait_if_paused(&chapter.id).await {
                     return Ok(StoryboardPlanResult {
                         shots: all_shots,
                         usage_logs,
                         cancelled: true,
                     });
                 }
-            }
 
             // 使用高密度自然可读的编号剧本格式，大幅节省 Token 并让 LLM 像读完整小说一样把握全局分镜
             let mut script_lines: Vec<String> = Vec::with_capacity(batch.len() + 8);
@@ -923,10 +937,12 @@ impl StoryboardDirector {
                 )
             };
 
+            // 静态全书前缀（画风/画幅 + 角色视觉表）放最前，章节与批次变化部分放后面，最大化跨章 KV-Cache 命中
             let user_prompt = format!(
-                "【全书画风与画幅】\n画风：{}\n画幅：{}\n章节：第 {} 章 {}\n前情摘要：{}\n\n【角色视觉表（填写 character_ids 时请使用这里的 id）】\n{}\n\n【上一批末尾场景状态】\n{}\n\n【待规划小说剧本 · {}】\n{}",
+                "【全书画风与画幅】\n画风：{}\n画幅：{}\n\n【角色视觉表（填写 character_ids 时请使用这里的 id）】\n{}\n\n【本章信息】\n章节：第 {} 章 {}\n前情摘要：{}\n\n【上一批末尾场景状态】\n{}\n\n【待规划小说剧本 · {}】\n{}",
                 style_prompt,
                 book.aspect_ratio,
+                role_visual_json,
                 chapter.chapter_index,
                 chapter.title,
                 if chapter.summary.trim().is_empty() {
@@ -934,7 +950,6 @@ impl StoryboardDirector {
                 } else {
                     chapter.summary.trim()
                 },
-                role_visual_json,
                 serde_json::to_string(&rolling_state).unwrap_or_else(|_| "{}".into()),
                 scope_label,
                 script_lines.join("\n"),

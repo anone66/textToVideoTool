@@ -193,6 +193,12 @@ mod tests {
         let saved = img_cache.put_bytes(&k1, b"fakepng", "png").unwrap();
         assert!(saved.is_file());
         assert_eq!(img_cache.get_any_ext(&k1), Some(saved));
+
+        // 验证轻量聚合统计与新增索引生效
+        let (total_ch, done_ch, total_chars) = repo.summarize_chapter_stats().unwrap();
+        assert_eq!(total_ch, 1);
+        assert_eq!(done_ch, 0);
+        assert_eq!(total_chars, 5);
     }
 
     #[test]

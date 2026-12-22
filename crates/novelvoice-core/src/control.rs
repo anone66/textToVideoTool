@@ -316,11 +316,10 @@ impl Drop for InflightGuard {
                 InflightKind::Image => g.image_inflight = g.image_inflight.saturating_sub(1),
                 InflightKind::Other => {}
             }
-            if !self.chapter_id.is_empty() {
-                if let Some(cnt) = g.ch_inflight.get_mut(&self.chapter_id) {
+            if !self.chapter_id.is_empty()
+                && let Some(cnt) = g.ch_inflight.get_mut(&self.chapter_id) {
                     *cnt = cnt.saturating_sub(1);
                 }
-            }
         }
         self.gate.fire_change();
     }

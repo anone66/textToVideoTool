@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 novelvoice-domain.workspace = true
+novelvoice-infra.workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 serde.workspace = true

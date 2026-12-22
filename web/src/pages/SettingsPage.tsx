@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   CheckCircle2,
   Download,
@@ -108,11 +109,25 @@ export function SettingsPage() {
     proxyRoutes,
     refreshProxyRoutes,
     saveConfig,
+    markSecretConfigured,
     availableUpdate,
     setAvailableUpdate,
     setShowUpdateDialog,
     notify,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      config: s.config,
+      bootstrap: s.bootstrap,
+      proxyRoutes: s.proxyRoutes,
+      refreshProxyRoutes: s.refreshProxyRoutes,
+      saveConfig: s.saveConfig,
+      markSecretConfigured: s.markSecretConfigured,
+      availableUpdate: s.availableUpdate,
+      setAvailableUpdate: s.setAvailableUpdate,
+      setShowUpdateDialog: s.setShowUpdateDialog,
+      notify: s.notify,
+    }))
+  );
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [llmKey, setLlmKey] = useState("");
@@ -121,6 +136,23 @@ export function SettingsPage() {
   const [testMsg, setTestMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+
+  // 当全局 config 异步初始化完成，或外部页面修改了 theme / voice_pool 时同步到草稿，避免保存设置时意外回滚
+  useEffect(() => {
+    if (!config) return;
+    setDraft((prev) => {
+      if (!prev) return config;
+      return {
+        ...prev,
+        theme: config.theme,
+        voice_pool: config.voice_pool,
+      };
+    });
+  }, [config]);
+
+  useEffect(() => {
+    setTestMsg("");
+  }, [tab]);
 
   if (!draft) {
     return (
@@ -235,22 +267,29 @@ export function SettingsPage() {
     }
   };
 
+  const persistAllSettings = async () => {
+    await saveConfig(draft);
+    if (llmKey.trim()) {
+      const has = await api.setSecret(activeProfile.secret_key_name, llmKey.trim());
+      markSecretConfigured(activeProfile.secret_key_name, has);
+      setLlmKey("");
+    }
+    if (imageKey.trim()) {
+      const has = await api.setSecret(activeImageProfile.secret_key_name, imageKey.trim());
+      markSecretConfigured(activeImageProfile.secret_key_name, has);
+      setImageKey("");
+    }
+    if (fishKey.trim()) {
+      const has = await api.setSecret(draft.fish.secret_key_name, fishKey.trim());
+      markSecretConfigured(draft.fish.secret_key_name, has);
+      setFishKey("");
+    }
+  };
+
   const handleSaveAll = async () => {
     setBusy(true);
     try {
-      await saveConfig(draft);
-      if (llmKey.trim()) {
-        await api.setSecret(activeProfile.secret_key_name, llmKey.trim());
-        setLlmKey("");
-      }
-      if (imageKey.trim()) {
-        await api.setSecret(activeImageProfile.secret_key_name, imageKey.trim());
-        setImageKey("");
-      }
-      if (fishKey.trim()) {
-        await api.setSecret(draft.fish.secret_key_name, fishKey.trim());
-        setFishKey("");
-      }
+      await persistAllSettings();
       notify("success", "全部设置与 DPAPI 加密密钥已保存");
     } catch (err) {
       notify("error", `保存失败：${String(err)}`);
@@ -263,7 +302,7 @@ export function SettingsPage() {
     setBusy(true);
     setTestMsg("正在测试 LLM 连通性...");
     try {
-      await handleSaveAll();
+      await persistAllSettings();
       const [, msg] = await api.testLlmConnection();
       setTestMsg(msg);
       notify("success", msg);
@@ -279,7 +318,7 @@ export function SettingsPage() {
     setBusy(true);
     setTestMsg("正在测试 Fish Audio 合成连通性...");
     try {
-      await handleSaveAll();
+      await persistAllSettings();
       const [, msg] = await api.testFishConnection();
       setTestMsg(msg);
       notify("success", msg);
@@ -295,7 +334,7 @@ export function SettingsPage() {
     setBusy(true);
     setTestMsg("正在测试生图 API 连通性（会生成 1 张极简测试图）...");
     try {
-      await handleSaveAll();
+      await persistAllSettings();
       const [ok, msg] = await api.testImageConnection(activeImageProfile.id);
       setTestMsg(msg);
       notify(ok ? "success" : "error", msg);

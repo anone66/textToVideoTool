@@ -236,11 +236,21 @@ export const api = {
   }) => invoke<ChapterBundleResult[]>("export_chapters_bundle", args),
   exportJianyingDrafts: (args: { chapterIds: string[]; destinationRoot: string }) =>
     invoke<JianyingDraftExportResult[]>("export_jianying_drafts", args),
-  writeBinaryFileChunk: (args: {
-    path: string;
-    chunkBase64: string;
-    append: boolean;
-  }) => invoke<number>("write_binary_file_chunk", args),
+  openVideoExportSession: (defaultName: string) =>
+    invoke<{ session_id: string; output_path: string } | null>("open_video_export_session", {
+      defaultName,
+    }),
+  writeBinaryExportChunk: (sessionId: string, data: Uint8Array, position?: number) => {
+    const headers: Record<string, string> = { "x-export-session-id": sessionId };
+    if (position !== undefined) {
+      headers["x-export-position"] = String(position);
+    }
+    return invoke<number>("write_binary_export_chunk", data, { headers });
+  },
+  finishBinaryExportSession: (sessionId: string) =>
+    invoke<string>("finish_binary_export_session", { sessionId }),
+  abortBinaryExportSession: (sessionId: string) =>
+    invoke<void>("abort_binary_export_session", { sessionId }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyLocalUpdateZip: (zipPath: string) =>
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),

@@ -1,9 +1,37 @@
 //! 单句音频内容寻址缓存（SHA-256），与 v1.x Python `cache.py` 哈希算法字节级一致，
 //! 确保老项目已合成的语音片段 100% 命中复用。
 
+use novelvoice_infra::{replace_file_atomic, unique_temp_path};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+fn sanitize_cache_key_and_ext(cache_key: &str, ext: &str) -> (String, String, String) {
+    let clean_key: String = cache_key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(128)
+        .collect();
+    let safe_key = if clean_key.is_empty() {
+        "invalid".to_string()
+    } else {
+        clean_key
+    };
+    let prefix: String = safe_key.chars().take(2).collect();
+    let clean_ext: String = ext
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let safe_ext = if clean_ext.is_empty() {
+        "bin".to_string()
+    } else {
+        clean_ext
+    };
+    (prefix, safe_key, safe_ext)
+}
 
 #[derive(Debug, Clone)]
 pub struct ClipCacheKeyInput<'a> {
@@ -66,11 +94,10 @@ impl ClipCache {
     }
 
     pub fn path_for(&self, cache_key: &str, ext: &str) -> PathBuf {
-        let prefix = &cache_key[..cache_key.len().min(2)];
-        let clean_ext = ext.trim_start_matches('.');
+        let (prefix, safe_key, safe_ext) = sanitize_cache_key_and_ext(cache_key, ext);
         self.cache_root
             .join(prefix)
-            .join(format!("{cache_key}.{clean_ext}"))
+            .join(format!("{safe_key}.{safe_ext}"))
     }
 
     pub fn get(&self, cache_key: &str, ext: &str) -> Option<PathBuf> {
@@ -88,10 +115,9 @@ impl ClipCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let clean_ext = ext.trim_start_matches('.');
-        let tmp = path.with_extension(format!("{clean_ext}.tmp"));
+        let tmp = unique_temp_path(&path, "clip");
         fs::write(&tmp, audio_bytes)?;
-        fs::rename(&tmp, &path)?;
+        replace_file_atomic(&tmp, &path)?;
         Ok(path)
     }
 
@@ -130,11 +156,18 @@ impl ClipCache {
     }
 }
 
-/// 计算本地文件内容的 SHA-256 十六进制摘要（用于参考图变更检测与缓存失效）。
+/// 计算本地文件内容的 SHA-256 十六进制摘要（流式分块读取，用于参考图变更检测与缓存失效）。
 pub fn hash_file_sha256(path: &Path) -> std::io::Result<String> {
-    let bytes = fs::read(path)?;
+    let mut fp = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = fp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -188,11 +221,10 @@ impl ImageCache {
     }
 
     pub fn path_for(&self, cache_key: &str, ext: &str) -> PathBuf {
-        let prefix = &cache_key[..cache_key.len().min(2)];
-        let clean_ext = ext.trim_start_matches('.');
+        let (prefix, safe_key, safe_ext) = sanitize_cache_key_and_ext(cache_key, ext);
         self.cache_root
             .join(prefix)
-            .join(format!("{cache_key}.{clean_ext}"))
+            .join(format!("{safe_key}.{safe_ext}"))
     }
 
     pub fn get_any_ext(&self, cache_key: &str) -> Option<PathBuf> {
@@ -210,10 +242,9 @@ impl ImageCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let clean_ext = ext.trim_start_matches('.');
-        let tmp = path.with_extension(format!("{clean_ext}.tmp"));
+        let tmp = unique_temp_path(&path, "img");
         fs::write(&tmp, image_bytes)?;
-        fs::rename(&tmp, &path)?;
+        replace_file_atomic(&tmp, &path)?;
         Ok(path)
     }
 

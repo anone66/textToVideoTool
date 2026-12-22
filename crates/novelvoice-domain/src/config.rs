@@ -473,11 +473,10 @@ impl AppConfig {
     }
 
     pub fn find_image_profile(&self, id: &str) -> ImageProfile {
-        if !id.trim().is_empty() {
-            if let Some(found) = self.image_profiles.iter().find(|p| p.id == id) {
+        if !id.trim().is_empty()
+            && let Some(found) = self.image_profiles.iter().find(|p| p.id == id) {
                 return found.clone();
             }
-        }
         self.active_image_profile()
     }
 }
@@ -514,8 +513,8 @@ mod tests {
         assert_eq!(cfg.default_workflow_mode, WorkflowMode::Review);
         assert_eq!(cfg.fish.concurrency, 1);
         assert_eq!(cfg.fish.merge_max_chars, 320);
-        assert_eq!(cfg.audio.bgm_enable_ducking, true);
-        assert_eq!(cfg.audio.normalize_loudness, false);
+        assert!(cfg.audio.bgm_enable_ducking);
+        assert!(!cfg.audio.normalize_loudness);
         assert_eq!(cfg.update_manifest_url, DEFAULT_UPDATE_MANIFEST_URL);
         assert_eq!(cfg.active_llm_profile().reasoning_effort, None);
         assert_eq!(cfg.active_llm_profile().api_format, LlmApiFormat::OpenaiChat);

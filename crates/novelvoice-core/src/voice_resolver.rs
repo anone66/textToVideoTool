@@ -63,8 +63,11 @@ pub fn resolve_voice_for_character(
     voice_pool: &VoicePoolConfig,
 ) -> VoiceAssignment {
     if let Some(explicit) = assignments.get(&character.id) {
-        if !explicit.reference_id.trim().is_empty() {
-            return explicit.clone();
+        let trimmed = explicit.reference_id.trim();
+        if !trimmed.is_empty() {
+            let mut out = explicit.clone();
+            out.reference_id = trimmed.to_string();
+            return out;
         }
     }
 

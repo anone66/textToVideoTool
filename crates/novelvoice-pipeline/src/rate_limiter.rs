@@ -1,7 +1,8 @@
 //! 自适应限流器：动态并发控制、最小请求间隔节流与 429 指数退避（专为 Fish Audio s3-pro-free 优化）。
 
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 struct LimiterState {
     current_concurrency: usize,
@@ -10,6 +11,17 @@ struct LimiterState {
     consecutive_rate_limits: u32,
     last_dispatch: Option<Instant>,
     cooldown_until: Option<Instant>,
+}
+
+/// RAII 并发许可：Drop 时自动归还并发槽位并唤醒等待方，彻底防止异常/取消导致的槽位泄漏。
+pub struct RateLimitPermit<'a> {
+    limiter: &'a AdaptiveRateLimiter,
+}
+
+impl Drop for RateLimitPermit<'_> {
+    fn drop(&mut self) {
+        self.limiter.release_sync();
+    }
 }
 
 pub struct AdaptiveRateLimiter {
@@ -38,13 +50,24 @@ impl AdaptiveRateLimiter {
     }
 
     pub async fn consecutive_rate_limits(&self) -> u32 {
-        self.state.lock().await.consecutive_rate_limits
+        self.state.lock().consecutive_rate_limits
+    }
+
+    /// 获取一个 RAII 并发许可（推荐）：在检查状态前注册 `Notify` 避免唤醒丢失死锁。
+    pub async fn acquire_permit(&self) -> RateLimitPermit<'_> {
+        self.acquire().await;
+        RateLimitPermit { limiter: self }
     }
 
     pub async fn acquire(&self) {
         loop {
+            // 先创建并注册 notified，避免锁释放到 await 之间丢失 notify_waiters() 导致永久死锁
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let wait_dur = {
-                let mut st = self.state.lock().await;
+                let mut st = self.state.lock();
                 if st.active >= st.current_concurrency {
                     None
                 } else {
@@ -69,20 +92,24 @@ impl AdaptiveRateLimiter {
 
             match wait_dur {
                 Some(d) => tokio::time::sleep(d).await,
-                None => self.notify.notified().await,
+                None => notified.await,
             }
         }
     }
 
-    pub async fn release(&self) {
-        let mut st = self.state.lock().await;
+    pub fn release_sync(&self) {
+        let mut st = self.state.lock();
         st.active = st.active.saturating_sub(1);
         drop(st);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+
+    pub async fn release(&self) {
+        self.release_sync();
     }
 
     pub async fn report_success(&self) {
-        let mut st = self.state.lock().await;
+        let mut st = self.state.lock();
         st.consecutive_rate_limits = 0;
         st.consecutive_success += 1;
         if st.current_concurrency < self.base_concurrency && st.consecutive_success >= 5 {
@@ -104,7 +131,7 @@ impl AdaptiveRateLimiter {
         let backoff = Duration::from_secs(secs) + Duration::from_millis(jitter_ms);
         let target = Instant::now() + backoff;
 
-        let mut st = self.state.lock().await;
+        let mut st = self.state.lock();
         st.consecutive_success = 0;
         st.consecutive_rate_limits += 1;
         st.current_concurrency = 1;

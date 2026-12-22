@@ -36,20 +36,21 @@
    - 允许范围：`0 ~ 2200` ms。
 6. 【场景配乐】bgm_mood 仅在场景氛围明显切换时填写（枚举：{BGM_MOODS}），同一氛围延续时填 ""。
 7. 【充分利用上下文】输入可能包含【前情摘要】、【上文语境】与【下文语境】，请结合它们准确判断对白说话人、情绪衔接、停顿节奏与语气转折，但绝对不要把上文/下文语境中的句子输出到 segments 中，只输出【待标注片段】里的每一条。
-8. 【严格 JSON】必须输出如下结构的合法 JSON，覆盖【待标注片段】的每一个片段 id，不可遗漏：
+8. 【严格 JSON 与精简输出】必须输出如下结构的合法 JSON，覆盖【待标注片段】的每一个片段 id，不可遗漏：
+   - **Token 节省规范**：若某片段**未插入任何行内标签**（无 `<whisper>`/`<emphasis>`/`[break]` 等），**请直接省略 `annotated` 字段**（程序会自动使用原 `text`，既省输出又绝对保证原文零改动）；同理，`emotion`、`direction`、`sfx_before`、`vocal_intensity`、`tts_script`、`bgm_mood` 为空时均可直接省略。
 {
   "segments": [
     {
       "id": "片段id",
       "speaker": "narrator 或 角色名",
-      "emotion": "",
-      "direction": "简短中文演绎指令，可为空",
-      "sfx_before": "",
-      "vocal_intensity": "",
-      "tts_script": "",
-      "annotated": "插入了白名单标签的原文本（剥离标签后必须与原text逐字一致）",
+      "emotion": "可选，空时省略",
+      "direction": "可选简短中文演绎指令，空时省略",
+      "sfx_before": "可选，空时省略",
+      "vocal_intensity": "可选（scream/groan/whisper），普通句省略",
+      "tts_script": "仅叫喊/呻吟拟声填写，普通句省略",
+      "annotated": "仅当插入了行内作用域/停顿标签时填写（剥离标签后必须与原text逐字一致）；无行内标签请省略",
       "pause_after_ms": 320,
-      "bgm_mood": "",
+      "bgm_mood": "可选，空时省略",
       "confidence": 0.95
     }
   ],

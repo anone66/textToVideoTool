@@ -8,8 +8,8 @@ pub mod secrets;
 pub mod updater;
 
 pub use config::{ConfigError, ConfigStore, ResourceCatalog};
-pub use logging::{init_logging, mask_sensitive_text};
-pub use paths::PortablePaths;
+pub use logging::{init_logging, mask_sensitive_text, update_log_redaction_secrets};
+pub use paths::{PortablePaths, replace_file_atomic, unique_temp_path, validate_safe_id};
 pub use proxy::{
     ProxyProbeResult, ProxyTarget, ResolvedProxy, RouteStatusReport, inspect_system_proxies,
     mask_proxy_url, normalize_proxy_url, probe_proxy_endpoint, proxy_host_port,

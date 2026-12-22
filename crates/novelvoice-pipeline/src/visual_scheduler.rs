@@ -76,16 +76,14 @@ impl VisualScheduler {
         force: bool,
         control_gate: Option<Arc<TaskControlGate>>,
     ) -> Result<Character, String> {
-        if !force && character.ref_image_locked && !character.ref_image_path.is_empty() {
-            if Path::new(&character.ref_image_path).is_file() {
+        if !force && character.ref_image_locked && !character.ref_image_path.is_empty()
+            && Path::new(&character.ref_image_path).is_file() {
                 return Ok(character.clone());
             }
-        }
-        if let Some(gate) = &control_gate {
-            if !gate.wait_if_paused("").await {
+        if let Some(gate) = &control_gate
+            && !gate.wait_if_paused("").await {
                 return Err("任务已中止".to_string());
             }
-        }
 
         let _ = self.repo.update_character_visual(
             &character.id,
@@ -161,9 +159,10 @@ impl VisualScheduler {
                     let dir = self.character_asset_dir();
                     fs::create_dir_all(&dir).map_err(|e| format!("创建定妆照目录失败：{e}"))?;
                     let dst = dir.join(format!("{}.{}", character.id, img.ext));
-                    let tmp = dst.with_extension(format!("{}.tmp", img.ext));
+                    let tmp = novelvoice_infra::unique_temp_path(&dst, "sheet");
                     fs::write(&tmp, &img.bytes).map_err(|e| format!("保存定妆照失败：{e}"))?;
-                    fs::rename(&tmp, &dst).map_err(|e| format!("保存定妆照失败：{e}"))?;
+                    novelvoice_infra::replace_file_atomic(&tmp, &dst)
+                        .map_err(|e| format!("保存定妆照失败：{e}"))?;
                     let _ = self.repo.add_usage_log(&UsageLog {
                         provider: "image".to_string(),
                         model: img.model,
@@ -209,7 +208,7 @@ impl VisualScheduler {
 
     /// 扫描章节分镜中涉及的非特殊主配角，为缺少定妆照的角色自动补齐。
     pub async fn ensure_missing_sheets_for_shots(
-        &self,
+        self: &Arc<Self>,
         book: &Book,
         shots: &[StoryboardShot],
         control_gate: Option<Arc<TaskControlGate>>,
@@ -223,28 +222,43 @@ impl VisualScheduler {
                 needed.insert(cid.clone());
             }
         }
+        let missing: Vec<Character> = chars
+            .into_iter()
+            .filter(|ch| {
+                !ch.is_special
+                    && needed.contains(&ch.id)
+                    && ch.importance != "minor"
+                    && (ch.ref_image_path.is_empty() || !Path::new(&ch.ref_image_path).is_file())
+            })
+            .collect();
+        if missing.is_empty() {
+            return 0;
+        }
+        let sem = Arc::new(Semaphore::new(
+            self.image_client.profile.concurrency.max(1),
+        ));
+        let mut handles = Vec::with_capacity(missing.len());
+        for ch in missing {
+            let sched = Arc::clone(self);
+            let book_c = book.clone();
+            let gate_c = control_gate.clone();
+            let sem_c = Arc::clone(&sem);
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    return false;
+                };
+                if gate_c.as_ref().is_some_and(|g| g.is_global_cancelled()) {
+                    return false;
+                }
+                sched
+                    .generate_character_sheet(&book_c, &ch, false, gate_c)
+                    .await
+                    .is_ok()
+            }));
+        }
         let mut count = 0usize;
-        for ch in chars {
-            if ch.is_special || !needed.contains(&ch.id) {
-                continue;
-            }
-            if !ch.ref_image_path.is_empty() && Path::new(&ch.ref_image_path).is_file() {
-                continue;
-            }
-            if ch.importance == "minor" {
-                continue;
-            }
-            if control_gate
-                .as_ref()
-                .is_some_and(|g| g.is_global_cancelled())
-            {
-                break;
-            }
-            if self
-                .generate_character_sheet(book, &ch, false, control_gate.clone())
-                .await
-                .is_ok()
-            {
+        for h in handles {
+            if matches!(h.await, Ok(true)) {
                 count += 1;
             }
         }
@@ -283,8 +297,8 @@ impl VisualScheduler {
                 }
                 if !ch.ref_image_path.is_empty() {
                     let p = PathBuf::from(&ch.ref_image_path);
-                    if p.is_file() {
-                        if let Ok(h) = hash_file_sha256(&p) {
+                    if p.is_file()
+                        && let Ok(h) = hash_file_sha256(&p) {
                             let label = if is_body_base {
                                 has_body_base_char_ref = true;
                                 format!("character_body:{}", ch.name)
@@ -297,24 +311,20 @@ impl VisualScheduler {
                             });
                             ref_hashes.push((label, h));
                         }
-                    }
                 }
             }
         }
 
-        if shot.use_prev_scene_ref {
-            if let Some(prev_p) = prev_scene_ref {
-                if prev_p.is_file() {
-                    if let Ok(h) = hash_file_sha256(prev_p) {
+        if shot.use_prev_scene_ref
+            && let Some(prev_p) = prev_scene_ref
+                && prev_p.is_file()
+                    && let Ok(h) = hash_file_sha256(prev_p) {
                         refs.push(ReferenceImageInput {
                             label: "scene_prev".to_string(),
                             path: prev_p.to_path_buf(),
                         });
                         ref_hashes.push(("scene_prev".to_string(), h));
                     }
-                }
-            }
-        }
 
         // 将最关键的「核心画面内容」置顶（紧跟画风），避免被冗长元信息稀释生图模型注意力
         let mut prompt_parts = vec![
@@ -469,8 +479,10 @@ impl VisualScheduler {
             Ok(img) => {
                 let _ = self.image_cache.put_bytes(&cache_key, &img.bytes, &img.ext);
                 let dst = out_dir.join(format!("shot_{:04}.{}", shot.shot_index + 1, img.ext));
-                let tmp = dst.with_extension(format!("{}.tmp", img.ext));
-                if let Err(e) = fs::write(&tmp, &img.bytes).and_then(|_| fs::rename(&tmp, &dst)) {
+                let tmp = novelvoice_infra::unique_temp_path(&dst, "shot");
+                if let Err(e) = fs::write(&tmp, &img.bytes)
+                    .and_then(|_| novelvoice_infra::replace_file_atomic(&tmp, &dst))
+                {
                     let msg = format!("写入分镜图失败：{e}");
                     let _ = self.repo.update_shot_result(
                         &shot.id,
@@ -549,11 +561,11 @@ impl VisualScheduler {
         // 2. 按连续 scene_id 分组：不同场景并发，同场景内串联传递最近一张成功图
         let mut scene_groups: Vec<Vec<StoryboardShot>> = Vec::new();
         for shot in shots {
-            if let Some(last_group) = scene_groups.last_mut() {
-                if last_group[0].scene_id == shot.scene_id {
-                    last_group.push(shot);
-                    continue;
-                }
+            if let Some(last_group) = scene_groups.last_mut()
+                && last_group[0].scene_id == shot.scene_id
+            {
+                last_group.push(shot);
+                continue;
             }
             scene_groups.push(vec![shot]);
         }

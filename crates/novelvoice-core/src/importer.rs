@@ -50,12 +50,11 @@ pub struct ChapterDraft {
 
 /// 检测并解码简体中文小说文本，返回 `(文本内容, 编码名)`。
 pub fn detect_and_decode(raw_bytes: &[u8], encoding_override: Option<&str>) -> (String, String) {
-    if let Some(enc_name) = encoding_override.filter(|s| !s.trim().is_empty()) {
-        if let Some(enc) = encoding_rs::Encoding::for_label(enc_name.trim().as_bytes()) {
+    if let Some(enc_name) = encoding_override.filter(|s| !s.trim().is_empty())
+        && let Some(enc) = encoding_rs::Encoding::for_label(enc_name.trim().as_bytes()) {
             let (cow, _, _) = enc.decode(raw_bytes);
             return (cow.into_owned(), enc.name().to_ascii_lowercase());
         }
-    }
 
     if raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         let (cow, _, _) = UTF_8.decode(&raw_bytes[3..]);
@@ -112,22 +111,12 @@ pub fn escape_fish_conflicts(text: &str) -> String {
 }
 
 /// 清洗文本并返回 `(清洗后文本, 被过滤的广告行列表)`。
-pub fn clean_novel_text(
+fn clean_novel_text_with_compiled(
     text: &str,
-    ad_patterns: &[String],
-    remove_ads: bool,
+    compiled_ads: &[Regex],
 ) -> (String, Vec<String>) {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let normalized = zero_width_re().replace_all(&normalized, "");
-
-    let compiled_ads: Vec<Regex> = if remove_ads {
-        ad_patterns
-            .iter()
-            .filter_map(|p| RegexBuilder::new(p).case_insensitive(true).build().ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     let mut kept_lines = Vec::new();
     let mut removed_lines = Vec::new();
@@ -149,6 +138,22 @@ pub fn clean_novel_text(
     let joined = multi_blank_re().replace_all(&joined, "\n\n").trim().to_string();
     let cleaned = escape_fish_conflicts(&joined);
     (cleaned, removed_lines)
+}
+
+pub fn clean_novel_text(
+    text: &str,
+    ad_patterns: &[String],
+    remove_ads: bool,
+) -> (String, Vec<String>) {
+    let compiled_ads: Vec<Regex> = if remove_ads {
+        ad_patterns
+            .iter()
+            .filter_map(|p| RegexBuilder::new(p).case_insensitive(true).build().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    clean_novel_text_with_compiled(text, &compiled_ads)
 }
 
 /// 按正则识别卷/章标题，返回待导入的章节草稿列表。
@@ -177,8 +182,8 @@ pub fn split_chapters(
         let stripped = line.trim().trim_matches('\u{3000}').trim();
         let char_len = stripped.chars().count();
 
-        if let Some(vrx) = &volume_rx {
-            if !stripped.is_empty() && char_len <= 45 && vrx.is_match(stripped) {
+        if let Some(vrx) = &volume_rx
+            && !stripped.is_empty() && char_len <= 45 && vrx.is_match(stripped) {
                 if let Some(title) = current_title.take() {
                     if buffer.iter().any(|x| !x.trim().is_empty()) {
                         raw_sections.push((current_volume.clone(), title, std::mem::take(&mut buffer)));
@@ -189,7 +194,6 @@ pub fn split_chapters(
                 current_volume = stripped.to_string();
                 continue;
             }
-        }
 
         if !stripped.is_empty() && char_len <= 50 && chapter_rx.is_match(stripped) {
             if let Some(prev_title) = current_title.take() {
@@ -213,6 +217,15 @@ pub fn split_chapters(
         raw_sections.push((current_volume, "第1章 正文".to_string(), buffer));
     }
 
+    let compiled_ads: Vec<Regex> = if remove_ads {
+        ad_patterns
+            .iter()
+            .filter_map(|p| RegexBuilder::new(p).case_insensitive(true).build().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut drafts = Vec::new();
     let mut idx = 1i32;
     for (vol, title, lines) in raw_sections {
@@ -220,7 +233,7 @@ pub fn split_chapters(
         if raw_body.is_empty() {
             continue;
         }
-        let (clean_body, _) = clean_novel_text(&raw_body, ad_patterns, remove_ads);
+        let (clean_body, _) = clean_novel_text_with_compiled(&raw_body, &compiled_ads);
         if clean_body.is_empty() {
             continue;
         }

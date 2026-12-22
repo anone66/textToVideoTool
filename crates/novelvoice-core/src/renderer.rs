@@ -384,31 +384,41 @@ pub fn is_speakable_text(text: &str) -> bool {
     speakable_char_re().is_match(&no_tags)
 }
 
+fn downgraded_scoped_tag_regexes() -> &'static [(&'static str, Regex)] {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        const TAGS: &[(&str, &str)] = &[
+            ("whisper", "[whispering]"),
+            ("emphasis", "[emphasis]"),
+            ("soft", "[soft tone]"),
+            ("fast", "[in a hurry tone]"),
+            ("slow", "[calm]"),
+            ("stress", "[emphasis]"),
+            ("forceful", "[confident]"),
+        ];
+        TAGS.iter()
+            .filter_map(|&(tag, prefix)| {
+                let pat = format!(r"<{tag}>(.*?)</{tag}>");
+                RegexBuilder::new(&pat)
+                    .case_insensitive(true)
+                    .dot_matches_new_line(true)
+                    .build()
+                    .ok()
+                    .map(|rx| (prefix, rx))
+            })
+            .collect()
+    })
+}
+
 fn downgrade_scoped_tags(text: &str) -> String {
-    const TAGS: &[(&str, &str)] = &[
-        ("whisper", "[whispering]"),
-        ("emphasis", "[emphasis]"),
-        ("soft", "[soft tone]"),
-        ("fast", "[in a hurry tone]"),
-        ("slow", "[calm]"),
-        ("stress", "[emphasis]"),
-        ("forceful", "[confident]"),
-    ];
     let mut out = text.to_string();
-    for &(tag, prefix) in TAGS {
-        let pat = format!(r"<{tag}>(.*?)</{tag}>");
-        if let Ok(rx) = RegexBuilder::new(&pat)
-            .case_insensitive(true)
-            .dot_matches_new_line(true)
-            .build()
-        {
-            out = rx
-                .replace_all(&out, |caps: &regex::Captures<'_>| {
-                    let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                    format!("{prefix} {inner}").trim().to_string()
-                })
-                .into_owned();
-        }
+    for (prefix, rx) in downgraded_scoped_tag_regexes() {
+        out = rx
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                format!("{prefix} {inner}").trim().to_string()
+            })
+            .into_owned();
     }
     out
 }
@@ -524,14 +534,13 @@ pub fn render_segment_for_fish(
     // 强发声（叫喊/呻吟/耳语）时临时跳过角色常态 default_direction，避免「沉稳/温柔」滤镜压平爆发力或低吟感
     let skip_default_dir = intensity != VocalIntensity::Normal;
     let mut direction_parts: Vec<String> = Vec::new();
-    if !skip_default_dir {
-        if let Some(va) = voice_assignment {
+    if !skip_default_dir
+        && let Some(va) = voice_assignment {
             let dd = va.default_direction.trim();
             if !dd.is_empty() {
                 direction_parts.push(dd.to_string());
             }
         }
-    }
     if !segment.direction.trim().is_empty() {
         direction_parts.push(segment.direction.trim().to_string());
     }

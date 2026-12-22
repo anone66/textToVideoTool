@@ -58,6 +58,7 @@ pub struct SynthesisScheduler {
     pub config: AppConfig,
     pub fish_client: Arc<FishAudioClient>,
     global_halt: Mutex<Option<(String, String)>>,
+    last_proxy_refresh: Mutex<Option<std::time::Instant>>,
 }
 
 impl SynthesisScheduler {
@@ -75,7 +76,19 @@ impl SynthesisScheduler {
             config,
             fish_client,
             global_halt: Mutex::new(None),
+            last_proxy_refresh: Mutex::new(None),
         }
+    }
+
+    pub fn refresh_proxy_debounced(&self) {
+        let mut last = self.last_proxy_refresh.lock();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        let _ = self.fish_client.refresh_proxy_client();
     }
 
     pub fn create_rate_limiter(&self) -> Arc<AdaptiveRateLimiter> {
@@ -460,24 +473,22 @@ impl SynthesisScheduler {
                         return;
                     }
                     if was_paused {
-                        // 从暂停恢复后自动刷新最新系统代理配置，确保恢复网络或打开代理后立刻连通
-                        let _ = sched.fish_client.refresh_proxy_client();
+                        // 从暂停恢复后按冷却防抖刷新最新系统代理配置（避免上百个并发句任务同时重建 TLS 连接池）
+                        sched.refresh_proxy_debounced();
                         network_failures = 0;
                         attempts = 0;
                     }
-                    let acquired = tokio::select! {
-                        _ = gate.wait_cancelled(&ch_id) => false,
-                        _ = lim.acquire() => true,
+                    let permit = tokio::select! {
+                        _ = gate.wait_cancelled(&ch_id) => None,
+                        p = lim.acquire_permit() => Some(p),
                     };
-                    if !acquired {
+                    let Some(_permit) = permit else {
                         return;
-                    }
+                    };
                     if gate.is_cancelled(&ch_id) {
-                        lim.release().await;
                         return;
                     }
                     if gate.is_paused(&ch_id) {
-                        lim.release().await;
                         continue;
                     }
 
@@ -523,7 +534,6 @@ impl SynthesisScheduler {
                     let synth_fut = sched.fish_client.synthesize(&synth_req);
                     let res = tokio::select! {
                         _ = gate.wait_cancelled(&ch_id) => {
-                            lim.release().await;
                             let _ = sched.repo.update_clip_result(
                                 &clip.id,
                                 ClipStatus::Pending,
@@ -537,7 +547,7 @@ impl SynthesisScheduler {
                         r = synth_fut => r,
                     };
 
-                    lim.release().await;
+                    drop(_permit);
 
                     match res {
                         Ok(audio_bytes) => {
@@ -641,8 +651,8 @@ impl SynthesisScheduler {
                                 }
                                 FishErrorKind::Network => {
                                     network_failures += 1;
-                                    // 每次网络失败都重新探测一次最新系统代理（防止用户刚打开/切换代理）
-                                    let _ = sched.fish_client.refresh_proxy_client();
+                                    // 防抖探测最新系统代理（防止并发网络失败同时重建连接池）
+                                    sched.refresh_proxy_debounced();
                                     if network_failures >= 2 {
                                         // 连续无法连接 Fish Audio：自动优雅暂停并保留本句，等待网络/代理恢复后点「继续队列」无缝续传
                                         let _ = sched.repo.update_clip_result(
@@ -659,6 +669,18 @@ impl SynthesisScheduler {
                                         attempts = 0;
                                         network_failures = 0;
                                         continue;
+                                    }
+                                    if attempts >= max_attempts {
+                                        let _ = sched.repo.update_clip_result(
+                                            &clip.id,
+                                            ClipStatus::Failed,
+                                            None,
+                                            None,
+                                            Some(attempts),
+                                            Some(&err.message),
+                                        );
+                                        sum_m.lock().failed_clips += 1;
+                                        return;
                                     }
                                     tokio::select! {
                                         _ = gate.wait_cancelled(&ch_id) => return,

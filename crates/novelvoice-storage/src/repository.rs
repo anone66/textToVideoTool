@@ -264,10 +264,52 @@ impl ProjectRepository {
     }
 
     pub fn ensure_special_characters(&self) -> Result<(), StorageError> {
-        for ch in builtin_special_characters() {
-            self.upsert_character(&ch, true)?;
-        }
-        Ok(())
+        self.db.with_write(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR IGNORE INTO characters (
+                        id, name, aliases_json, gender, age_group, personality,
+                        speech_style, importance, is_special, is_confirmed, color_hex,
+                        appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                )?;
+                for ch in builtin_special_characters() {
+                    let aliases_json =
+                        serde_json::to_string(&ch.aliases).unwrap_or_else(|_| "[]".to_string());
+                    let color = if ch.color_hex.is_empty() {
+                        pick_role_color(&ch.name)
+                    } else {
+                        ch.color_hex.clone()
+                    };
+                    let ref_status = if ch.ref_image_status.is_empty() {
+                        "none"
+                    } else {
+                        ch.ref_image_status.as_str()
+                    };
+                    stmt.execute(params![
+                        ch.id,
+                        ch.name,
+                        aliases_json,
+                        ch.gender.as_str(),
+                        ch.age_group.as_str(),
+                        ch.personality,
+                        ch.speech_style,
+                        ch.importance,
+                        ch.is_special as i32,
+                        ch.is_confirmed as i32,
+                        color,
+                        ch.appearance_prompt,
+                        ch.ref_image_path,
+                        ref_status,
+                        ch.ref_image_error,
+                        ch.ref_image_locked as i32,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     // ---------- Chapters ----------
@@ -422,27 +464,22 @@ impl ProjectRepository {
         let now = utc_now_iso();
         self.db.with_write(|conn| {
             conn.execute(
-                "UPDATE chapters SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, chapter_id],
+                "UPDATE chapters
+                 SET status = ?1,
+                     updated_at = ?2,
+                     error_message = COALESCE(?3, error_message),
+                     summary = COALESCE(?4, summary),
+                     export_path = COALESCE(?5, export_path)
+                 WHERE id = ?6",
+                params![
+                    status.as_str(),
+                    now,
+                    error_message,
+                    summary,
+                    export_path,
+                    chapter_id
+                ],
             )?;
-            if let Some(err) = error_message {
-                conn.execute(
-                    "UPDATE chapters SET error_message = ?1 WHERE id = ?2",
-                    params![err, chapter_id],
-                )?;
-            }
-            if let Some(sum) = summary {
-                conn.execute(
-                    "UPDATE chapters SET summary = ?1 WHERE id = ?2",
-                    params![sum, chapter_id],
-                )?;
-            }
-            if let Some(exp) = export_path {
-                conn.execute(
-                    "UPDATE chapters SET export_path = ?1 WHERE id = ?2",
-                    params![exp, chapter_id],
-                )?;
-            }
             Ok(())
         })
     }
@@ -455,32 +492,32 @@ impl ProjectRepository {
         timeline_path: Option<&str>,
         visual_status: Option<&str>,
     ) -> Result<(), StorageError> {
+        if subtitle_srt_path.is_none()
+            && subtitle_lrc_path.is_none()
+            && timeline_path.is_none()
+            && visual_status.is_none()
+        {
+            return Ok(());
+        }
         let now = utc_now_iso();
         self.db.with_write(|conn| {
-            if let Some(p) = subtitle_srt_path {
-                conn.execute(
-                    "UPDATE chapters SET subtitle_srt_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![p, now, chapter_id],
-                )?;
-            }
-            if let Some(p) = subtitle_lrc_path {
-                conn.execute(
-                    "UPDATE chapters SET subtitle_lrc_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![p, now, chapter_id],
-                )?;
-            }
-            if let Some(p) = timeline_path {
-                conn.execute(
-                    "UPDATE chapters SET timeline_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![p, now, chapter_id],
-                )?;
-            }
-            if let Some(vs) = visual_status {
-                conn.execute(
-                    "UPDATE chapters SET visual_status = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![vs, now, chapter_id],
-                )?;
-            }
+            conn.execute(
+                "UPDATE chapters
+                 SET subtitle_srt_path = COALESCE(?1, subtitle_srt_path),
+                     subtitle_lrc_path = COALESCE(?2, subtitle_lrc_path),
+                     timeline_path = COALESCE(?3, timeline_path),
+                     visual_status = COALESCE(?4, visual_status),
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    subtitle_srt_path,
+                    subtitle_lrc_path,
+                    timeline_path,
+                    visual_status,
+                    now,
+                    chapter_id
+                ],
+            )?;
             Ok(())
         })
     }
@@ -489,6 +526,21 @@ impl ProjectRepository {
         self.db.with_write(|conn| {
             conn.execute("DELETE FROM chapters WHERE id = ?1", params![chapter_id])?;
             Ok(())
+        })
+    }
+
+    /// 轻量聚合统计章节总数、已完成章数与总字数（避免加载全部章节正文字段）。
+    pub fn summarize_chapter_stats(&self) -> Result<(usize, usize, i64), StorageError> {
+        self.db.with_read(|conn| {
+            let (total, done, chars): (i64, i64, i64) = conn.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(char_count), 0)
+                 FROM chapters",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            Ok((total.max(0) as usize, done.max(0) as usize, chars))
         })
     }
 
@@ -741,37 +793,33 @@ impl ProjectRepository {
         ref_image_error: Option<&str>,
         ref_image_locked: Option<bool>,
     ) -> Result<(), StorageError> {
+        if appearance_prompt.is_none()
+            && ref_image_path.is_none()
+            && ref_image_status.is_none()
+            && ref_image_error.is_none()
+            && ref_image_locked.is_none()
+        {
+            return Ok(());
+        }
+        let locked_int = ref_image_locked.map(|b| b as i32);
         self.db.with_write(|conn| {
-            if let Some(ap) = appearance_prompt {
-                conn.execute(
-                    "UPDATE characters SET appearance_prompt = ?1 WHERE id = ?2",
-                    params![ap, character_id],
-                )?;
-            }
-            if let Some(rp) = ref_image_path {
-                conn.execute(
-                    "UPDATE characters SET ref_image_path = ?1 WHERE id = ?2",
-                    params![rp, character_id],
-                )?;
-            }
-            if let Some(st) = ref_image_status {
-                conn.execute(
-                    "UPDATE characters SET ref_image_status = ?1 WHERE id = ?2",
-                    params![st, character_id],
-                )?;
-            }
-            if let Some(err) = ref_image_error {
-                conn.execute(
-                    "UPDATE characters SET ref_image_error = ?1 WHERE id = ?2",
-                    params![err, character_id],
-                )?;
-            }
-            if let Some(locked) = ref_image_locked {
-                conn.execute(
-                    "UPDATE characters SET ref_image_locked = ?1 WHERE id = ?2",
-                    params![locked as i32, character_id],
-                )?;
-            }
+            conn.execute(
+                "UPDATE characters
+                 SET appearance_prompt = COALESCE(?1, appearance_prompt),
+                     ref_image_path = COALESCE(?2, ref_image_path),
+                     ref_image_status = COALESCE(?3, ref_image_status),
+                     ref_image_error = COALESCE(?4, ref_image_error),
+                     ref_image_locked = COALESCE(?5, ref_image_locked)
+                 WHERE id = ?6",
+                params![
+                    appearance_prompt,
+                    ref_image_path,
+                    ref_image_status,
+                    ref_image_error,
+                    locked_int,
+                    character_id
+                ],
+            )?;
             Ok(())
         })
     }
@@ -1174,21 +1222,24 @@ impl ProjectRepository {
         let now = utc_now_iso();
         self.db.with_write(|conn| {
             conn.execute(
-                "UPDATE clips SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, clip_id],
+                "UPDATE clips
+                 SET status = ?1,
+                     updated_at = ?2,
+                     file_path = COALESCE(?3, file_path),
+                     duration_sec = COALESCE(?4, duration_sec),
+                     retry_count = COALESCE(?5, retry_count),
+                     error_message = COALESCE(?6, error_message)
+                 WHERE id = ?7",
+                params![
+                    status.as_str(),
+                    now,
+                    file_path,
+                    duration_sec,
+                    retry_count,
+                    error_message,
+                    clip_id
+                ],
             )?;
-            if let Some(fp) = file_path {
-                conn.execute("UPDATE clips SET file_path = ?1 WHERE id = ?2", params![fp, clip_id])?;
-            }
-            if let Some(dur) = duration_sec {
-                conn.execute("UPDATE clips SET duration_sec = ?1 WHERE id = ?2", params![dur, clip_id])?;
-            }
-            if let Some(rc) = retry_count {
-                conn.execute("UPDATE clips SET retry_count = ?1 WHERE id = ?2", params![rc, clip_id])?;
-            }
-            if let Some(err) = error_message {
-                conn.execute("UPDATE clips SET error_message = ?1 WHERE id = ?2", params![err, clip_id])?;
-            }
             Ok(())
         })
     }
@@ -1571,27 +1622,22 @@ impl ProjectRepository {
         let now = utc_now_iso();
         self.db.with_write(|conn| {
             conn.execute(
-                "UPDATE storyboard_shots SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                params![status.as_str(), now, shot_id],
+                "UPDATE storyboard_shots
+                 SET status = ?1,
+                     updated_at = ?2,
+                     image_path = COALESCE(?3, image_path),
+                     cache_key = COALESCE(?4, cache_key),
+                     error_message = COALESCE(?5, error_message)
+                 WHERE id = ?6",
+                params![
+                    status.as_str(),
+                    now,
+                    image_path,
+                    cache_key,
+                    error_message,
+                    shot_id
+                ],
             )?;
-            if let Some(ip) = image_path {
-                conn.execute(
-                    "UPDATE storyboard_shots SET image_path = ?1 WHERE id = ?2",
-                    params![ip, shot_id],
-                )?;
-            }
-            if let Some(ck) = cache_key {
-                conn.execute(
-                    "UPDATE storyboard_shots SET cache_key = ?1 WHERE id = ?2",
-                    params![ck, shot_id],
-                )?;
-            }
-            if let Some(err) = error_message {
-                conn.execute(
-                    "UPDATE storyboard_shots SET error_message = ?1 WHERE id = ?2",
-                    params![err, shot_id],
-                )?;
-            }
             Ok(())
         })
     }
@@ -1665,12 +1711,12 @@ impl ProjectManager {
         default_bgm_id: &str,
         bgm_volume_db: f64,
     ) -> Result<(Book, ProjectRepository), StorageError> {
-        let raw_hex = format!("{:032x}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos());
-        let project_id = format!("prj_{}", &raw_hex[raw_hex.len().saturating_sub(10)..]);
-        let pdir = self.paths.project_dir(&project_id);
+        let raw_hex = uuid::Uuid::new_v4().simple().to_string();
+        let project_id = format!("prj_{}", &raw_hex[..10]);
+        let pdir = self
+            .paths
+            .safe_project_dir(&project_id)
+            .map_err(StorageError::Message)?;
         fs::create_dir_all(pdir.join("source"))?;
         fs::create_dir_all(pdir.join("cache").join("clips"))?;
         let exports_dir = pdir.join("exports");
@@ -1701,7 +1747,11 @@ impl ProjectManager {
     }
 
     pub fn open_project(&self, project_id: &str) -> Result<(Book, ProjectRepository), StorageError> {
-        let db_path = self.paths.project_dir(project_id).join("project.db");
+        let pdir = self
+            .paths
+            .safe_project_dir(project_id)
+            .map_err(StorageError::Message)?;
+        let db_path = pdir.join("project.db");
         if !db_path.is_file() {
             return Err(StorageError::Message(format!(
                 "找不到项目数据库: {}",
@@ -1741,12 +1791,7 @@ impl ProjectManager {
         let book = repo
             .get_book()?
             .ok_or_else(|| StorageError::Message("无 book 记录".to_string()))?;
-        let chapters = repo.list_chapters()?;
-        let done_count = chapters
-            .iter()
-            .filter(|c| c.status == ChapterStatus::Done)
-            .count();
-        let total_chars: i64 = chapters.iter().map(|c| i64::from(c.char_count)).sum();
+        let (chapter_count, done_count, total_chars) = repo.summarize_chapter_stats()?;
         let (
             llm_prompt_tokens,
             llm_cached_tokens,
@@ -1760,7 +1805,7 @@ impl ProjectManager {
             title: book.title,
             author: book.author,
             db_path: db_path.to_string_lossy().to_string(),
-            chapter_count: chapters.len(),
+            chapter_count,
             done_count,
             total_chars,
             llm_prompt_tokens,
@@ -1776,7 +1821,10 @@ impl ProjectManager {
     }
 
     pub fn delete_project(&self, project_id: &str, keep_exports: bool) -> Result<(), StorageError> {
-        let pdir = self.paths.project_dir(project_id);
+        let pdir = self
+            .paths
+            .safe_project_dir(project_id)
+            .map_err(StorageError::Message)?;
         if !pdir.exists() {
             return Ok(());
         }

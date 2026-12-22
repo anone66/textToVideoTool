@@ -333,11 +333,14 @@ export interface AppConfig {
 export interface FishModelInfo {
   id: string;
   label: string;
+  price_per_m_bytes_usd?: number;
   is_free?: boolean;
-  description?: string;
-  recommended_concurrency?: number;
-  recommended_interval_ms?: number;
+  supports_scoped_tags?: boolean;
+  supports_natural_direction?: boolean;
   allowed_latencies?: string[];
+  default_concurrency?: number;
+  default_min_interval_ms?: number;
+  notes?: string;
 }
 
 export interface LlmPreset {
