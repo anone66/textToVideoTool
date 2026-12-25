@@ -741,12 +741,17 @@ async fn audition_voice(
         format!("[{}] {raw_text}", clean_dir.trim())
     };
 
+    let effective_speed = if state.catalog.fish_model_supports_custom_prosody(&model) {
+        speed
+    } else {
+        1.0
+    };
     let safe_latency = client.resolve_safe_latency(&model, &cfg.fish.latency);
     let cache_key = compute_clip_cache_key(&ClipCacheKeyInput {
         rendered_text: &tts_text,
         reference_id: &ref_id,
         fish_model: &model,
-        speed,
+        speed: effective_speed,
         volume_db: 0.0,
         latency: &safe_latency,
         normalize: cfg.fish.normalize,
@@ -767,7 +772,7 @@ async fn audition_voice(
                 text: tts_text,
                 reference_id: ref_id.clone(),
                 model_id: Some(model.clone()),
-                speed,
+                speed: effective_speed,
                 step_label: format!(
                     "角色试听 · {}",
                     if display_name.is_empty() {

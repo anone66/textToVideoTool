@@ -172,6 +172,20 @@ impl ResourceCatalog {
             .cloned()
     }
 
+    /// Fish Audio 免费模型（如 `s3-pro-free`、`s2.1-pro-free`）不支持自定义 `prosody.speed` / `prosody.volume`，
+    /// 传入非默认值会直接返回 HTTP 400。
+    pub fn fish_model_supports_custom_prosody(&self, model_id: &str) -> bool {
+        if let Some(info) = self.get_fish_model_info(model_id) {
+            if let Some(supported) = info.get("supports_custom_prosody").and_then(Value::as_bool) {
+                return supported;
+            }
+            if info.get("is_free").and_then(Value::as_bool).unwrap_or(false) {
+                return false;
+            }
+        }
+        !model_id.trim().ends_with("-free")
+    }
+
     pub fn valid_fish_model_ids(&self) -> HashSet<String> {
         self.parsed.valid_fish_model_ids.clone()
     }

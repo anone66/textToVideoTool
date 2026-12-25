@@ -46,10 +46,11 @@ function parseIdList(csv: string): string[] {
 }
 
 export function RolesPage() {
-  const { activeProject, config, saveConfig, refreshActiveProject, playSingle, notify } =
+  const { activeProject, bootstrap, config, saveConfig, refreshActiveProject, playSingle, notify } =
     useAppStore(
       useShallow((s) => ({
         activeProject: s.activeProject,
+        bootstrap: s.bootstrap,
         config: s.config,
         saveConfig: s.saveConfig,
         refreshActiveProject: s.refreshActiveProject,
@@ -57,6 +58,13 @@ export function RolesPage() {
         notify: s.notify,
       }))
     );
+
+  const activeFishModel =
+    activeProject?.book.fish_model || config?.fish.model || "s3-pro-free";
+  const activeFishModelInfo = bootstrap?.fish_models.find((m) => m.id === activeFishModel);
+  const supportsCustomProsody =
+    activeFishModelInfo?.supports_custom_prosody ??
+    !(activeFishModelInfo?.is_free || activeFishModel.endsWith("-free"));
 
   const [viewTab, setViewTab] = useState<"roles" | "pool">("roles");
   const [selectedId, setSelectedId] = useState<string>("narrator");
@@ -900,6 +908,12 @@ export function RolesPage() {
                         onValueChange={setSpeedInput}
                       />
                     </div>
+                    {!supportsCustomProsody && (
+                      <p className="text-[11px] leading-relaxed text-[var(--nv-text-muted)]">
+                        当前模型 <span className="font-mono">{activeFishModel}</span>{" "}
+                        不支持自定义语速，合成时将自动使用默认 1.00x（切换付费模型后生效）。
+                      </p>
+                    )}
                   </div>
                   <label className="space-y-1 text-xs">
                     <span className="font-medium text-[var(--nv-text-muted)]">

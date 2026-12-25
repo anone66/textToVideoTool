@@ -238,6 +238,54 @@ impl FishAudioClient {
         "normal".to_string()
     }
 
+    pub fn build_tts_payload(&self, chosen_model: &str, req: &SynthesizeRequest) -> Value {
+        let safe_latency = self.resolve_safe_latency(
+            chosen_model,
+            req.latency.as_deref().unwrap_or(&self.settings.latency),
+        );
+        let fmt = req.audio_format.as_deref().unwrap_or(&self.settings.format);
+        let eff_temp = req
+            .temperature
+            .unwrap_or(self.settings.temperature)
+            .clamp(0.1, 1.0);
+        let eff_top_p = req.top_p.unwrap_or(self.settings.top_p).clamp(0.1, 1.0);
+
+        let mut payload = json!({
+            "text": req.text,
+            "format": fmt,
+            "latency": safe_latency,
+            "normalize": req.normalize.unwrap_or(self.settings.normalize),
+            "language": req.language.as_deref().unwrap_or(if self.settings.language.is_empty() { "zh" } else { &self.settings.language }),
+            "temperature": (eff_temp * 100.0).round() / 100.0,
+            "top_p": (eff_top_p * 100.0).round() / 100.0,
+        });
+
+        // 免费模型（如 s3-pro-free）不支持自定义 prosody.speed / prosody.volume，直接省略 prosody 字段以使用服务端默认值
+        if self.catalog.fish_model_supports_custom_prosody(chosen_model) {
+            payload["prosody"] = json!({
+                "speed": req.speed.clamp(0.5, 2.0),
+                "volume": req.volume_db,
+            });
+        }
+
+        if !req.reference_id.trim().is_empty() {
+            payload["reference_id"] = json!(req.reference_id.trim());
+        }
+        if fmt == "mp3" {
+            payload["mp3_bitrate"] = json!(req.mp3_bitrate.unwrap_or(self.settings.mp3_bitrate));
+        } else if fmt == "wav" {
+            payload["sample_rate"] = json!(req.sample_rate.unwrap_or(self.settings.sample_rate));
+        }
+        if !req.inline_dict_items.is_empty() {
+            payload["pronunciation_dictionary"] = json!([{"items": req.inline_dict_items}]);
+        }
+        if req.quality_guard.unwrap_or(self.settings.quality_guard) {
+            payload["features"] = json!(["quality-guard"]);
+        }
+
+        payload
+    }
+
     pub async fn synthesize(&self, req: &SynthesizeRequest) -> Result<Vec<u8>, FishError> {
         if self.api_key.is_empty() {
             return Err(FishError::new(
@@ -255,42 +303,7 @@ impl FishAudioClient {
             ));
         }
 
-        let safe_latency = self.resolve_safe_latency(
-            chosen_model,
-            req.latency.as_deref().unwrap_or(&self.settings.latency),
-        );
-        let fmt = req.audio_format.as_deref().unwrap_or(&self.settings.format);
-        let eff_temp = req.temperature.unwrap_or(self.settings.temperature).clamp(0.1, 1.0);
-        let eff_top_p = req.top_p.unwrap_or(self.settings.top_p).clamp(0.1, 1.0);
-
-        let mut payload = json!({
-            "text": req.text,
-            "format": fmt,
-            "latency": safe_latency,
-            "normalize": req.normalize.unwrap_or(self.settings.normalize),
-            "language": req.language.as_deref().unwrap_or(if self.settings.language.is_empty() { "zh" } else { &self.settings.language }),
-            "temperature": (eff_temp * 100.0).round() / 100.0,
-            "top_p": (eff_top_p * 100.0).round() / 100.0,
-            "prosody": {
-                "speed": req.speed.clamp(0.5, 2.0),
-                "volume": req.volume_db,
-            }
-        });
-
-        if !req.reference_id.trim().is_empty() {
-            payload["reference_id"] = json!(req.reference_id.trim());
-        }
-        if fmt == "mp3" {
-            payload["mp3_bitrate"] = json!(req.mp3_bitrate.unwrap_or(self.settings.mp3_bitrate));
-        } else if fmt == "wav" {
-            payload["sample_rate"] = json!(req.sample_rate.unwrap_or(self.settings.sample_rate));
-        }
-        if !req.inline_dict_items.is_empty() {
-            payload["pronunciation_dictionary"] = json!([{"items": req.inline_dict_items}]);
-        }
-        if req.quality_guard.unwrap_or(self.settings.quality_guard) {
-            payload["features"] = json!(["quality-guard"]);
-        }
+        let payload = self.build_tts_payload(chosen_model, req);
 
         let (client, resolved_proxy) = {
             let guard = self.bundle.read();
@@ -755,5 +768,56 @@ impl FishAudioClient {
                 self.resolved_proxy().short_label()
             ),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use novelvoice_infra::PortablePaths;
+
+    fn build_test_client() -> FishAudioClient {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        let catalog = ResourceCatalog::load(paths).unwrap();
+        FishAudioClient::new(
+            "test-key".to_string(),
+            FishSettings::default(),
+            catalog,
+            ProxySettings::default(),
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn free_model_omits_prosody_while_paid_models_include_it() {
+        let client = build_test_client();
+        let req = SynthesizeRequest {
+            text: "测试台词".to_string(),
+            speed: 1.25,
+            volume_db: 3.0,
+            ..Default::default()
+        };
+
+        let free_payload = client.build_tts_payload("s3-pro-free", &req);
+        assert!(
+            free_payload.get("prosody").is_none(),
+            "s3-pro-free 必须省略 prosody 字段以避免 HTTP 400"
+        );
+
+        let paid_payload = client.build_tts_payload("s3-pro", &req);
+        assert_eq!(paid_payload["prosody"]["speed"], json!(1.25));
+        assert_eq!(paid_payload["prosody"]["volume"], json!(3.0));
+
+        let drama_payload = client.build_tts_payload("drama-3", &req);
+        assert_eq!(drama_payload["prosody"]["speed"], json!(1.25));
+        assert_eq!(drama_payload["prosody"]["volume"], json!(3.0));
     }
 }

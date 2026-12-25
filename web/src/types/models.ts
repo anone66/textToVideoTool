@@ -337,6 +337,7 @@ export interface FishModelInfo {
   is_free?: boolean;
   supports_scoped_tags?: boolean;
   supports_natural_direction?: boolean;
+  supports_custom_prosody?: boolean;
   allowed_latencies?: string[];
   default_concurrency?: number;
   default_min_interval_ms?: number;

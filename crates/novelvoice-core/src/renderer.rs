@@ -249,6 +249,12 @@ pub fn resolve_tts_params_for_segments(
         routed_to_drama = true;
     }
 
+    let mut volume_db = base_volume_db;
+    if !catalog.fish_model_supports_custom_prosody(&model_id) {
+        speed = 1.0;
+        volume_db = 0.0;
+    }
+
     let latency = catalog
         .get_fish_model_info(&model_id)
         .and_then(|info| {
@@ -270,7 +276,7 @@ pub fn resolve_tts_params_for_segments(
     EffectiveTtsParams {
         model_id,
         speed,
-        volume_db: base_volume_db,
+        volume_db,
         temperature,
         top_p,
         normalize,
@@ -872,12 +878,12 @@ mod tests {
         };
         assert!(is_short_vocalization_lead(&groan_seg));
 
-        // 默认不静默切付费 drama-3，但开启温度提升 + normalize=false + 略放慢语速
+        // 默认不静默切付费 drama-3，开启温度提升 + normalize=false；免费模型不支持自定义 prosody，语速与音量归一化为默认值
         let p_default = resolve_tts_params_for_segments(
             std::slice::from_ref(&groan_seg),
             "s3-pro-free",
-            1.0,
-            0.0,
+            1.15,
+            2.0,
             &cfg,
             &cat,
         );
@@ -886,9 +892,23 @@ mod tests {
         assert!(p_default.boosted);
         assert!(p_default.temperature >= 0.88);
         assert!(!p_default.normalize);
-        assert!(p_default.speed < 0.95);
+        assert!((p_default.speed - 1.0).abs() < 1e-6);
+        assert!((p_default.volume_db - 0.0).abs() < 1e-6);
 
-        // 用户主动开启按需路由后切至 drama-3
+        // 付费模型（如 s3-pro）保留自定义语速/音量及呻吟减速增强
+        let p_paid = resolve_tts_params_for_segments(
+            std::slice::from_ref(&groan_seg),
+            "s3-pro",
+            1.0,
+            2.0,
+            &cfg,
+            &cat,
+        );
+        assert_eq!(p_paid.model_id, "s3-pro");
+        assert!(p_paid.speed < 0.95);
+        assert!((p_paid.volume_db - 2.0).abs() < 1e-6);
+
+        // 用户主动开启按需路由后切至 drama-3，同时保留减速增强
         cfg.route_vocalization_to_drama = true;
         let p_drama = resolve_tts_params_for_segments(
             std::slice::from_ref(&groan_seg),
@@ -900,5 +920,6 @@ mod tests {
         );
         assert_eq!(p_drama.model_id, "drama-3");
         assert!(p_drama.routed_to_drama);
+        assert!(p_drama.speed < 0.95);
     }
 }
