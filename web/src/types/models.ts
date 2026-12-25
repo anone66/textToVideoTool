@@ -261,6 +261,7 @@ export interface AudioExportSettings {
   mastering_preset: MasteringPreset;
   ffmpeg_max_threads: number;
   ffmpeg_low_priority: boolean;
+  export_concurrency?: number;
 }
 
 export interface SubtitleSettings {
@@ -552,6 +553,9 @@ export interface ChapterStageProgress {
   synth_status: string;
   fish_chars: number;
   export_status: string;
+  export_percent?: number;
+  export_stage_label?: string;
+  export_detail?: string;
   visual_done?: number;
   visual_total?: number;
   visual_status?: string;
@@ -588,6 +592,8 @@ export interface PipelineProgressSnapshot {
   synth_clips_done: number;
   synth_clips_total: number;
   fish_inflight: number;
+  export_inflight?: number;
+  export_concurrency?: number;
   image_inflight?: number;
   fish_chars: number;
   fish_utf8_bytes: number;

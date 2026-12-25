@@ -199,6 +199,8 @@ pub struct AudioExportSettings {
     /// 线程预算：0 表示自动使用逻辑线程数 3/4
     pub ffmpeg_max_threads: i32,
     pub ffmpeg_low_priority: bool,
+    /// 母带导出并行章节数：0 表示按 CPU 核数自动分配（手动范围 1..=16）
+    pub export_concurrency: i32,
 }
 
 impl Default for AudioExportSettings {
@@ -225,6 +227,7 @@ impl Default for AudioExportSettings {
             mastering_preset: MasteringPreset::Broadcast,
             ffmpeg_max_threads: 0,
             ffmpeg_low_priority: true,
+            export_concurrency: 0,
         }
     }
 }

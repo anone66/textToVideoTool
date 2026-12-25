@@ -9,6 +9,7 @@ use tokio::sync::Notify;
 pub enum InflightKind {
     Llm,
     Fish,
+    Export,
     Image,
     Other,
 }
@@ -22,6 +23,7 @@ struct GateInner {
     global_inflight: usize,
     llm_inflight: usize,
     fish_inflight: usize,
+    export_inflight: usize,
     image_inflight: usize,
     ch_inflight: HashMap<String, usize>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -44,6 +46,7 @@ impl TaskControlGate {
                 global_inflight: 0,
                 llm_inflight: 0,
                 fish_inflight: 0,
+                export_inflight: 0,
                 image_inflight: 0,
                 ch_inflight: HashMap::new(),
                 on_change,
@@ -181,6 +184,10 @@ impl TaskControlGate {
         self.inner.lock().fish_inflight
     }
 
+    pub fn export_inflight(&self) -> usize {
+        self.inner.lock().export_inflight
+    }
+
     pub fn image_inflight(&self) -> usize {
         self.inner.lock().image_inflight
     }
@@ -268,6 +275,10 @@ impl TaskControlGate {
         self.track_inflight_kind(chapter_id, InflightKind::Fish)
     }
 
+    pub fn track_export_inflight(self: &Arc<Self>, chapter_id: &str) -> InflightGuard {
+        self.track_inflight_kind(chapter_id, InflightKind::Export)
+    }
+
     pub fn track_image_inflight(self: &Arc<Self>, chapter_id: &str) -> InflightGuard {
         self.track_inflight_kind(chapter_id, InflightKind::Image)
     }
@@ -283,6 +294,7 @@ impl TaskControlGate {
             match kind {
                 InflightKind::Llm => g.llm_inflight += 1,
                 InflightKind::Fish => g.fish_inflight += 1,
+                InflightKind::Export => g.export_inflight += 1,
                 InflightKind::Image => g.image_inflight += 1,
                 InflightKind::Other => {}
             }
@@ -313,6 +325,7 @@ impl Drop for InflightGuard {
             match self.kind {
                 InflightKind::Llm => g.llm_inflight = g.llm_inflight.saturating_sub(1),
                 InflightKind::Fish => g.fish_inflight = g.fish_inflight.saturating_sub(1),
+                InflightKind::Export => g.export_inflight = g.export_inflight.saturating_sub(1),
                 InflightKind::Image => g.image_inflight = g.image_inflight.saturating_sub(1),
                 InflightKind::Other => {}
             }

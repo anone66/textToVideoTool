@@ -455,24 +455,50 @@ export function QueuePage() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-3.5">
-            <div className="flex items-center justify-between text-xs text-[var(--nv-text-muted)]">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <Cpu className="h-3.5 w-3.5 text-emerald-500" />
-                ③ 广播级母带导出
-              </span>
-              <span className="font-semibold tabular-nums text-[var(--nv-text)]">
-                {snap?.export_done_chapters ?? 0} / {snap?.export_total_chapters ?? 0} 章
-              </span>
-            </div>
-            <div className="mt-1.5 text-[11px] text-[var(--nv-text-muted)]">
-              完成 {snap?.done_chapters ?? 0} · 失败 {snap?.failed_chapters ?? 0} · 中止{" "}
-              {snap?.cancelled_chapters ?? 0}
-            </div>
-            <div className="mt-1 truncate text-[10px] text-[var(--nv-text-muted)]">
-              双遍 EBU R128 (-16 LUFS) + -1.5 dBTP + BGM 闪避
-            </div>
-          </div>
+          {(() => {
+            const activeExports = (snap?.chapters ?? []).filter(
+              (c) => c.export_status === "running"
+            );
+            const inflightExp = snap?.export_inflight ?? activeExports.length;
+            const concExp = snap?.export_concurrency ?? 0;
+            const liveExportText = activeExports
+              .map(
+                (c) =>
+                  `#${String(c.chapter_index).padStart(3, "0")} ${c.export_stage_label || "导出中"} ${c.export_percent ?? 0}%`
+              )
+              .join(" · ");
+            return (
+              <div className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-3.5">
+                <div className="flex items-center justify-between text-xs text-[var(--nv-text-muted)]">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Cpu className="h-3.5 w-3.5 text-emerald-500" />
+                    ③ 广播级母带导出
+                  </span>
+                  <span className="font-semibold tabular-nums text-[var(--nv-text)]">
+                    {snap?.export_done_chapters ?? 0} / {snap?.export_total_chapters ?? 0} 章
+                  </span>
+                </div>
+                <div className="mt-1.5 flex items-center justify-between text-[11px] tabular-nums">
+                  <span className="text-[var(--nv-text-muted)]">
+                    并行：{inflightExp}
+                    {concExp > 0 ? ` / ${concExp}` : ""} 章
+                  </span>
+                  <span className="text-[var(--nv-text-muted)]">
+                    完成 {snap?.done_chapters ?? 0} · 失败 {snap?.failed_chapters ?? 0}
+                    {(snap?.cancelled_chapters ?? 0) > 0
+                      ? ` · 中止 ${snap?.cancelled_chapters}`
+                      : ""}
+                  </span>
+                </div>
+                <div
+                  className="mt-1 truncate text-[10px] tabular-nums text-[var(--nv-text-muted)]"
+                  title={liveExportText || "双遍 EBU R128 (-16 LUFS) + -1.5 dBTP + BGM 闪避"}
+                >
+                  {liveExportText || "双遍 EBU R128 (-16 LUFS) + -1.5 dBTP + BGM 闪避"}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="rounded-xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-3.5">
             <div className="flex items-center justify-between text-xs text-[var(--nv-text-muted)]">
@@ -524,6 +550,10 @@ export function QueuePage() {
                   : ch.synth_total > 0
                     ? Math.round((ch.synth_done / ch.synth_total) * 100)
                     : 0;
+              const exportPct =
+                ch.export_status === "done" || ch.export_status === "skipped"
+                  ? 100
+                  : Math.max(0, Math.min(100, ch.export_percent ?? 0));
               const llmBadge = SUB_STAGE_BADGE[ch.llm_status] ?? SUB_STAGE_BADGE.pending;
               const synthBadge = SUB_STAGE_BADGE[ch.synth_status] ?? SUB_STAGE_BADGE.pending;
               const exportBadge = SUB_STAGE_BADGE[ch.export_status] ?? SUB_STAGE_BADGE.pending;
@@ -559,8 +589,8 @@ export function QueuePage() {
                     </div>
                   </div>
 
-                  {/* 双轨进度条：LLM 批注 + Fish 语音 */}
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {/* 三轨进度条：LLM 批注 + Fish 语音 + 广播级母带 */}
+                  <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
                     <div className="rounded-lg border border-[var(--nv-border)]/70 bg-[var(--nv-surface)] px-2.5 py-2 space-y-1.5">
                       <div className="flex items-center justify-between gap-1 text-[11px]">
                         <span className="inline-flex items-center gap-1 font-medium text-[var(--nv-text)]">
@@ -620,21 +650,60 @@ export function QueuePage() {
                         />
                       </div>
                     </div>
+
+                    <div className="rounded-lg border border-[var(--nv-border)]/70 bg-[var(--nv-surface)] px-2.5 py-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-1 text-[11px]">
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--nv-text)]">
+                          <Cpu className="h-3 w-3 text-emerald-500" />
+                          广播级母带
+                        </span>
+                        <div className="flex items-center gap-1.5 tabular-nums">
+                          <span className="truncate max-w-[110px] text-[10px] text-[var(--nv-text-muted)]">
+                            {ch.export_status === "running"
+                              ? `${ch.export_stage_label || "处理中"} ${exportPct}%`
+                              : ch.export_status === "done"
+                                ? "100%"
+                                : "—"}
+                          </span>
+                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${exportBadge.cls}`}>
+                            {exportBadge.label}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-[var(--nv-canvas)]">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            ch.export_status === "paused"
+                              ? "bg-amber-500"
+                              : ch.export_status === "failed"
+                                ? "bg-red-500"
+                                : "bg-emerald-500"
+                          }`}
+                          style={{ width: `${exportPct}%` }}
+                        />
+                      </div>
+                    </div>
                   </div>
 
                   {/* 底部状态明细与单章独立控制 */}
                   <div className="flex items-center justify-between gap-2 text-xs text-[var(--nv-text-muted)]">
                     <div className="flex min-w-0 items-center gap-2">
-                      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${exportBadge.cls}`}>
-                        母带：{exportBadge.label}
-                      </span>
                       {(ch.visual_total ?? 0) > 0 && (
                         <span className="shrink-0 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-500">
                           分镜：{ch.visual_done ?? 0}/{ch.visual_total}
                         </span>
                       )}
-                      <span className="truncate" title={ch.detail}>
-                        {ch.detail}
+                      <span
+                        className="truncate"
+                        title={
+                          ch.export_status === "running" && ch.export_detail
+                            ? ch.export_detail
+                            : ch.detail
+                        }
+                      >
+                        {ch.export_status === "running" && ch.export_detail
+                          ? `${ch.export_detail} (${exportPct}%)`
+                          : ch.detail}
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">

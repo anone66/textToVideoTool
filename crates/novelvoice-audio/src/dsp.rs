@@ -454,14 +454,31 @@ pub fn mix_bgm_with_ducking(
 
 /// 测量立体声 `f32` 音频的 EBU R128 集成响度（LUFS）与 4x 过采样真峰值（dBTP）。
 pub fn measure_loudness_lufs_and_true_peak(buf: &AudioBufferF32) -> Result<(f64, f64), AudioError> {
+    measure_loudness_lufs_and_true_peak_with_progress(buf, None)
+}
+
+fn measure_loudness_lufs_and_true_peak_with_progress(
+    buf: &AudioBufferF32,
+    on_progress: Option<&dyn Fn(usize, usize)>,
+) -> Result<(f64, f64), AudioError> {
     if buf.samples.is_empty() || buf.sample_rate == 0 {
         return Ok((-70.0, -70.0));
     }
     let mut meter = EbuR128::new(2, buf.sample_rate, Mode::I | Mode::TRUE_PEAK)
         .map_err(|e| AudioError::Message(format!("初始化 EBU R128 响度计失败：{e:?}")))?;
-    meter
-        .add_frames_f32(&buf.samples)
-        .map_err(|e| AudioError::Message(format!("EBU R128 测量失败：{e:?}")))?;
+
+    let chunk_samples = (buf.sample_rate as usize).max(1) * 5 * 2; // 每 5 秒上报一次进度
+    let total_samples = buf.samples.len();
+    let mut done_samples = 0usize;
+    for chunk in buf.samples.chunks(chunk_samples) {
+        meter
+            .add_frames_f32(chunk)
+            .map_err(|e| AudioError::Message(format!("EBU R128 测量失败：{e:?}")))?;
+        done_samples += chunk.len();
+        if let Some(cb) = on_progress {
+            cb(done_samples, total_samples);
+        }
+    }
 
     let lufs = meter.loudness_global().unwrap_or(-70.0);
     let tp_l = meter.true_peak(0).unwrap_or(0.0);
@@ -481,13 +498,39 @@ pub fn master_ebu_r128_two_pass(
     ceiling_dbtp: f64,
     apply_loudness_norm: bool,
 ) -> Result<(f64, f64), AudioError> {
+    master_ebu_r128_two_pass_with_progress(buf, target_lufs, ceiling_dbtp, apply_loudness_norm, None)
+}
+
+pub type MasteringProgressCallback<'a> = &'a dyn Fn(u8, &str);
+
+/// 带细粒度进度回调的双遍 EBU R128 母带处理（`progress_pct` 范围 `0..=100`）。
+pub fn master_ebu_r128_two_pass_with_progress(
+    buf: &mut AudioBufferF32,
+    target_lufs: f64,
+    ceiling_dbtp: f64,
+    apply_loudness_norm: bool,
+    on_progress: Option<MasteringProgressCallback<'_>>,
+) -> Result<(f64, f64), AudioError> {
     if buf.samples.is_empty() || buf.sample_rate == 0 {
         return Ok((-70.0, -70.0));
     }
 
     if apply_loudness_norm {
-        let (measured_lufs, _) = measure_loudness_lufs_and_true_peak(buf)?;
+        if let Some(cb) = on_progress {
+            cb(0, "EBU R128 第一遍响度扫描...");
+        }
+        let pass1_cb = |done: usize, total: usize| {
+            if let Some(cb) = on_progress {
+                let pct = ((done as u64 * 40) / total.max(1) as u64).min(40) as u8;
+                cb(pct, "EBU R128 第一遍响度扫描...");
+            }
+        };
+        let (measured_lufs, _) =
+            measure_loudness_lufs_and_true_peak_with_progress(buf, Some(&pass1_cb))?;
         if measured_lufs.is_finite() && measured_lufs > -60.0 {
+            if let Some(cb) = on_progress {
+                cb(45, "施加线性增益对齐 -16.0 LUFS...");
+            }
             let gain_db = (target_lufs - measured_lufs).clamp(-18.0, 18.0);
             let linear_gain = 10.0_f32.powf((gain_db as f32) / 20.0);
             for s in &mut buf.samples {
@@ -496,22 +539,38 @@ pub fn master_ebu_r128_two_pass(
         }
     }
 
+    if let Some(cb) = on_progress {
+        cb(55, "执行 -1.5 dBTP 真峰值限幅...");
+    }
     // 透明 Lookahead 峰值限制器（保护 MP3 编码余量，防间样本削波）
     let ceiling = 10.0_f32.powf((ceiling_dbtp as f32) / 20.0).min(0.95);
     apply_transparent_peak_limiter(buf, ceiling);
 
     // 若 4x 过采样真峰值因间样本略超上限，再补一次极轻线性微调确保严格 <= ceiling_dbtp
     // 线性恒定缩放对 LUFS 与 dBTP 的平移量完全等于 trim_db，无需再做第 3 遍全章扫描
-    let (final_lufs, final_tp_db) = measure_loudness_lufs_and_true_peak(buf)?;
+    let pass2_cb = |done: usize, total: usize| {
+        if let Some(cb) = on_progress {
+            let pct = 65 + ((done as u64 * 33) / total.max(1) as u64).min(33) as u8;
+            cb(pct, "EBU R128 第二遍真峰值复核...");
+        }
+    };
+    let (final_lufs, final_tp_db) =
+        measure_loudness_lufs_and_true_peak_with_progress(buf, Some(&pass2_cb))?;
     if final_tp_db > ceiling_dbtp + 0.05 {
         let trim_db = ceiling_dbtp - final_tp_db;
         let trim_lin = 10.0_f32.powf((trim_db as f32) / 20.0);
         for s in &mut buf.samples {
             *s *= trim_lin;
         }
+        if let Some(cb) = on_progress {
+            cb(100, "EBU R128 母带归一完成");
+        }
         return Ok((final_lufs + trim_db, final_tp_db + trim_db));
     }
 
+    if let Some(cb) = on_progress {
+        cb(100, "EBU R128 母带归一完成");
+    }
     Ok((final_lufs, final_tp_db))
 }
 

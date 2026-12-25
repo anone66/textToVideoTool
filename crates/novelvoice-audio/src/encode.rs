@@ -68,6 +68,18 @@ pub fn encode_mp3_with_lyrics(
     meta: Option<&AudioMetadata>,
     lyrics_cues: Option<&[SubtitleCue]>,
 ) -> Result<(), AudioError> {
+    encode_mp3_with_lyrics_progress(buf, output_path, bitrate_kbps, meta, lyrics_cues, None)
+}
+
+/// 带分块编码进度回调的 LAME MP3 导出：`on_chunk(done_frames, total_frames)`。
+pub fn encode_mp3_with_lyrics_progress(
+    buf: &AudioBufferF32,
+    output_path: &Path,
+    bitrate_kbps: u32,
+    meta: Option<&AudioMetadata>,
+    lyrics_cues: Option<&[SubtitleCue]>,
+    on_chunk: Option<&dyn Fn(usize, usize)>,
+) -> Result<(), AudioError> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -97,6 +109,8 @@ pub fn encode_mp3_with_lyrics(
     // 分块抖动 + 分块编码，避免超大章节一次性分配数百 MB `Vec<i16>` 与 MP3 缓冲
     let chunk_frames = 44100 * 4; // 每次 4 秒
     let chunk_samples = chunk_frames * 2;
+    let total_frames = (buf.samples.len() / 2).max(1);
+    let mut done_frames = 0usize;
     let out_cap = mp3lame_encoder::max_required_buffer_size(chunk_frames);
     let mut out_buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); out_cap];
     let mut pcm_chunk: Vec<i16> = Vec::with_capacity(chunk_samples);
@@ -111,6 +125,10 @@ pub fn encode_mp3_with_lyrics(
         if written > 0 {
             let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, written) };
             file.write_all(bytes)?;
+        }
+        done_frames = (done_frames + chunk.len() / 2).min(total_frames);
+        if let Some(cb) = on_chunk {
+            cb(done_frames, total_frames);
         }
     }
 
@@ -135,6 +153,15 @@ pub fn encode_mp3_with_lyrics(
 
 /// 导出 16-bit PCM 标准立体声 WAV（分块 TPDF 抖动，原子写入）。
 pub fn encode_wav(buf: &AudioBufferF32, output_path: &Path) -> Result<(), AudioError> {
+    encode_wav_with_progress(buf, output_path, None)
+}
+
+/// 带分块编码进度回调的 WAV 导出：`on_chunk(done_frames, total_frames)`。
+pub fn encode_wav_with_progress(
+    buf: &AudioBufferF32,
+    output_path: &Path,
+    on_chunk: Option<&dyn Fn(usize, usize)>,
+) -> Result<(), AudioError> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -148,6 +175,8 @@ pub fn encode_wav(buf: &AudioBufferF32, output_path: &Path) -> Result<(), AudioE
     let mut writer = hound::WavWriter::create(&tmp_path, spec)
         .map_err(|e| AudioError::Message(format!("创建 WAV 文件失败：{e}")))?;
     let chunk_samples = 44100 * 4 * 2;
+    let total_frames = (buf.samples.len() / 2).max(1);
+    let mut done_frames = 0usize;
     let mut pcm_chunk: Vec<i16> = Vec::with_capacity(chunk_samples);
     let mut dither_state: u64 = 0x9E37_79B9_7F4A_7C15;
     for chunk in buf.samples.chunks(chunk_samples) {
@@ -156,6 +185,10 @@ pub fn encode_wav(buf: &AudioBufferF32, output_path: &Path) -> Result<(), AudioE
             writer
                 .write_sample(sample)
                 .map_err(|e| AudioError::Message(format!("写入 WAV 采样失败：{e}")))?;
+        }
+        done_frames = (done_frames + chunk.len() / 2).min(total_frames);
+        if let Some(cb) = on_chunk {
+            cb(done_frames, total_frames);
         }
     }
     writer

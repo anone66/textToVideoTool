@@ -9,15 +9,18 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::decode::{AudioBufferF32, AudioError, decode_audio_to_f32_stereo};
 use crate::dsp::{
     ClipDspProfile, TARGET_SAMPLE_RATE, dsp_profile_for_segment, level_clip_rms_with_profile,
-    master_ebu_r128_two_pass, mix_bgm_with_ducking_in_place, resample_stereo,
+    master_ebu_r128_two_pass_with_progress, mix_bgm_with_ducking_in_place, resample_stereo,
     trim_silence_and_fade_with_profile,
 };
-use crate::encode::{AudioMetadata, encode_mp3_with_lyrics, encode_wav};
+use crate::encode::{
+    AudioMetadata, encode_mp3_with_lyrics_progress, encode_wav_with_progress,
+};
 use crate::subtitle::{
     allocate_clip_group_timings, build_subtitle_cues, write_lrc_file, write_srt_file,
 };
@@ -72,6 +75,41 @@ pub fn resolve_worker_threads(configured: i32) -> usize {
         (configured as usize).clamp(1, total)
     }
 }
+
+/// 按 CPU 核数计算默认母带导出并行章节数（2 核→1，4 核→2，8 核→4，12+ 核→6），
+/// 在充分释放多核 R128 / LAME MP3 吞吐的同时避免长章节浮点缓冲撑爆内存。
+pub fn default_export_concurrency() -> usize {
+    let total = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if total <= 2 {
+        1
+    } else {
+        (total / 2).clamp(2, 6)
+    }
+}
+
+/// 解析母带导出并行章节数：`configured <= 0` 为按 CPU 核数自动分配，否则限制在 `1..=16`。
+pub fn resolve_export_concurrency(configured: i32) -> usize {
+    if configured <= 0 {
+        default_export_concurrency()
+    } else {
+        (configured as usize).clamp(1, 16)
+    }
+}
+
+/// 单章母带导出实时细粒度进度事件。
+#[derive(Debug, Clone)]
+pub struct ExportProgress {
+    pub phase: &'static str,
+    pub phase_label: &'static str,
+    pub percent: u8,
+    pub step_done: usize,
+    pub step_total: usize,
+    pub detail: String,
+}
+
+pub type ExportProgressHook = Arc<dyn Fn(ExportProgress) + Send + Sync>;
 
 fn extract_paragraph_key(segment_id: &str) -> Option<&str> {
     para_key_re()
@@ -220,6 +258,51 @@ impl AudioEngine {
         speaker_names: Option<&HashMap<String, String>>,
         subtitle_settings: Option<&SubtitleSettings>,
     ) -> Result<AssembleResult, AudioError> {
+        Self::assemble_chapter_with_progress(
+            segments,
+            clips_by_segment,
+            output_path,
+            export_settings,
+            mix_plan,
+            meta,
+            thread_budget,
+            speaker_names,
+            subtitle_settings,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_chapter_with_progress(
+        segments: &[Segment],
+        clips_by_segment: &HashMap<String, Clip>,
+        output_path: &Path,
+        export_settings: &AudioExportSettings,
+        mix_plan: Option<&AudioMixPlan>,
+        meta: &AudioMetadata,
+        thread_budget: Option<usize>,
+        speaker_names: Option<&HashMap<String, String>>,
+        subtitle_settings: Option<&SubtitleSettings>,
+        on_progress: Option<ExportProgressHook>,
+    ) -> Result<AssembleResult, AudioError> {
+        let emit_progress = |phase: &'static str,
+                             phase_label: &'static str,
+                             percent: u8,
+                             step_done: usize,
+                             step_total: usize,
+                             detail: String| {
+            if let Some(cb) = &on_progress {
+                cb(ExportProgress {
+                    phase,
+                    phase_label,
+                    percent: percent.min(100),
+                    step_done,
+                    step_total,
+                    detail,
+                });
+            }
+        };
+
         let default_plan = AudioMixPlan {
             bgm_volume_db: export_settings.bgm_default_volume_db,
             fade_in_sec: export_settings.bgm_fade_in_sec,
@@ -348,6 +431,17 @@ impl AudioEngine {
         }
 
         // 2. 多核并发解码、高精度重采样、按发声类型自适应气口裁剪与片段级 RMS 温和均衡
+        let total_clips = unique_clips.len();
+        emit_progress(
+            "decoding",
+            "解码预处理",
+            1,
+            0,
+            total_clips,
+            format!("解码预处理 0/{total_clips} 片段"),
+        );
+        let decoded_counter = AtomicUsize::new(0);
+        let decode_stride = (total_clips / 25).max(1);
         let workers = thread_budget
             .unwrap_or_else(|| resolve_worker_threads(export_settings.ffmpeg_max_threads))
             .max(1);
@@ -370,6 +464,18 @@ impl AudioEngine {
                     if level_loudness {
                         level_clip_rms_with_profile(&mut buf, profile);
                     }
+                    let done = decoded_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done == 1 || done == total_clips || done.is_multiple_of(decode_stride) {
+                        let pct = 1 + ((done * 34) / total_clips.max(1)).min(34) as u8;
+                        emit_progress(
+                            "decoding",
+                            "解码预处理",
+                            pct,
+                            done,
+                            total_clips,
+                            format!("解码预处理 {done}/{total_clips} 片段"),
+                        );
+                    }
                     Ok((path.clone(), buf))
                 })
                 .collect()
@@ -382,6 +488,14 @@ impl AudioEngine {
         }
 
         // 3. 精确样本级拼接人声轨 + 采样级时间轴记录
+        emit_progress(
+            "splicing",
+            "时间轴拼接",
+            36,
+            0,
+            total_clips,
+            format!("拼接 {total_clips} 段人声与语义停顿..."),
+        );
         let mut total_samples_est = 0usize;
         for item in &timeline {
             match item {
@@ -452,9 +566,29 @@ impl AudioEngine {
                 .is_some_and(|p| p.is_file());
 
         if use_bgm {
+            emit_progress(
+                "bgm_mixing",
+                "BGM 混音",
+                44,
+                0,
+                2,
+                "解码并重采样背景音乐...".to_string(),
+            );
             let bgm_path = plan.fixed_bgm_path.as_ref().unwrap();
             let raw_bgm = decode_audio_to_f32_stereo(bgm_path)?;
             let resampled_bgm = resample_stereo(raw_bgm, TARGET_SAMPLE_RATE)?;
+            emit_progress(
+                "bgm_mixing",
+                "BGM 混音",
+                48,
+                1,
+                2,
+                if plan.enable_auto_ducking {
+                    "执行 BGM 混音与侧链自动闪避...".to_string()
+                } else {
+                    "执行 BGM 淡入淡出混音...".to_string()
+                },
+            );
             mix_bgm_with_ducking_in_place(
                 &mut master_buf,
                 &resampled_bgm,
@@ -464,11 +598,39 @@ impl AudioEngine {
                 plan.tail_hold_sec,
                 plan.enable_auto_ducking,
             );
+            emit_progress(
+                "bgm_mixing",
+                "BGM 混音",
+                52,
+                2,
+                2,
+                "BGM 混音完成".to_string(),
+            );
+        } else {
+            emit_progress(
+                "splicing",
+                "时间轴拼接",
+                52,
+                total_clips,
+                total_clips,
+                "人声轨拼接完成".to_string(),
+            );
         }
 
         // 5. 广播级真双遍 EBU R128 母带归一（-16.0 LUFS / -1.5 dBTP 真峰值限幅）
+        let r128_cb = |sub_pct: u8, msg: &str| {
+            let mapped = 52 + ((sub_pct as u32 * 18) / 100).min(18) as u8;
+            emit_progress(
+                "mastering",
+                "R128 母带",
+                mapped,
+                sub_pct as usize,
+                100,
+                msg.to_string(),
+            );
+        };
         let (final_lufs, final_tp_db) =
-            master_ebu_r128_two_pass(&mut master_buf, -16.0, -1.5, apply_r128)?;
+            master_ebu_r128_two_pass_with_progress(&mut master_buf, -16.0, -1.5, apply_r128, Some(&r128_cb))?;
 
         // 6. 生成单屏字幕条目
         let default_sub = SubtitleSettings::default();
@@ -478,16 +640,70 @@ impl AudioEngine {
         // 7. 编码输出（高品质 LAME MP3 或 TPDF 抖动 WAV；MP3 将 ID3 与歌词合并一次写入）
         let duration_sec = master_buf.duration_sec();
         let duration_ms = (duration_sec * 1000.0).round().max(0.0) as u64;
+        let total_audio_secs = duration_sec.round().max(1.0) as usize;
         let fmt = export_settings.format.to_ascii_lowercase();
+        let sr = master_buf.sample_rate.max(1) as f64;
         match fmt.as_str() {
-            "wav" => encode_wav(&master_buf, output_path)?,
+            "wav" => {
+                emit_progress(
+                    "encoding",
+                    "WAV 编码",
+                    70,
+                    0,
+                    total_audio_secs,
+                    format!("编码 WAV 0s / {total_audio_secs}s"),
+                );
+                let enc_cb = |done_frames: usize, total_frames: usize| {
+                    let pct = 70 + ((done_frames as u64 * 26) / total_frames.max(1) as u64).min(26) as u8;
+                    let done_s = (done_frames as f64 / sr).round() as usize;
+                    emit_progress(
+                        "encoding",
+                        "WAV 编码",
+                        pct,
+                        done_s.min(total_audio_secs),
+                        total_audio_secs,
+                        format!("编码 WAV {}s / {total_audio_secs}s", done_s.min(total_audio_secs)),
+                    );
+                };
+                encode_wav_with_progress(&master_buf, output_path, Some(&enc_cb))?;
+            }
             _ => {
+                emit_progress(
+                    "encoding",
+                    "MP3 编码",
+                    70,
+                    0,
+                    total_audio_secs,
+                    format!("编码 MP3 0s / {total_audio_secs}s ({eff_bitrate}kbps)"),
+                );
+                let enc_cb = |done_frames: usize, total_frames: usize| {
+                    let pct = 70 + ((done_frames as u64 * 26) / total_frames.max(1) as u64).min(26) as u8;
+                    let done_s = (done_frames as f64 / sr).round() as usize;
+                    emit_progress(
+                        "encoding",
+                        "MP3 编码",
+                        pct,
+                        done_s.min(total_audio_secs),
+                        total_audio_secs,
+                        format!(
+                            "编码 MP3 {}s / {total_audio_secs}s ({eff_bitrate}kbps)",
+                            done_s.min(total_audio_secs)
+                        ),
+                    );
+                };
                 let embed_cues = if subtitle_settings.is_some_and(|s| s.embed_mp3_lyrics) {
                     Some(subtitle_cues.as_slice())
                 } else {
                     None
                 };
-                encode_mp3_with_lyrics(&master_buf, output_path, eff_bitrate, Some(meta), embed_cues)?;
+                encode_mp3_with_lyrics_progress(
+                    &master_buf,
+                    output_path,
+                    eff_bitrate,
+                    Some(meta),
+                    embed_cues,
+                    Some(&enc_cb),
+                )?;
             }
         }
 
@@ -495,6 +711,16 @@ impl AudioEngine {
         let mut srt_path = None;
         let mut lrc_path = None;
         if let Some(sub_cfg) = subtitle_settings {
+            if (sub_cfg.export_srt || sub_cfg.export_lrc) && !subtitle_cues.is_empty() {
+                emit_progress(
+                    "finalizing",
+                    "写入字幕",
+                    98,
+                    1,
+                    1,
+                    "导出 .srt / .lrc 精准时间轴字幕...".to_string(),
+                );
+            }
             if sub_cfg.export_srt && !subtitle_cues.is_empty() {
                 let p = output_path.with_extension("srt");
                 write_srt_file(&subtitle_cues, &p)?;
@@ -506,6 +732,15 @@ impl AudioEngine {
                 lrc_path = Some(p);
             }
         }
+
+        emit_progress(
+            "done",
+            "导出完成",
+            100,
+            total_audio_secs,
+            total_audio_secs,
+            format!("完成 · {:.1} LUFS · {:.1} dBTP", final_lufs, final_tp_db),
+        );
 
         Ok(AssembleResult {
             output_path: output_path.to_path_buf(),

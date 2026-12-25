@@ -17,8 +17,9 @@ pub use dsp::{
 };
 pub use encode::{AudioMetadata, encode_mp3, encode_wav, write_mp3_id3_tags, write_mp3_lyrics_tags};
 pub use engine::{
-    AssembleResult, AudioEngine, AudioMixPlan, batch_export_chapters_structured,
-    default_worker_threads, resolve_worker_threads, sanitize_filename,
+    AssembleResult, AudioEngine, AudioMixPlan, ExportProgress, ExportProgressHook,
+    batch_export_chapters_structured, default_export_concurrency, default_worker_threads,
+    resolve_export_concurrency, resolve_worker_threads, sanitize_filename,
 };
 pub use export_bundle::{
     BundleExportOptions, ChapterBundleResult, canvas_dimensions_for_aspect_ratio,
@@ -219,5 +220,99 @@ mod tests {
         let tag_sub = Tag::read_from_path(&out_mp3_sub).unwrap();
         assert!(tag_sub.synchronised_lyrics().next().is_some());
         assert!(tag_sub.lyrics().next().is_some());
+    }
+
+    #[test]
+    fn export_concurrency_resolves_auto_and_clamped_manual_and_reports_progress() {
+        let auto = resolve_export_concurrency(0);
+        assert!((1..=6).contains(&auto));
+        assert_eq!(resolve_export_concurrency(1), 1);
+        assert_eq!(resolve_export_concurrency(4), 4);
+        assert_eq!(resolve_export_concurrency(99), 16);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clip_a = tmp.path().join("a.wav");
+        let clip_b = tmp.path().join("b.wav");
+        make_tone_wav(&clip_a, 24000, 1.0, 440.0, 0.2, 0.1);
+        make_tone_wav(&clip_b, 24000, 1.0, 520.0, 0.2, 0.1);
+
+        let segments = vec![
+            Segment {
+                id: "c1-p001-s01".to_string(),
+                seg_type: SegmentType::Narration,
+                speaker_id: "narrator".to_string(),
+                raw_text: "测试第一句。".to_string(),
+                pause_after_ms: 200,
+                ..Default::default()
+            },
+            Segment {
+                id: "c1-p001-s02".to_string(),
+                seg_type: SegmentType::Dialogue,
+                speaker_id: "char_1".to_string(),
+                raw_text: "测试第二句。".to_string(),
+                pause_after_ms: 200,
+                ..Default::default()
+            },
+        ];
+        let mut clips = HashMap::new();
+        clips.insert(
+            "c1-p001-s01".to_string(),
+            Clip {
+                id: "clip_1".to_string(),
+                segment_id: "c1-p001-s01".to_string(),
+                file_path: clip_a.to_string_lossy().to_string(),
+                status: ClipStatus::Done,
+                ..Default::default()
+            },
+        );
+        clips.insert(
+            "c1-p001-s02".to_string(),
+            Clip {
+                id: "clip_2".to_string(),
+                segment_id: "c1-p001-s02".to_string(),
+                file_path: clip_b.to_string_lossy().to_string(),
+                status: ClipStatus::Done,
+                ..Default::default()
+            },
+        );
+
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ExportProgress>::new()));
+        let ev_clone = std::sync::Arc::clone(&events);
+        let hook: ExportProgressHook = std::sync::Arc::new(move |p| {
+            ev_clone.lock().unwrap().push(p);
+        });
+
+        let out_mp3 = tmp.path().join("progress_test.mp3");
+        let settings = AudioExportSettings::default();
+        let meta = AudioMetadata::default();
+        AudioEngine::assemble_chapter_with_progress(
+            &segments,
+            &clips,
+            &out_mp3,
+            &settings,
+            None,
+            &meta,
+            Some(2),
+            None,
+            None,
+            Some(hook),
+        )
+        .expect("带进度回调的母带导出应成功");
+
+        let collected = events.lock().unwrap();
+        assert!(!collected.is_empty());
+        assert!(collected.iter().any(|e| e.phase == "decoding"));
+        assert!(collected.iter().any(|e| e.phase == "mastering"));
+        assert!(collected.iter().any(|e| e.phase == "encoding"));
+        assert_eq!(collected.last().unwrap().phase, "done");
+        assert_eq!(collected.last().unwrap().percent, 100);
+        for pair in collected.windows(2) {
+            assert!(
+                pair[1].percent >= pair[0].percent,
+                "进度百分比不应倒退：{} -> {}",
+                pair[0].percent,
+                pair[1].percent
+            );
+        }
     }
 }

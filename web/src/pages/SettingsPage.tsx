@@ -564,6 +564,88 @@ export function SettingsPage() {
               </div>
             </div>
 
+            {(() => {
+              const detectedCores =
+                typeof navigator !== "undefined" && navigator.hardwareConcurrency
+                  ? navigator.hardwareConcurrency
+                  : 4;
+              const autoExportConc =
+                detectedCores <= 2
+                  ? 1
+                  : Math.min(6, Math.max(2, Math.floor(detectedCores / 2)));
+              const configuredConc = draft.audio.export_concurrency ?? 0;
+              const isAutoConc = configuredConc <= 0;
+              return (
+                <div className="rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-sm font-medium">多章节母带并行数</div>
+                      <div className="text-[11px] text-[var(--nv-text-muted)]">
+                        同时进行 EBU R128 响度母带与 MP3 编码的章节数；本机检测到 {detectedCores}{" "}
+                        逻辑核心，自动模式将并行 {autoExportConc} 章。
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            audio: { ...draft.audio, export_concurrency: 0 },
+                          })
+                        }
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                          isAutoConc
+                            ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                            : "border-[var(--nv-border)] bg-[var(--nv-canvas)] text-[var(--nv-text-muted)] hover:text-[var(--nv-text)]"
+                        }`}
+                      >
+                        自动（{autoExportConc} 章）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            audio: {
+                              ...draft.audio,
+                              export_concurrency: isAutoConc ? autoExportConc : configuredConc,
+                            },
+                          })
+                        }
+                        className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                          !isAutoConc
+                            ? "border-[var(--nv-primary)] bg-[var(--nv-primary-soft)] text-[var(--nv-primary)]"
+                            : "border-[var(--nv-border)] bg-[var(--nv-canvas)] text-[var(--nv-text-muted)] hover:text-[var(--nv-text)]"
+                        }`}
+                      >
+                        手动设置
+                      </button>
+                      {!isAutoConc && (
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          value={configuredConc}
+                          onChange={(e) => {
+                            const val = Math.max(1, Math.min(16, Number(e.target.value) || 1));
+                            setDraft({
+                              ...draft,
+                              audio: { ...draft.audio, export_concurrency: val },
+                            });
+                          }}
+                          className="w-16 rounded-lg border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-2 py-1 text-center text-xs tabular-nums"
+                        />
+                      )}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[var(--nv-text-muted)]">
+                    提示：单章 10 分钟立体声浮点母带约占用 200 MB 内存；并行数越高导出越快，但长章节建议控制在 2–6 章以内。
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* 音频字幕导出配置 */}
             <div className="pt-3 border-t border-[var(--nv-border)] space-y-3">
               <div className="flex items-center gap-2">

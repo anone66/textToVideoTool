@@ -1,8 +1,8 @@
 //! 三阶段流式并发章节编排器（批注池 → Fish 限流池 → 纯 Rust 多核音频母带池）、双轨进度与队列级用量统计。
 
 use novelvoice_audio::{
-    AudioEngine, AudioMetadata, AudioMixPlan, align_shots_to_timeline, resolve_worker_threads,
-    sanitize_filename,
+    AudioEngine, AudioMetadata, AudioMixPlan, align_shots_to_timeline, resolve_export_concurrency,
+    resolve_worker_threads, sanitize_filename,
 };
 use novelvoice_core::{
     FishAudioClient, ImageClient, LlmClient, NovelAnnotator, SegmentOptions, StoryboardDirector,
@@ -48,6 +48,9 @@ pub struct ChapterStageProgress {
     pub synth_status: String,
     pub fish_chars: i64,
     pub export_status: String,
+    pub export_percent: u8,
+    pub export_stage_label: String,
+    pub export_detail: String,
     pub visual_done: usize,
     pub visual_total: usize,
     pub visual_status: String,
@@ -86,6 +89,8 @@ pub struct PipelineProgressSnapshot {
     pub synth_clips_done: usize,
     pub synth_clips_total: usize,
     pub fish_inflight: usize,
+    pub export_inflight: usize,
+    pub export_concurrency: usize,
     pub image_inflight: usize,
     pub fish_chars: i64,
     pub fish_utf8_bytes: i64,
@@ -137,6 +142,9 @@ struct ChapterRuntimeTrack {
     synth_status: String,
     fish_chars: i64,
     export_status: String,
+    export_percent: u8,
+    export_stage_label: String,
+    export_detail: String,
     visual_done: usize,
     visual_total: usize,
     visual_status: String,
@@ -158,6 +166,9 @@ impl Default for ChapterRuntimeTrack {
             synth_status: "pending".to_string(),
             fish_chars: 0,
             export_status: "pending".to_string(),
+            export_percent: 0,
+            export_stage_label: "等待中".to_string(),
+            export_detail: String::new(),
             visual_done: 0,
             visual_total: 0,
             visual_status: "skipped".to_string(),
@@ -285,6 +296,11 @@ impl PipelineOrchestrator {
         )));
         let finished_flag = Arc::new(AtomicBool::new(false));
 
+        let export_threads = resolve_worker_threads(self.config.audio.ffmpeg_max_threads);
+        let export_concurrency = resolve_export_concurrency(self.config.audio.export_concurrency);
+        let active_export_slots = export_concurrency.min(chapters.len().max(1));
+        let per_chapter_export_threads = (export_threads / active_export_slots).max(1);
+
         let emit_snapshot = {
             let chapters_meta: Vec<(String, i32, String)> = chapters
                 .iter()
@@ -302,6 +318,8 @@ impl PipelineOrchestrator {
             let q_created = queue_meta.created_at.clone();
             let b_id = book.id.clone();
             let b_title = book.title.clone();
+            let visual_enabled = book.enable_visual_pipeline;
+            let exp_conc = export_concurrency;
 
             let last_emit = Arc::new(Mutex::new((
                 std::time::Instant::now() - std::time::Duration::from_secs(1),
@@ -416,7 +434,11 @@ impl PipelineOrchestrator {
                                 cancelled += 1;
                                 0.0
                             }
-                            "exporting" | "waiting_export" => 0.9,
+                            "waiting_export" => 0.85,
+                            "exporting" => {
+                                let span = if visual_enabled { 0.07 } else { 0.14 };
+                                0.85 + span * (t.export_percent as f64 / 100.0)
+                            }
                             "visual_planning" => 0.92,
                             "visual_generating" => {
                                 0.92 + 0.07 * (t.visual_done as f64 / t.visual_total.max(1) as f64)
@@ -451,6 +473,9 @@ impl PipelineOrchestrator {
                             synth_status: eff_synth_status,
                             fish_chars: t.fish_chars,
                             export_status: t.export_status,
+                            export_percent: t.export_percent,
+                            export_stage_label: t.export_stage_label,
+                            export_detail: t.export_detail,
                             visual_done: t.visual_done,
                             visual_total: t.visual_total,
                             visual_status: t.visual_status,
@@ -541,6 +566,8 @@ impl PipelineOrchestrator {
                     synth_clips_done,
                     synth_clips_total,
                     fish_inflight: gate.fish_inflight(),
+                    export_inflight: gate.export_inflight(),
+                    export_concurrency: exp_conc,
                     image_inflight: gate.image_inflight(),
                     fish_chars: u.fish_chars,
                     fish_utf8_bytes: u.fish_utf8_bytes,
@@ -622,8 +649,7 @@ impl PipelineOrchestrator {
         });
         let fish_limiter = synth_scheduler.as_ref().map(|s| s.create_rate_limiter());
 
-        let export_threads = resolve_worker_threads(self.config.audio.ffmpeg_max_threads);
-        let export_sem = Arc::new(Semaphore::new(2.min(export_threads).max(1)));
+        let export_sem = Arc::new(Semaphore::new(export_concurrency));
 
         let mut handles = Vec::with_capacity(chapters.len());
         for ch in chapters {
@@ -1014,7 +1040,10 @@ impl PipelineOrchestrator {
                 update_track(&|t| {
                     t.stage = "waiting_export".to_string();
                     t.export_status = "pending".to_string();
-                    t.detail = "等待音频母带引擎...".to_string();
+                    t.export_percent = 0;
+                    t.export_stage_label = "排队等待".to_string();
+                    t.export_detail = format!("等待母带槽位（并行上限 {export_concurrency} 章）...");
+                    t.detail = t.export_detail.clone();
                 });
                 let permit = tokio::select! {
                     _ = gate.wait_cancelled(&ch.id) => None,
@@ -1028,10 +1057,14 @@ impl PipelineOrchestrator {
                     return mark_cancelled();
                 }
 
+                let _export_inflight = gate.track_export_inflight(&ch.id);
                 update_track(&|t| {
                     t.stage = "exporting".to_string();
                     t.export_status = "running".to_string();
-                    t.detail = "纯 Rust 浮点母带混音导出中...".to_string();
+                    t.export_percent = 1;
+                    t.export_stage_label = "准备导出".to_string();
+                    t.export_detail = "正在准备章节音频时间轴...".to_string();
+                    t.detail = t.export_detail.clone();
                 });
                 let _ = orch.repo.update_chapter_status(
                     &ch.id,
@@ -1076,28 +1109,51 @@ impl PipelineOrchestrator {
                     .collect();
                 let segs_for_audio = segments.clone();
                 let out_path_clone = out_path.clone();
+                let tr_exp = Arc::clone(&tr_map);
+                let em_exp = Arc::clone(&emit);
+                let cid_exp = ch.id.clone();
+                let progress_cb: novelvoice_audio::ExportProgressHook = Arc::new(move |prog| {
+                    if let Some(t) = tr_exp.lock().get_mut(&cid_exp) {
+                        t.export_percent = prog.percent;
+                        t.export_stage_label = prog.phase_label.to_string();
+                        t.export_detail = prog.detail.clone();
+                        t.detail = format!("{} · {}%", prog.detail, prog.percent);
+                    }
+                    em_exp();
+                });
 
                 let audio_res = tokio::task::spawn_blocking(move || {
-                    AudioEngine::assemble_chapter_with_subtitles(
+                    AudioEngine::assemble_chapter_with_progress(
                         &segs_for_audio,
                         &clips_by_seg,
                         &out_path_clone,
                         &export_cfg,
                         Some(&mix_plan),
                         &meta,
-                        Some((export_threads / 2).max(1)),
+                        Some(per_chapter_export_threads),
                         Some(&speaker_names),
                         Some(&subtitle_cfg),
+                        Some(progress_cb),
                     )
                 })
                 .await
                 .map_err(|e| format!("音频导出任务异常：{e}"))
                 .and_then(|r| r.map_err(|e| e.to_string()));
 
+                drop(_export_inflight);
                 drop(_permit);
 
                 match audio_res {
                     Ok(ares) => {
+                        update_track(&|t| {
+                            t.export_status = "done".to_string();
+                            t.export_percent = 100;
+                            t.export_stage_label = "导出完成".to_string();
+                            t.export_detail = format!(
+                                "{:.1}s · {:.1} LUFS · {:.1} dBTP",
+                                ares.duration_sec, ares.integrated_lufs, ares.true_peak_dbtp
+                            );
+                        });
                         let p_str = ares.output_path.to_string_lossy().to_string();
                         let srt_str = ares
                             .srt_path
@@ -1338,6 +1394,12 @@ impl PipelineOrchestrator {
                         update_track(&|t| {
                             t.stage = "done".to_string();
                             t.export_status = "done".to_string();
+                            t.export_percent = 100;
+                            t.export_stage_label = "导出完成".to_string();
+                            t.export_detail = format!(
+                                "{:.1}s · {:.1} LUFS · {:.1} dBTP",
+                                ares.duration_sec, ares.integrated_lufs, ares.true_peak_dbtp
+                            );
                             t.progress_done = 1;
                             t.progress_total = 1;
                             t.detail = format!(
@@ -1364,6 +1426,8 @@ impl PipelineOrchestrator {
                         update_track(&|t| {
                             t.stage = "failed".to_string();
                             t.export_status = "failed".to_string();
+                            t.export_stage_label = "导出失败".to_string();
+                            t.export_detail = err.clone();
                             t.detail = err.clone();
                         });
                         ChapterRunOutcome {
