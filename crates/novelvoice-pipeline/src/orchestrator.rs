@@ -808,11 +808,56 @@ impl PipelineOrchestrator {
                             if res.cancelled || gate.is_cancelled(&ch.id) {
                                 return mark_cancelled();
                             }
+                            let mut speaker_id_remap: HashMap<String, String> = HashMap::new();
                             for nc in &res.new_characters {
-                                let _ = orch.repo.upsert_character(nc, false);
+                                match orch.repo.upsert_character_resolved(nc, false) {
+                                    Ok(canonical_id) => {
+                                        if canonical_id != nc.id {
+                                            speaker_id_remap.insert(nc.id.clone(), canonical_id);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "写入新角色失败（{} / {}）：{e}",
+                                            nc.id,
+                                            nc.name
+                                        );
+                                    }
+                                }
                             }
-                            if let Err(e) = orch.repo.replace_chapter_segments(&ch.id, &res.segments) {
-                                tracing::warn!("保存章节分段失败（{}）：{e}", ch.id);
+                            let mut final_segments = res.segments;
+                            if !speaker_id_remap.is_empty() {
+                                for seg in &mut final_segments {
+                                    if let Some(canonical_id) = speaker_id_remap.get(&seg.speaker_id)
+                                    {
+                                        seg.speaker_id = canonical_id.clone();
+                                    }
+                                }
+                            }
+                            if let Err(e) =
+                                orch.repo.replace_chapter_segments(&ch.id, &final_segments)
+                            {
+                                let msg = format!("保存章节分段失败：{e}");
+                                tracing::error!("保存章节分段失败（{}）：{e}", ch.id);
+                                let _ = orch.repo.update_chapter_status(
+                                    &ch.id,
+                                    ChapterStatus::Failed,
+                                    Some(&msg),
+                                    None,
+                                    None,
+                                );
+                                update_track(&|t| {
+                                    t.stage = "failed".to_string();
+                                    t.llm_status = "failed".to_string();
+                                    t.detail = msg.clone();
+                                });
+                                return ChapterRunOutcome {
+                                    chapter_id: ch.id,
+                                    status: ChapterStatus::Failed,
+                                    export_path: String::new(),
+                                    message: msg,
+                                    synthesis: None,
+                                };
                             }
                             if let Err(e) = orch.repo.update_chapter_status(
                                 &ch.id,
@@ -830,7 +875,10 @@ impl PipelineOrchestrator {
                                 }
                                 t.llm_done = t.llm_total;
                             });
-                            segments = res.segments;
+                            segments = orch
+                                .repo
+                                .list_segments(&ch.id)
+                                .unwrap_or(final_segments);
                         }
                         Err(e) => {
                             if gate.is_cancelled(&ch.id) {

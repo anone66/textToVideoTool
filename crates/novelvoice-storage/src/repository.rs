@@ -686,7 +686,19 @@ impl ProjectRepository {
         ch: &Character,
         preserve_existing: bool,
     ) -> Result<(), StorageError> {
-        let aliases_json = serde_json::to_string(&ch.aliases)?;
+        self.upsert_character_resolved(ch, preserve_existing).map(|_| ())
+    }
+
+    /// 写入或更新角色，并返回数据库中实际生效的规范 `character_id`。
+    ///
+    /// 关键并发保护：当多章并发 LLM 批注同时发现同名新角色（各自生成不同随机 `char_xxxx` ID）时，
+    /// 若 `id` 不存在但 `name` 已命中 `UNIQUE` 约束，会自动复用已有角色的 `id` 并合并别名与空白属性，
+    /// 避免后续 `segments.speaker_id` 与 `clips.segment_id` 级联触发 `FOREIGN KEY constraint failed`。
+    pub fn upsert_character_resolved(
+        &self,
+        ch: &Character,
+        preserve_existing: bool,
+    ) -> Result<String, StorageError> {
         let color = if ch.color_hex.is_empty() {
             pick_role_color(&ch.name)
         } else {
@@ -698,89 +710,166 @@ impl ProjectRepository {
             ch.ref_image_status.as_str()
         };
         self.db.with_write(|conn| {
-            if preserve_existing {
-                conn.execute(
-                    r#"
-                    INSERT OR IGNORE INTO characters (
-                        id, name, aliases_json, gender, age_group, personality,
-                        speech_style, importance, is_special, is_confirmed, color_hex,
-                        appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                    "#,
-                    params![
-                        ch.id,
-                        ch.name,
-                        aliases_json,
-                        ch.gender.as_str(),
-                        ch.age_group.as_str(),
-                        ch.personality,
-                        ch.speech_style,
-                        ch.importance,
-                        ch.is_special as i32,
-                        ch.is_confirmed as i32,
-                        color,
-                        ch.appearance_prompt,
-                        ch.ref_image_path,
-                        ref_status,
-                        ch.ref_image_error,
-                        ch.ref_image_locked as i32,
-                    ],
-                )?;
-            } else {
-                conn.execute(
-                    r#"
-                    INSERT INTO characters (
-                        id, name, aliases_json, gender, age_group, personality,
-                        speech_style, importance, is_special, is_confirmed, color_hex,
-                        appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                    ON CONFLICT(id) DO UPDATE SET
-                        name=excluded.name,
-                        aliases_json=excluded.aliases_json,
-                        gender=excluded.gender,
-                        age_group=excluded.age_group,
-                        personality=excluded.personality,
-                        speech_style=excluded.speech_style,
-                        importance=excluded.importance,
-                        is_special=excluded.is_special,
-                        is_confirmed=excluded.is_confirmed,
-                        color_hex=excluded.color_hex,
-                        appearance_prompt=CASE
-                            WHEN excluded.appearance_prompt != '' THEN excluded.appearance_prompt
-                            ELSE characters.appearance_prompt
-                        END,
-                        ref_image_path=CASE
-                            WHEN excluded.ref_image_path != '' THEN excluded.ref_image_path
-                            ELSE characters.ref_image_path
-                        END,
-                        ref_image_status=CASE
-                            WHEN excluded.ref_image_status != 'none' THEN excluded.ref_image_status
-                            ELSE characters.ref_image_status
-                        END,
-                        ref_image_error=excluded.ref_image_error,
-                        ref_image_locked=excluded.ref_image_locked
-                    "#,
-                    params![
-                        ch.id,
-                        ch.name,
-                        aliases_json,
-                        ch.gender.as_str(),
-                        ch.age_group.as_str(),
-                        ch.personality,
-                        ch.speech_style,
-                        ch.importance,
-                        ch.is_special as i32,
-                        ch.is_confirmed as i32,
-                        color,
-                        ch.appearance_prompt,
-                        ch.ref_image_path,
-                        ref_status,
-                        ch.ref_image_error,
-                        ch.ref_image_locked as i32,
-                    ],
-                )?;
+            let existing_by_id = conn
+                .query_row(
+                    "SELECT * FROM characters WHERE id = ?1",
+                    params![ch.id],
+                    Self::row_to_character,
+                )
+                .optional()?;
+
+            if existing_by_id.is_some() {
+                if !preserve_existing {
+                    let aliases_json = serde_json::to_string(&ch.aliases)?;
+                    conn.execute(
+                        r#"
+                        UPDATE characters SET
+                            name = ?2,
+                            aliases_json = ?3,
+                            gender = ?4,
+                            age_group = ?5,
+                            personality = ?6,
+                            speech_style = ?7,
+                            importance = ?8,
+                            is_special = ?9,
+                            is_confirmed = ?10,
+                            color_hex = ?11,
+                            appearance_prompt = CASE
+                                WHEN ?12 != '' THEN ?12
+                                ELSE appearance_prompt
+                            END,
+                            ref_image_path = CASE
+                                WHEN ?13 != '' THEN ?13
+                                ELSE ref_image_path
+                            END,
+                            ref_image_status = CASE
+                                WHEN ?14 != 'none' THEN ?14
+                                ELSE ref_image_status
+                            END,
+                            ref_image_error = ?15,
+                            ref_image_locked = ?16
+                        WHERE id = ?1
+                        "#,
+                        params![
+                            ch.id,
+                            ch.name,
+                            aliases_json,
+                            ch.gender.as_str(),
+                            ch.age_group.as_str(),
+                            ch.personality,
+                            ch.speech_style,
+                            ch.importance,
+                            ch.is_special as i32,
+                            ch.is_confirmed as i32,
+                            color,
+                            ch.appearance_prompt,
+                            ch.ref_image_path,
+                            ref_status,
+                            ch.ref_image_error,
+                            ch.ref_image_locked as i32,
+                        ],
+                    )?;
+                }
+                return Ok(ch.id.clone());
             }
-            Ok(())
+
+            if let Some(existing_by_name) = conn
+                .query_row(
+                    "SELECT * FROM characters WHERE name = ?1",
+                    params![ch.name],
+                    Self::row_to_character,
+                )
+                .optional()?
+            {
+                if !preserve_existing {
+                    let mut aliases: HashSet<String> =
+                        existing_by_name.aliases.iter().cloned().collect();
+                    for a in &ch.aliases {
+                        if !a.trim().is_empty() {
+                            aliases.insert(a.clone());
+                        }
+                    }
+                    aliases.remove(&existing_by_name.name);
+                    let mut sorted_aliases: Vec<String> = aliases.into_iter().collect();
+                    sorted_aliases.sort();
+                    let aliases_json = serde_json::to_string(&sorted_aliases)?;
+
+                    let merged_gender = if existing_by_name.gender == Gender::Unknown
+                        && ch.gender != Gender::Unknown
+                    {
+                        ch.gender.as_str()
+                    } else {
+                        existing_by_name.gender.as_str()
+                    };
+                    let merged_personality = if existing_by_name.personality.trim().is_empty() {
+                        &ch.personality
+                    } else {
+                        &existing_by_name.personality
+                    };
+                    let merged_style = if existing_by_name.speech_style.trim().is_empty() {
+                        &ch.speech_style
+                    } else {
+                        &existing_by_name.speech_style
+                    };
+                    let merged_appearance = if existing_by_name.appearance_prompt.trim().is_empty()
+                    {
+                        &ch.appearance_prompt
+                    } else {
+                        &existing_by_name.appearance_prompt
+                    };
+
+                    conn.execute(
+                        r#"
+                        UPDATE characters SET
+                            aliases_json = ?2,
+                            gender = ?3,
+                            personality = ?4,
+                            speech_style = ?5,
+                            appearance_prompt = ?6
+                        WHERE id = ?1
+                        "#,
+                        params![
+                            existing_by_name.id,
+                            aliases_json,
+                            merged_gender,
+                            merged_personality,
+                            merged_style,
+                            merged_appearance,
+                        ],
+                    )?;
+                }
+                return Ok(existing_by_name.id);
+            }
+
+            let aliases_json = serde_json::to_string(&ch.aliases)?;
+            conn.execute(
+                r#"
+                INSERT INTO characters (
+                    id, name, aliases_json, gender, age_group, personality,
+                    speech_style, importance, is_special, is_confirmed, color_hex,
+                    appearance_prompt, ref_image_path, ref_image_status, ref_image_error, ref_image_locked
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                "#,
+                params![
+                    ch.id,
+                    ch.name,
+                    aliases_json,
+                    ch.gender.as_str(),
+                    ch.age_group.as_str(),
+                    ch.personality,
+                    ch.speech_style,
+                    ch.importance,
+                    ch.is_special as i32,
+                    ch.is_confirmed as i32,
+                    color,
+                    ch.appearance_prompt,
+                    ch.ref_image_path,
+                    ref_status,
+                    ch.ref_image_error,
+                    ch.ref_image_locked as i32,
+                ],
+            )?;
+            Ok(ch.id.clone())
         })
     }
 
@@ -993,6 +1082,24 @@ impl ProjectRepository {
     ) -> Result<(), StorageError> {
         self.db.with_write(|conn| {
             let tx = conn.transaction()?;
+            let mut valid_speakers: HashSet<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM characters")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            if !valid_speakers.contains("narrator") {
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO characters (
+                        id, name, aliases_json, gender, age_group, personality,
+                        speech_style, importance, is_special, is_confirmed, color_hex
+                    ) VALUES ('narrator', '旁白', '["叙述者"]', 'unknown', 'middle', '客观沉稳', '流畅自然', 'major', 1, 1, '#5F6368')
+                    "#,
+                    [],
+                )?;
+                valid_speakers.insert("narrator".to_string());
+            }
+
             tx.execute("DELETE FROM segments WHERE chapter_id = ?1", params![chapter_id])?;
             {
                 let mut stmt = tx.prepare(
@@ -1006,6 +1113,17 @@ impl ProjectRepository {
                     "#,
                 )?;
                 for s in segments {
+                    let safe_speaker_id = if valid_speakers.contains(&s.speaker_id) {
+                        s.speaker_id.as_str()
+                    } else {
+                        tracing::warn!(
+                            "章节 {} 片段 {} 引用了不存在的角色 ID '{}'，已自动回退到 narrator 以保护外键完整性",
+                            chapter_id,
+                            s.id,
+                            s.speaker_id
+                        );
+                        "narrator"
+                    };
                     let annot = if s.annotated_text.is_empty() {
                         &s.raw_text
                     } else {
@@ -1017,7 +1135,7 @@ impl ProjectRepository {
                         chapter_id,
                         s.seq_order,
                         s.seg_type.as_str(),
-                        s.speaker_id,
+                        safe_speaker_id,
                         s.raw_text,
                         annot,
                         s.tts_script,

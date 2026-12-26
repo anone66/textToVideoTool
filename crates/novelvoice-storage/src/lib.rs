@@ -78,6 +78,112 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_duplicate_character_name_resolves_canonical_id_and_avoids_fk_failure() {
+        use novelvoice_domain::{Character, Clip, ClipStatus, Gender};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = PortablePaths::resolve(Some(tmp.path()), Some(&tmp.path().join("data")));
+        let mgr = ProjectManager::new(paths);
+        let (_book, repo) = mgr
+            .create_project(
+                "并发同名角色外键保护测试",
+                "作者",
+                WorkflowMode::Auto,
+                "deepseek_default",
+                "s3-pro-free",
+                BgmMode::Off,
+                "",
+                -18.0,
+            )
+            .unwrap();
+
+        let ch = Chapter {
+            id: "c0002".to_string(),
+            chapter_index: 2,
+            title: "第二章".to_string(),
+            raw_text: "林风说道：走吧。".to_string(),
+            clean_text: "林风说道：走吧。".to_string(),
+            ..Default::default()
+        };
+        repo.upsert_chapters(&[ch]).unwrap();
+
+        // 模拟第一章先写入新角色「林风」(char_aaa)
+        let first_char = Character {
+            id: "char_aaa".to_string(),
+            name: "林风".to_string(),
+            gender: Gender::Unknown,
+            ..Default::default()
+        };
+        assert_eq!(
+            repo.upsert_character_resolved(&first_char, false).unwrap(),
+            "char_aaa"
+        );
+
+        // 模拟第二章并发发现同名角色「林风」但生成了另一个随机 ID (char_bbb)
+        let dup_char = Character {
+            id: "char_bbb".to_string(),
+            name: "林风".to_string(),
+            aliases: vec!["风哥".to_string()],
+            gender: Gender::Male,
+            personality: "果敢冷静".to_string(),
+            ..Default::default()
+        };
+        let canonical = repo.upsert_character_resolved(&dup_char, false).unwrap();
+        assert_eq!(canonical, "char_aaa");
+
+        let merged = repo.get_character("char_aaa").unwrap().unwrap();
+        assert_eq!(merged.gender, Gender::Male);
+        assert_eq!(merged.personality, "果敢冷静");
+        assert!(merged.aliases.contains(&"风哥".to_string()));
+
+        // 验证映射后的角色 ID + 意外悬空角色 ID 均能安全写入 segments，且后续 upsert_clips 不报 FOREIGN KEY 错误
+        let segs = vec![
+            Segment {
+                id: "c0002-p001-s01".to_string(),
+                chapter_id: "c0002".to_string(),
+                seq_order: 1,
+                seg_type: SegmentType::Dialogue,
+                speaker_id: canonical,
+                raw_text: "走吧。".to_string(),
+                annotated_text: "走吧。".to_string(),
+                ..Default::default()
+            },
+            Segment {
+                id: "c0002-p001-s02".to_string(),
+                chapter_id: "c0002".to_string(),
+                seq_order: 2,
+                seg_type: SegmentType::Narration,
+                speaker_id: "char_deleted_mid_run".to_string(),
+                raw_text: "他转身离去。".to_string(),
+                annotated_text: "他转身离去。".to_string(),
+                ..Default::default()
+            },
+        ];
+        repo.replace_chapter_segments("c0002", &segs).unwrap();
+        let saved = repo.list_segments("c0002").unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].speaker_id, "char_aaa");
+        assert_eq!(saved[1].speaker_id, "narrator");
+
+        let clips: Vec<Clip> = saved
+            .iter()
+            .map(|s| Clip {
+                id: format!("clip_{}", s.id),
+                chapter_id: "c0002".to_string(),
+                segment_id: s.id.clone(),
+                rendered_text: s.raw_text.clone(),
+                reference_id: "ref_1".to_string(),
+                fish_model: "s3-pro-free".to_string(),
+                cache_key: format!("key_{}", s.id),
+                status: ClipStatus::Pending,
+                ..Default::default()
+            })
+            .collect();
+        repo.upsert_clips(&clips).unwrap();
+        assert_eq!(repo.list_clips("c0002").unwrap().len(), 2);
+    }
+
+    #[test]
     fn timeline_storyboard_crud_and_image_cache_key_invalidation() {
         use novelvoice_domain::{
             ChapterTimeline, ShotStatus, StoryboardShot, SubtitleCue, TimelineEntry,
