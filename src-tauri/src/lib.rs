@@ -41,12 +41,71 @@ use std::fs;
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 static QUEUE_SEQ: AtomicU64 = AtomicU64::new(1);
+static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
+const MAIN_TRAY_ID: &str = "main_tray";
+static LAST_TRAY_TOOLTIP: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn hide_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+fn update_tray_tooltip(app: &AppHandle, state: &AppState) {
+    let tooltip = {
+        let qs = state.queues.lock();
+        let running: Vec<&PipelineProgressSnapshot> = qs
+            .values()
+            .filter(|rt| rt.snapshot.is_running)
+            .map(|rt| &rt.snapshot)
+            .collect();
+        if running.is_empty() {
+            "NovelVoice Studio · 有声书工坊".to_string()
+        } else if running.len() == 1 {
+            let s = running[0];
+            let short_title: String = s.book_title.chars().take(18).collect();
+            format!(
+                "NovelVoice Studio · 后台任务 {}%（{}）",
+                s.overall_percent, short_title
+            )
+        } else {
+            let avg: u32 =
+                running.iter().map(|s| s.overall_percent).sum::<u32>() / (running.len() as u32);
+            format!(
+                "NovelVoice Studio · 后台运行 {} 个队列（均 {}%）",
+                running.len(),
+                avg
+            )
+        }
+    };
+    let cache = LAST_TRAY_TOOLTIP.get_or_init(|| Mutex::new(String::new()));
+    {
+        let mut last = cache.lock();
+        if *last == tooltip {
+            return;
+        }
+        *last = tooltip.clone();
+    }
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
 
 pub struct ExportSession {
     pub final_path: PathBuf,
@@ -1318,6 +1377,7 @@ async fn start_pipeline(
         }
     }
     let _ = app.emit("pipeline:progress", &initial_snapshot);
+    update_tray_tooltip(&app, state.inner());
 
     let app_for_task = app.clone();
     let state_for_task = Arc::clone(state.inner());
@@ -1349,6 +1409,7 @@ async fn start_pipeline(
                         rt.snapshot = snap.clone();
                     }
                     let _ = app_for_snap.emit("pipeline:progress", &snap);
+                    update_tray_tooltip(&app_for_snap, &state_for_snap);
                 })),
             )
             .await;
@@ -1373,6 +1434,7 @@ async fn start_pipeline(
             review_ch = rt.snapshot.review_waiting_chapters;
             let _ = app_for_task.emit("pipeline:progress", &rt.snapshot);
         }
+        update_tray_tooltip(&app_for_task, &state_for_task);
 
         let _ = app_for_task.emit(
             "pipeline:finished",
@@ -2321,6 +2383,7 @@ fn apply_update_zip_impl(
         let app_exit = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
+            FORCE_EXIT.store(true, Ordering::SeqCst);
             app_exit.exit(0);
         });
         Ok((
@@ -2541,6 +2604,19 @@ async fn download_and_apply_update(
     res
 }
 
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    hide_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) -> Result<(), String> {
+    FORCE_EXIT.store(true, Ordering::SeqCst);
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = Arc::new(AppState::bootstrap());
@@ -2561,7 +2637,82 @@ pub fn run() {
                     tracing::warn!("注册资产目录白名单失败（{}）：{e}", dir.display());
                 }
             }
+
+            // 注册系统托盘图标与右键菜单（支持最小化到托盘 & 关闭窗口后台继续运行）
+            let show_item =
+                MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+            let hide_item =
+                MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
+            let sep_item = PredefinedMenuItem::separator(app)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "退出程序", true, None::<&str>)?;
+            let tray_menu =
+                Menu::with_items(app, &[&show_item, &hide_item, &sep_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
+                .menu(&tray_menu)
+                .tooltip("NovelVoice Studio · 有声书工坊")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray_show" => show_main_window(app),
+                    "tray_hide" => hide_main_window(app),
+                    "tray_quit" => {
+                        FORCE_EXIT.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        show_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if FORCE_EXIT.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let close_to_tray = window
+                        .try_state::<Arc<AppState>>()
+                        .map(|s| s.config.lock().close_to_tray)
+                        .unwrap_or(true);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        let minimize_to_tray = window
+                            .try_state::<Arc<AppState>>()
+                            .map(|s| s.config.lock().minimize_to_tray)
+                            .unwrap_or(false);
+                        if minimize_to_tray {
+                            let _ = window.hide();
+                        }
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
@@ -2622,6 +2773,8 @@ pub fn run() {
             check_update,
             apply_local_update_zip,
             download_and_apply_update,
+            hide_to_tray,
+            quit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NovelVoice Studio");

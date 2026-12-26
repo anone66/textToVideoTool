@@ -7,6 +7,7 @@ import {
   Headphones,
   Home,
   ListChecks,
+  Minimize2,
   Moon,
   Music,
   PanelLeftClose,
@@ -19,6 +20,7 @@ import {
   Users,
 } from "lucide-react";
 import { UiConfirmDialog } from "@/components/ui";
+import { api } from "@/lib/tauri";
 import { useAppStore, type NavKey } from "@/store/useAppStore";
 import { AudioPlayerDock } from "./AudioPlayerDock";
 import { NewProjectDialog } from "./NewProjectDialog";
@@ -170,6 +172,14 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="max-w-[160px] truncate">
               {proxyActive ? `代理 ${activeProxyAddr || "已启用"}` : "直连"}
             </span>
+          </button>
+
+          <button
+            onClick={() => void api.hideToTray()}
+            title="最小化到系统托盘（后台任务继续运行，点击托盘图标可随时恢复）"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--nv-border)] text-[var(--nv-text-muted)] transition hover:bg-[var(--nv-canvas)] hover:text-[var(--nv-text)]"
+          >
+            <Minimize2 className="h-4 w-4" />
           </button>
 
           <button

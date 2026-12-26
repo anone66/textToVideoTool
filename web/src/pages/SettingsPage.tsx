@@ -404,7 +404,7 @@ export function SettingsPage() {
     { id: "image", label: "生图模型（分镜/角色）", icon: ImageIcon },
     { id: "fish", label: "Fish Audio 合成", icon: KeyRound },
     { id: "proxy", label: "网络代理与诊断", icon: Globe },
-    { id: "update", label: "无损程序更新", icon: RefreshCw },
+    { id: "update", label: "常规、托盘与更新", icon: RefreshCw },
   ];
 
   return (
@@ -1419,8 +1419,62 @@ export function SettingsPage() {
         )}
 
         {tab === "update" && (
-          <div className="max-w-2xl space-y-4">
-            <h2 className="text-base font-semibold">无损数据便携更新</h2>
+          <div className="max-w-2xl space-y-6">
+            <div className="space-y-3">
+              <h2 className="text-base font-semibold">窗口与系统托盘行为</h2>
+              <p className="text-xs text-[var(--nv-text-muted)]">
+                隐藏到系统托盘后，LLM 批注、Fish 语音合成、母带导出与分镜生图队列会在后台持续运行；单击托盘图标可恢复窗口，右键托盘图标可彻底退出。
+              </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3.5 text-sm">
+                  <div>
+                    <div className="font-medium">点击关闭按钮（×）隐藏到托盘</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      默认开启；关闭窗口不中断后台任务，需退出请右键托盘菜单
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={draft.close_to_tray ?? true}
+                    onCheckedChange={(checked) =>
+                      setDraft({ ...draft, close_to_tray: checked })
+                    }
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] px-4 py-3.5 text-sm">
+                  <div>
+                    <div className="font-medium">点击最小化按钮（—）隐藏到托盘</div>
+                    <div className="text-[11px] text-[var(--nv-text-muted)]">
+                      开启后最小化时同时隐藏任务栏图标，仅保留右下角托盘图标
+                    </div>
+                  </div>
+                  <UiSwitch
+                    checked={draft.minimize_to_tray ?? false}
+                    onCheckedChange={(checked) =>
+                      setDraft({ ...draft, minimize_to_tray: checked })
+                    }
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void api.hideToTray()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-3.5 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)]"
+                >
+                  立即最小化到托盘
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void api.quitApp()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/35 px-3.5 py-1.5 text-xs font-medium text-red-500 hover:bg-red-500/10"
+                >
+                  彻底退出程序
+                </button>
+              </div>
+            </div>
+
+            <div className="border-t border-[var(--nv-border)] pt-5 space-y-4">
+              <h2 className="text-base font-semibold">无损数据便携更新</h2>
             <p className="text-xs text-[var(--nv-text-muted)]">
               当前版本：v{bootstrap?.version ?? "2.0.0"} · 更新过程严格保护并排除{" "}
               <code className="rounded bg-[var(--nv-canvas)] px-1">data/</code>{" "}
@@ -1494,6 +1548,7 @@ export function SettingsPage() {
                 )}
               </div>
             )}
+            </div>
           </div>
         )}
       </div>

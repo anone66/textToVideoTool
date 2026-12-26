@@ -424,9 +424,19 @@ pub struct AppConfig {
     pub voice_pool: VoicePoolConfig,
     pub annotation: AnnotationSettings,
     pub recent_project_ids: Vec<String>,
+    /// 点击窗口关闭按钮（×）时隐藏到系统托盘并在后台继续任务（默认开启）
+    #[serde(default = "default_close_to_tray")]
+    pub close_to_tray: bool,
+    /// 点击窗口最小化按钮（—）时直接隐藏到系统托盘（默认关闭）
+    #[serde(default)]
+    pub minimize_to_tray: bool,
     #[serde(default = "default_manifest_url", deserialize_with = "deserialize_manifest_url")]
     pub update_manifest_url: String,
     pub extra: BTreeMap<String, Value>,
+}
+
+fn default_close_to_tray() -> bool {
+    true
 }
 
 fn default_manifest_url() -> String {
@@ -450,6 +460,8 @@ impl Default for AppConfig {
             voice_pool: VoicePoolConfig::default(),
             annotation: AnnotationSettings::default(),
             recent_project_ids: Vec::new(),
+            close_to_tray: default_close_to_tray(),
+            minimize_to_tray: false,
             update_manifest_url: default_manifest_url(),
             extra: BTreeMap::new(),
         }
@@ -519,6 +531,8 @@ mod tests {
         assert!(cfg.audio.bgm_enable_ducking);
         assert!(!cfg.audio.normalize_loudness);
         assert_eq!(cfg.update_manifest_url, DEFAULT_UPDATE_MANIFEST_URL);
+        assert!(cfg.close_to_tray);
+        assert!(!cfg.minimize_to_tray);
         assert_eq!(cfg.active_llm_profile().reasoning_effort, None);
         assert_eq!(cfg.active_llm_profile().api_format, LlmApiFormat::OpenaiChat);
     }

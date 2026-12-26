@@ -327,6 +327,8 @@ export interface AppConfig {
   voice_pool: VoicePoolConfig;
   annotation: AnnotationSettings;
   recent_project_ids: string[];
+  close_to_tray?: boolean;
+  minimize_to_tray?: boolean;
   update_manifest_url: string;
   extra: Record<string, unknown>;
 }

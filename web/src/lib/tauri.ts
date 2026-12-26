@@ -256,6 +256,8 @@ export const api = {
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),
   downloadAndApplyUpdate: (downloadUrl: string, sha256: string) =>
     invoke<[boolean, string]>("download_and_apply_update", { downloadUrl, sha256 }),
+  hideToTray: () => invoke<void>("hide_to_tray"),
+  quitApp: () => invoke<void>("quit_app"),
 
   onPipelineProgress: (cb: (snap: PipelineProgressSnapshot) => void): Promise<UnlistenFn> =>
     listen<PipelineProgressSnapshot>("pipeline:progress", (e) => cb(e.payload)),
