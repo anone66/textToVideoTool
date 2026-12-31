@@ -217,14 +217,16 @@ jobs:
       - name: Publish Release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="${{ github.ref_name }}"
           ls -la release-assets
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GH_REPO" --clobber
           else
             gh release create "$TAG" release-assets/* \
+              --repo "$GH_REPO" \
               --title "NovelVoice Studio $TAG" \
               --generate-notes
           fi
