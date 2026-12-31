@@ -7,6 +7,7 @@ use novelvoice_infra::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -150,6 +151,37 @@ pub struct FishAudioClient {
     on_request_event: Option<FishRequestHook>,
 }
 
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
+
+fn summarize_response_headers(headers: &reqwest::header::HeaderMap) -> String {
+    let mut items = Vec::new();
+    for (label, name) in [
+        ("ct", reqwest::header::CONTENT_TYPE),
+        ("ce", reqwest::header::CONTENT_ENCODING),
+        ("cl", reqwest::header::CONTENT_LENGTH),
+        ("te", reqwest::header::TRANSFER_ENCODING),
+    ] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                items.push(format!("{label}={trimmed}"));
+            }
+        }
+    }
+    items.join(", ")
+}
+
 impl FishAudioClient {
     fn build_bundle(
         base_url: &str,
@@ -165,9 +197,20 @@ impl FishAudioClient {
             ));
         }
 
+        // 二进制音频流强制 HTTP/1.1 + 关闭自动压缩解码 + 短空闲池 + TCP keepalive：
+        // 避免代理/Cloudflare 下 HTTP/2 流重置（RST_STREAM/GOAWAY）、gzip/br 帧不匹配或陈旧长连接半关闭导致
+        // `error decoding response body` 截断。
         let builder = reqwest::Client::builder()
+            .http1_only()
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(120));
+            .read_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(180))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(4)
+            .tcp_keepalive(Duration::from_secs(20));
         let builder = resolved_proxy
             .apply_to_reqwest(builder)
             .map_err(|e| FishError::new(e, None, FishErrorKind::Network))?;
@@ -347,138 +390,176 @@ impl FishAudioClient {
         });
 
         let url = format!("{}/v1/tts", self.settings.base_url.trim_end_matches('/'));
-        let t0 = Instant::now();
-        let resp = client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .header("model", chosen_model)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                let ms = t0.elapsed().as_millis() as u64;
-                let msg = format!("Fish Audio 网络异常：{e}");
-                self.emit_route(RouteStatusReport {
-                    target: ProxyTarget::Fish,
-                    mode: resolved_proxy.mode.clone(),
-                    uses_proxy: resolved_proxy.uses_proxy,
-                    proxy_url: resolved_proxy.display_proxy(),
-                    verified_via_proxy: Some(resolved_proxy.uses_proxy),
-                    peer_addr: String::new(),
-                    latency_ms: ms,
-                    ok: false,
-                    reason: resolved_proxy.reason.clone(),
-                    detail: msg.clone(),
-                });
-                self.emit_request(FishRequestEvent {
-                    queue_id: String::new(),
-                    request_id: request_id.clone(),
-                    chapter_id: req.chapter_id.clone(),
-                    clip_id: req.clip_id.clone(),
-                    step_label: step_label.clone(),
-                    text_preview: text_preview.clone(),
-                    model: chosen_model.to_string(),
-                    status: "failed".to_string(),
-                    attempt: req.attempt.max(1),
-                    max_attempts: req.max_attempts.max(1),
-                    uses_proxy: resolved_proxy.uses_proxy,
-                    proxy_url: resolved_proxy.display_proxy(),
-                    route_reason: resolved_proxy.reason.clone(),
-                    latency_ms: ms,
-                    http_status: None,
-                    audio_bytes: 0,
-                    message: msg.clone(),
-                });
-                FishError::new(msg, None, FishErrorKind::Network)
-            })?;
+        // 单次调用（试听/单句重合成/连通性测试）在 HTTP 200 流式读包中途断流时自动换新连接重试 1 次；
+        // 批量队列由外层 SynthesisScheduler 控制多次重试，且 attempt > 1 自动附带 Connection: close 避开陈旧连接。
+        let allow_inline_body_retry = req.attempt <= 1 && req.max_attempts <= 1;
+        let mut inline_try = 0u8;
 
-        let status = resp.status().as_u16();
-        let ms = t0.elapsed().as_millis() as u64;
-        self.emit_route(RouteStatusReport {
-            target: ProxyTarget::Fish,
-            mode: resolved_proxy.mode.clone(),
-            uses_proxy: resolved_proxy.uses_proxy,
-            proxy_url: resolved_proxy.display_proxy(),
-            verified_via_proxy: Some(resolved_proxy.uses_proxy),
-            peer_addr: String::new(),
-            latency_ms: ms,
-            ok: status == 200,
-            reason: resolved_proxy.reason.clone(),
-            detail: format!("POST /v1/tts HTTP {status} · {ms} ms"),
-        });
-
-        if status == 200 {
-            let bytes = resp.bytes().await.map_err(|e| {
-                let msg = format!("读取音频响应失败：{e}");
-                self.emit_request(FishRequestEvent {
-                    queue_id: String::new(),
-                    request_id: request_id.clone(),
-                    chapter_id: req.chapter_id.clone(),
-                    clip_id: req.clip_id.clone(),
-                    step_label: step_label.clone(),
-                    text_preview: text_preview.clone(),
-                    model: chosen_model.to_string(),
-                    status: "failed".to_string(),
-                    attempt: req.attempt.max(1),
-                    max_attempts: req.max_attempts.max(1),
-                    uses_proxy: resolved_proxy.uses_proxy,
-                    proxy_url: resolved_proxy.display_proxy(),
-                    route_reason: resolved_proxy.reason.clone(),
-                    latency_ms: ms,
-                    http_status: Some(200),
-                    audio_bytes: 0,
-                    message: msg.clone(),
-                });
-                FishError::new(msg, Some(200), FishErrorKind::Network)
-            })?;
-            if bytes.is_empty() {
-                let err = FishError::new(
-                    "Fish Audio 返回了空音频内容",
-                    Some(200),
-                    FishErrorKind::Server,
-                );
-                self.emit_request(FishRequestEvent {
-                    queue_id: String::new(),
-                    request_id,
-                    chapter_id: req.chapter_id.clone(),
-                    clip_id: req.clip_id.clone(),
-                    step_label,
-                    text_preview,
-                    model: chosen_model.to_string(),
-                    status: "failed".to_string(),
-                    attempt: req.attempt.max(1),
-                    max_attempts: req.max_attempts.max(1),
-                    uses_proxy: resolved_proxy.uses_proxy,
-                    proxy_url: resolved_proxy.display_proxy(),
-                    route_reason: resolved_proxy.reason.clone(),
-                    latency_ms: ms,
-                    http_status: Some(200),
-                    audio_bytes: 0,
-                    message: err.message.clone(),
-                });
-                return Err(err);
+        let (status, ms, resp) = loop {
+            let t0 = Instant::now();
+            let mut req_builder = client
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .header("model", chosen_model)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if req.attempt > 1 || inline_try > 0 {
+                req_builder = req_builder.header(reqwest::header::CONNECTION, "close");
             }
-            self.emit_request(FishRequestEvent {
-                queue_id: String::new(),
-                request_id,
-                chapter_id: req.chapter_id.clone(),
-                clip_id: req.clip_id.clone(),
-                step_label,
-                text_preview,
-                model: chosen_model.to_string(),
-                status: "done".to_string(),
-                attempt: req.attempt.max(1),
-                max_attempts: req.max_attempts.max(1),
+            let resp = req_builder
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let detail = format_reqwest_error_chain(&e);
+                    let msg = format!("Fish Audio 网络异常：{detail}");
+                    self.emit_route(RouteStatusReport {
+                        target: ProxyTarget::Fish,
+                        mode: resolved_proxy.mode.clone(),
+                        uses_proxy: resolved_proxy.uses_proxy,
+                        proxy_url: resolved_proxy.display_proxy(),
+                        verified_via_proxy: Some(resolved_proxy.uses_proxy),
+                        peer_addr: String::new(),
+                        latency_ms: ms,
+                        ok: false,
+                        reason: resolved_proxy.reason.clone(),
+                        detail: msg.clone(),
+                    });
+                    self.emit_request(FishRequestEvent {
+                        queue_id: String::new(),
+                        request_id: request_id.clone(),
+                        chapter_id: req.chapter_id.clone(),
+                        clip_id: req.clip_id.clone(),
+                        step_label: step_label.clone(),
+                        text_preview: text_preview.clone(),
+                        model: chosen_model.to_string(),
+                        status: "failed".to_string(),
+                        attempt: req.attempt.max(1),
+                        max_attempts: req.max_attempts.max(1),
+                        uses_proxy: resolved_proxy.uses_proxy,
+                        proxy_url: resolved_proxy.display_proxy(),
+                        route_reason: resolved_proxy.reason.clone(),
+                        latency_ms: ms,
+                        http_status: None,
+                        audio_bytes: 0,
+                        message: msg.clone(),
+                    });
+                    FishError::new(msg, None, FishErrorKind::Network)
+                })?;
+
+            let status = resp.status().as_u16();
+            let ms = t0.elapsed().as_millis() as u64;
+            self.emit_route(RouteStatusReport {
+                target: ProxyTarget::Fish,
+                mode: resolved_proxy.mode.clone(),
                 uses_proxy: resolved_proxy.uses_proxy,
                 proxy_url: resolved_proxy.display_proxy(),
-                route_reason: resolved_proxy.reason.clone(),
+                verified_via_proxy: Some(resolved_proxy.uses_proxy),
+                peer_addr: String::new(),
                 latency_ms: ms,
-                http_status: Some(200),
-                audio_bytes: bytes.len(),
-                message: format!("{ms} ms · {:.1} KB", bytes.len() as f64 / 1024.0),
+                ok: status == 200,
+                reason: resolved_proxy.reason.clone(),
+                detail: format!("POST /v1/tts HTTP {status} · {ms} ms"),
             });
-            return Ok(bytes.to_vec());
-        }
+
+            if status != 200 {
+                break (status, ms, resp);
+            }
+
+            let hdr_summary = summarize_response_headers(resp.headers());
+            match resp.bytes().await {
+                Ok(bytes) => {
+                    if bytes.is_empty() {
+                        if allow_inline_body_retry && inline_try == 0 {
+                            inline_try += 1;
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            continue;
+                        }
+                        let err = FishError::new(
+                            "Fish Audio 返回了空音频内容",
+                            Some(200),
+                            FishErrorKind::Server,
+                        );
+                        self.emit_request(FishRequestEvent {
+                            queue_id: String::new(),
+                            request_id,
+                            chapter_id: req.chapter_id.clone(),
+                            clip_id: req.clip_id.clone(),
+                            step_label,
+                            text_preview,
+                            model: chosen_model.to_string(),
+                            status: "failed".to_string(),
+                            attempt: req.attempt.max(1),
+                            max_attempts: req.max_attempts.max(1),
+                            uses_proxy: resolved_proxy.uses_proxy,
+                            proxy_url: resolved_proxy.display_proxy(),
+                            route_reason: resolved_proxy.reason.clone(),
+                            latency_ms: ms,
+                            http_status: Some(200),
+                            audio_bytes: 0,
+                            message: err.message.clone(),
+                        });
+                        return Err(err);
+                    }
+                    let total_ms = t0.elapsed().as_millis() as u64;
+                    self.emit_request(FishRequestEvent {
+                        queue_id: String::new(),
+                        request_id,
+                        chapter_id: req.chapter_id.clone(),
+                        clip_id: req.clip_id.clone(),
+                        step_label,
+                        text_preview,
+                        model: chosen_model.to_string(),
+                        status: "done".to_string(),
+                        attempt: req.attempt.max(1),
+                        max_attempts: req.max_attempts.max(1),
+                        uses_proxy: resolved_proxy.uses_proxy,
+                        proxy_url: resolved_proxy.display_proxy(),
+                        route_reason: resolved_proxy.reason.clone(),
+                        latency_ms: total_ms,
+                        http_status: Some(200),
+                        audio_bytes: bytes.len(),
+                        message: format!("{total_ms} ms · {:.1} KB", bytes.len() as f64 / 1024.0),
+                    });
+                    return Ok(bytes.to_vec());
+                }
+                Err(e) => {
+                    if allow_inline_body_retry && inline_try == 0 {
+                        inline_try += 1;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        continue;
+                    }
+                    let detail = format_reqwest_error_chain(&e);
+                    let msg = if hdr_summary.is_empty() {
+                        format!("读取音频响应失败：{detail}")
+                    } else {
+                        format!("读取音频响应失败：{detail}（{hdr_summary}）")
+                    };
+                    let total_ms = t0.elapsed().as_millis() as u64;
+                    self.emit_request(FishRequestEvent {
+                        queue_id: String::new(),
+                        request_id: request_id.clone(),
+                        chapter_id: req.chapter_id.clone(),
+                        clip_id: req.clip_id.clone(),
+                        step_label: step_label.clone(),
+                        text_preview: text_preview.clone(),
+                        model: chosen_model.to_string(),
+                        status: "failed".to_string(),
+                        attempt: req.attempt.max(1),
+                        max_attempts: req.max_attempts.max(1),
+                        uses_proxy: resolved_proxy.uses_proxy,
+                        proxy_url: resolved_proxy.display_proxy(),
+                        route_reason: resolved_proxy.reason.clone(),
+                        latency_ms: total_ms,
+                        http_status: Some(200),
+                        audio_bytes: 0,
+                        message: msg.clone(),
+                    });
+                    // 已收到 HTTP 200 后流式读包截断属于瞬态服务端/代理流中断，记为 Server 以便队列重试而不误触发整队列“断网暂停”
+                    return Err(FishError::new(msg, Some(200), FishErrorKind::Server));
+                }
+            }
+        };
 
         let err_text: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
         let err = match status {
@@ -687,13 +768,18 @@ impl FishAudioClient {
 
         let _ = self.refresh_proxy_client();
         let client = self.bundle.read().client.clone();
-        let resp = client.get(&url).send().await.map_err(|e| {
-            FishError::new(
-                format!("下载官方示例音频失败：{e}"),
-                None,
-                FishErrorKind::Network,
-            )
-        })?;
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .map_err(|e| {
+                FishError::new(
+                    format!("下载官方示例音频失败：{}", format_reqwest_error_chain(&e)),
+                    None,
+                    FishErrorKind::Network,
+                )
+            })?;
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(FishError::new(
@@ -704,9 +790,9 @@ impl FishAudioClient {
         }
         let bytes = resp.bytes().await.map_err(|e| {
             FishError::new(
-                format!("读取官方示例音频失败：{e}"),
+                format!("读取官方示例音频失败：{}", format_reqwest_error_chain(&e)),
                 Some(status),
-                FishErrorKind::Network,
+                FishErrorKind::Server,
             )
         })?;
         if bytes.len() < 128 {
@@ -819,5 +905,124 @@ mod tests {
         let drama_payload = client.build_tts_payload("drama-3", &req);
         assert_eq!(drama_payload["prosody"]["speed"], json!(1.25));
         assert_eq!(drama_payload["prosody"]["volume"], json!(3.0));
+    }
+
+    #[tokio::test]
+    async fn synthesize_uses_identity_encoding_retries_truncated_body_and_surfaces_source_chain() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let captured_headers = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let headers_srv = Arc::clone(&captured_headers);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req_head = String::from_utf8_lossy(&buf[..n]).to_string();
+                headers_srv.lock().push(req_head);
+
+                let idx = hits_srv.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    // 第 1 次：声明 Content-Length: 100 但只写 8 字节后立即断连 -> 触发真实 error decoding response body
+                    0 => {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 100\r\nConnection: close\r\n\r\nID3trunc",
+                            )
+                            .await;
+                    }
+                    // 第 2 次（自动重试）：返回完整音频
+                    1 => {
+                        let body = b"ID3valid-audio-payload";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    }
+                    // 第 3、4 次：持续截断，用于验证最终报错保留底层原因链与响应头摘要
+                    _ => {
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 500\r\nConnection: close\r\n\r\npartial",
+                            )
+                            .await;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        let catalog = ResourceCatalog::load(paths).unwrap();
+        let settings = FishSettings {
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let proxy = ProxySettings {
+            mode: "direct".to_string(),
+            ..Default::default()
+        };
+        let client =
+            FishAudioClient::new("test-key".to_string(), settings, catalog, proxy, None, None)
+                .unwrap();
+
+        // 1) 单次请求遇 HTTP 200 响应体截断：应自动用 Connection: close 重试 1 次并成功
+        let audio = client
+            .synthesize(&SynthesizeRequest {
+                text: "测试".to_string(),
+                attempt: 1,
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("single-shot call should recover on 1st body truncation");
+        assert_eq!(audio, b"ID3valid-audio-payload");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 2) 连续截断时报错必须包含底层 source 链与响应头摘要，且归类为 Server（不误暂停整队列）
+        let err = client
+            .synthesize(&SynthesizeRequest {
+                text: "测试2".to_string(),
+                attempt: 1,
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .await
+            .expect_err("persistent truncation must fail");
+        assert_eq!(err.status_code, Some(200));
+        assert_eq!(err.kind, FishErrorKind::Server);
+        assert!(
+            err.message.contains("读取音频响应失败：")
+                && err.message.contains("->")
+                && err.message.contains("ct=audio/mpeg")
+                && err.message.contains("cl=500"),
+            "unexpected error detail: {}",
+            err.message
+        );
+
+        // 3) 校验请求头：必须为 HTTP/1.1 + accept-encoding: identity，且重试带 connection: close
+        let reqs = captured_headers.lock();
+        assert!(reqs[0].starts_with("POST /v1/tts HTTP/1.1"));
+        assert!(reqs[0].to_ascii_lowercase().contains("accept-encoding: identity"));
+        assert!(reqs[1].to_ascii_lowercase().contains("connection: close"));
+
+        srv.abort();
     }
 }
