@@ -2446,7 +2446,7 @@ fn apply_update_zip_impl(
         let app_exit = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
-            FORCE_EXIT.store(true, Ordering::SeqCst);
+            tray::FORCE_EXIT.store(true, Ordering::SeqCst);
             app_exit.exit(0);
         });
         Ok((
