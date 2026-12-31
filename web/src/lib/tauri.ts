@@ -33,6 +33,7 @@ import type {
   ReviewChapterData,
   Segment,
   StoryboardShot,
+  TrayPopoverState,
   UpdateInfo,
   VisualSummary,
   VoiceAssignment,
@@ -251,12 +252,23 @@ export const api = {
     invoke<string>("finish_binary_export_session", { sessionId }),
   abortBinaryExportSession: (sessionId: string) =>
     invoke<void>("abort_binary_export_session", { sessionId }),
+  reportVideoExportProgress: (
+    sessionId: string,
+    percent: number,
+    status: "running" | "done" | "cancelled" | "failed"
+  ) => invoke<void>("report_video_export_progress", { sessionId, percent, status }),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   applyLocalUpdateZip: (zipPath: string) =>
     invoke<[boolean, string]>("apply_local_update_zip", { zipPath }),
   downloadAndApplyUpdate: (downloadUrl: string, sha256: string) =>
     invoke<[boolean, string]>("download_and_apply_update", { downloadUrl, sha256 }),
   hideToTray: () => invoke<void>("hide_to_tray"),
+  showMainFromTray: () => invoke<void>("show_main_from_tray"),
+  getTrayPopoverState: () => invoke<TrayPopoverState>("get_tray_popover_state"),
+  setTrayPopoverPointerState: (inside: boolean) =>
+    invoke<void>("tray_popover_pointer_state", { inside }),
+  resizeTrayPopover: (height: number) => invoke<void>("tray_popover_resize", { height }),
+  hideTrayPopover: () => invoke<void>("hide_tray_popover"),
   quitApp: () => invoke<void>("quit_app"),
 
   onPipelineProgress: (cb: (snap: PipelineProgressSnapshot) => void): Promise<UnlistenFn> =>
@@ -269,4 +281,6 @@ export const api = {
     listen<FishRequestEvent>("fish:trace", (e) => cb(e.payload)),
   onImageTrace: (cb: (ev: ImageRequestEvent) => void): Promise<UnlistenFn> =>
     listen<ImageRequestEvent>("image:trace", (e) => cb(e.payload)),
+  onTrayProgress: (cb: (state: TrayPopoverState) => void): Promise<UnlistenFn> =>
+    listen<TrayPopoverState>("tray:progress", (e) => cb(e.payload)),
 };

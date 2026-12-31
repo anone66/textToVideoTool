@@ -1,5 +1,5 @@
 import { Muxer, StreamTarget } from "mp4-muxer";
-import { api, toAssetUrl } from "@/lib/tauri";
+import { api, isTauriRuntime, toAssetUrl } from "@/lib/tauri";
 import type { StoryboardShot, SubtitleCue } from "@/types/models";
 
 export interface ChapterVideoExportOptions {
@@ -244,8 +244,16 @@ export async function exportChapterToMp4(
     );
   }
 
+  let lastReportedTrayPct = -1;
   const report = (stage: string, pct: number) => {
-    opts.onProgress?.(stage, Math.max(0, Math.min(100, Math.round(pct))));
+    const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+    opts.onProgress?.(stage, rounded);
+    if (isTauriRuntime() && rounded !== lastReportedTrayPct) {
+      lastReportedTrayPct = rounded;
+      void api
+        .reportVideoExportProgress(opts.sessionId, rounded, rounded >= 100 ? "done" : "running")
+        .catch(() => {});
+    }
   };
 
   throwIfAborted(opts.signal);

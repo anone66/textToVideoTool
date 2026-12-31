@@ -1,5 +1,7 @@
 //! NovelVoice Studio v2.0 Tauri v2 桌面宿主应用：全量 IPC Commands 与实时事件推送。
 
+mod tray;
+
 use novelvoice_audio::{
     AudioMetadata, BundleExportOptions, ChapterBundleResult, JianyingDraftExportResult,
     align_shots_to_timeline, batch_export_chapters_structured, build_subtitle_cues,
@@ -25,8 +27,8 @@ use novelvoice_infra::{
     stage_update_zip, unique_temp_path, update_log_redaction_secrets, validate_safe_id,
 };
 use novelvoice_pipeline::{
-    PipelineOrchestrator, PipelineProgressSnapshot, QueueRunMeta, TaskControlGate, VisualScheduler,
-    VisualSummary,
+    BackgroundJobKind, BackgroundJobRecord, PipelineOrchestrator, PipelineProgressSnapshot,
+    QueueRunMeta, TaskControlGate, VisualScheduler, VisualSummary,
 };
 use novelvoice_storage::{
     ClipCache, ClipCacheKeyInput, ImageCache, ProjectManager, ProjectRepository, UsageSummary,
@@ -40,72 +42,12 @@ use std::fs;
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 static QUEUE_SEQ: AtomicU64 = AtomicU64::new(1);
-static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
-static TRAY_READY: AtomicBool = AtomicBool::new(false);
-const MAIN_TRAY_ID: &str = "main_tray";
-static LAST_TRAY_TOOLTIP: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
-
-fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
-}
-
-fn hide_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
-    }
-}
-
-fn update_tray_tooltip(app: &AppHandle, state: &AppState) {
-    let tooltip = {
-        let qs = state.queues.lock();
-        let running: Vec<&PipelineProgressSnapshot> = qs
-            .values()
-            .filter(|rt| rt.snapshot.is_running)
-            .map(|rt| &rt.snapshot)
-            .collect();
-        if running.is_empty() {
-            "NovelVoice Studio · 有声书工坊".to_string()
-        } else if running.len() == 1 {
-            let s = running[0];
-            let short_title: String = s.book_title.chars().take(18).collect();
-            format!(
-                "NovelVoice Studio · 后台任务 {}%（{}）",
-                s.overall_percent, short_title
-            )
-        } else {
-            let avg: u32 =
-                running.iter().map(|s| s.overall_percent).sum::<u32>() / (running.len() as u32);
-            format!(
-                "NovelVoice Studio · 后台运行 {} 个队列（均 {}%）",
-                running.len(),
-                avg
-            )
-        }
-    };
-    let cache = LAST_TRAY_TOOLTIP.get_or_init(|| Mutex::new(String::new()));
-    {
-        let mut last = cache.lock();
-        if *last == tooltip {
-            return;
-        }
-        *last = tooltip.clone();
-    }
-    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
-        let _ = tray.set_tooltip(Some(tooltip));
-    }
-}
 
 pub struct ExportSession {
     pub final_path: PathBuf,
@@ -135,6 +77,7 @@ fn allow_asset_dir_if_present(app: &AppHandle, raw_dir: &str) {
 pub struct QueueRuntime {
     pub gate: Arc<TaskControlGate>,
     pub snapshot: PipelineProgressSnapshot,
+    pub finished_seq: u64,
 }
 
 pub struct AppState {
@@ -147,6 +90,8 @@ pub struct AppState {
     pub repos: Mutex<HashMap<String, Arc<ProjectRepository>>>,
     pub queues: Mutex<BTreeMap<String, QueueRuntime>>,
     pub queue_order: Mutex<Vec<String>>,
+    pub bg_jobs: Mutex<BTreeMap<String, BackgroundJobRecord>>,
+    pub tray_popover: Mutex<tray::TrayPopoverController>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
     pub fish_traces: Mutex<Vec<FishRequestEvent>>,
     pub image_traces: Mutex<Vec<ImageRequestEvent>>,
@@ -182,6 +127,8 @@ impl AppState {
             repos: Mutex::new(HashMap::new()),
             queues: Mutex::new(BTreeMap::new()),
             queue_order: Mutex::new(Vec::new()),
+            bg_jobs: Mutex::new(BTreeMap::new()),
+            tray_popover: Mutex::new(tray::TrayPopoverController::default()),
             llm_traces: Mutex::new(Vec::new()),
             fish_traces: Mutex::new(Vec::new()),
             image_traces: Mutex::new(Vec::new()),
@@ -294,12 +241,17 @@ fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> Result<BootstrapInfo, 
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Arc<AppState>>, config: AppConfig) -> Result<AppConfig, String> {
+fn save_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    config: AppConfig,
+) -> Result<AppConfig, String> {
     state
         .config_store
         .save_config(&config)
         .map_err(|e| e.to_string())?;
     *state.config.lock() = config.clone();
+    tray::sync_tray_state(&app, state.inner());
     Ok(config)
 }
 
@@ -1372,6 +1324,7 @@ async fn start_pipeline(
             QueueRuntime {
                 gate: Arc::clone(&gate),
                 snapshot: initial_snapshot.clone(),
+                finished_seq: 0,
             },
         );
         order.push(queue_id.clone());
@@ -1388,7 +1341,7 @@ async fn start_pipeline(
         }
     }
     let _ = app.emit("pipeline:progress", &initial_snapshot);
-    update_tray_tooltip(&app, state.inner());
+    tray::sync_tray_state(&app, state.inner());
 
     let app_for_task = app.clone();
     let state_for_task = Arc::clone(state.inner());
@@ -1420,7 +1373,7 @@ async fn start_pipeline(
                         rt.snapshot = snap.clone();
                     }
                     let _ = app_for_snap.emit("pipeline:progress", &snap);
-                    update_tray_tooltip(&app_for_snap, &state_for_snap);
+                    tray::sync_tray_state(&app_for_snap, &state_for_snap);
                 })),
             )
             .await;
@@ -1436,8 +1389,25 @@ async fn start_pipeline(
 
         if let Some(rt) = state_for_task.queues.lock().get_mut(&qid_fin) {
             rt.snapshot.is_running = false;
+            rt.finished_seq = tray::next_finished_seq();
             if let Some(e) = &err_msg {
+                rt.snapshot.queue_state = "failed".to_string();
                 rt.snapshot.summary_text = format!("队列异常：{e}");
+            } else if matches!(
+                rt.snapshot.queue_state.as_str(),
+                "" | "running" | "pausing" | "paused" | "cancelling"
+            ) {
+                rt.snapshot.queue_state =
+                    if rt.snapshot.failed_chapters > 0 && rt.snapshot.done_chapters == 0 {
+                        "failed".to_string()
+                    } else if rt.snapshot.cancelled_chapters > 0
+                        && rt.snapshot.done_chapters == 0
+                        && rt.snapshot.failed_chapters == 0
+                    {
+                        "cancelled".to_string()
+                    } else {
+                        "done".to_string()
+                    };
             }
             done_ch = rt.snapshot.done_chapters;
             failed_ch = rt.snapshot.failed_chapters;
@@ -1445,7 +1415,7 @@ async fn start_pipeline(
             review_ch = rt.snapshot.review_waiting_chapters;
             let _ = app_for_task.emit("pipeline:progress", &rt.snapshot);
         }
-        update_tray_tooltip(&app_for_task, &state_for_task);
+        tray::sync_tray_state(&app_for_task, &state_for_task);
 
         let _ = app_for_task.emit(
             "pipeline:finished",
@@ -1468,6 +1438,7 @@ async fn start_pipeline(
 
 #[tauri::command]
 fn control_pipeline(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     queue_id: Option<String>,
     action: String,
@@ -1497,11 +1468,16 @@ fn control_pipeline(
         ("cancel", Some(cid)) => gate.request_cancel_chapter(cid),
         _ => return Err(format!("未知控制动作：{action}")),
     }
+    tray::sync_tray_state(&app, state.inner());
     Ok(())
 }
 
 #[tauri::command]
-fn remove_queue(state: State<'_, Arc<AppState>>, queue_id: String) -> Result<(), String> {
+fn remove_queue(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    queue_id: String,
+) -> Result<(), String> {
     let mut qs = state.queues.lock();
     if let Some(rt) = qs.get(&queue_id) {
         if rt.snapshot.is_running {
@@ -1509,10 +1485,12 @@ fn remove_queue(state: State<'_, Arc<AppState>>, queue_id: String) -> Result<(),
         }
     }
     qs.remove(&queue_id);
+    drop(qs);
     state.queue_order.lock().retain(|id| id != &queue_id);
     state.llm_traces.lock().retain(|ev| ev.queue_id != queue_id);
     state.fish_traces.lock().retain(|ev| ev.queue_id != queue_id);
     state.image_traces.lock().retain(|ev| ev.queue_id != queue_id);
+    tray::sync_tray_state(&app, state.inner());
     Ok(())
 }
 
@@ -1927,10 +1905,16 @@ async fn batch_generate_character_sheets(
     let img_cache = ImageCache::open(state.paths.project_image_cache_dir(&book.id));
     let sched = VisualScheduler::new(repo, img_cache, state.catalog.clone(), img_cli, pdir);
 
+    let job_guard = tray::BackgroundJobGuard::start(
+        app.clone(),
+        Arc::clone(state.inner()),
+        BackgroundJobKind::CharacterSheet,
+        total,
+    );
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors = Vec::new();
-    for ch in targets {
+    for (idx, ch) in targets.into_iter().enumerate() {
         match sched.generate_character_sheet(&book, &ch, false, None).await {
             Ok(_) => succeeded += 1,
             Err(e) => {
@@ -1938,7 +1922,23 @@ async fn batch_generate_character_sheets(
                 errors.push(format!("{}：{e}", ch.name));
             }
         }
+        let done = idx + 1;
+        let pct = ((done as f64 / total.max(1) as f64) * 100.0).round() as u32;
+        job_guard.update_progress(done, total, pct);
     }
+    let final_state = if failed > 0 && succeeded == 0 {
+        "failed"
+    } else {
+        "done"
+    };
+    let final_pct = if failed == 0 {
+        100
+    } else if total > 0 {
+        ((succeeded as f64 / total as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    job_guard.finish(final_state, succeeded, total, final_pct);
     Ok(BatchSheetResult {
         total,
         succeeded,
@@ -2281,10 +2281,49 @@ async fn run_chapter_visuals(
         img_cli,
         pdir,
     ));
+    let total_shots = shots.len();
+    let job_guard = tray::BackgroundJobGuard::start(
+        app.clone(),
+        Arc::clone(state.inner()),
+        BackgroundJobKind::StoryboardVisual,
+        total_shots,
+    );
+    let app_for_vis = app.clone();
+    let state_for_vis = Arc::clone(state.inner());
+    let vis_job_id = job_guard.job_id().to_string();
     let gate = TaskControlGate::new(None);
     let summary = sched
-        .generate_chapter_visuals(book, chapter, shots, gate, bypass_cache, None)
+        .generate_chapter_visuals(
+            book,
+            chapter,
+            shots,
+            gate,
+            bypass_cache,
+            Some(Arc::new(move |done, total| {
+                let pct = if total > 0 {
+                    ((done as f64 / total as f64) * 100.0).round() as u32
+                } else {
+                    100
+                };
+                tray::update_bg_job_progress(&app_for_vis, &state_for_vis, &vis_job_id, done, total, pct);
+            })),
+        )
         .await;
+    let final_state = if summary.failed > 0 && summary.generated + summary.cached == 0 {
+        "failed"
+    } else {
+        "done"
+    };
+    let completed = summary.generated + summary.cached;
+    let denom = summary.total.max(total_shots);
+    let final_pct = if summary.failed == 0 {
+        100
+    } else if denom > 0 {
+        ((completed as f64 / denom as f64) * 100.0).round() as u32
+    } else {
+        0
+    };
+    job_guard.finish(final_state, completed, denom, final_pct);
     Ok(summary)
 }
 
@@ -2564,36 +2603,75 @@ fn write_binary_export_chunk(
 
 #[tauri::command]
 fn finish_binary_export_session(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<String, String> {
+    let sid = session_id.trim();
     let mut session = state
         .export_sessions
         .lock()
-        .remove(session_id.trim())
+        .remove(sid)
         .ok_or_else(|| "找不到待提交的视频导出会话".to_string())?;
-    session
-        .file
-        .flush()
-        .map_err(|e| format!("刷新导出文件缓冲失败：{e}"))?;
+    if let Err(e) = session.file.flush() {
+        tray::upsert_video_export_job(&app, state.inner(), sid, 0, "failed");
+        return Err(format!("刷新导出文件缓冲失败：{e}"));
+    }
     let final_path = session.final_path;
     let tmp_path = session.tmp_path;
     drop(session.file);
-    replace_file_atomic(&tmp_path, &final_path)
-        .map_err(|e| format!("原子提交导出文件失败（{}）：{e}", final_path.display()))?;
+    if let Err(e) = replace_file_atomic(&tmp_path, &final_path) {
+        tray::upsert_video_export_job(&app, state.inner(), sid, 0, "failed");
+        return Err(format!("原子提交导出文件失败（{}）：{e}", final_path.display()));
+    }
+    tray::upsert_video_export_job(&app, state.inner(), sid, 100, "done");
     Ok(final_path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
 fn abort_binary_export_session(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
-    if let Some(session) = state.export_sessions.lock().remove(session_id.trim()) {
+    let sid = session_id.trim();
+    if let Some(session) = state.export_sessions.lock().remove(sid) {
         let tmp_path = session.tmp_path;
         drop(session.file);
         let _ = fs::remove_file(tmp_path);
+        tray::upsert_video_export_job(&app, state.inner(), sid, 0, "cancelled");
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn report_video_export_progress(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    percent: u32,
+    status: String,
+) -> Result<(), String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let norm = status.trim();
+    let has_session = state.export_sessions.lock().contains_key(sid);
+    if norm == "running" || norm.is_empty() {
+        if !has_session {
+            return Ok(());
+        }
+    } else {
+        let has_existing_job = state
+            .bg_jobs
+            .lock()
+            .contains_key(&format!("bg_vid_{sid}"));
+        if !has_session && !has_existing_job {
+            return Ok(());
+        }
+    }
+    tray::upsert_video_export_job(&app, state.inner(), sid, percent, norm);
     Ok(())
 }
 
@@ -2631,16 +2709,49 @@ async fn download_and_apply_update(
 
 #[tauri::command]
 fn hide_to_tray(app: AppHandle) -> Result<(), String> {
-    if !TRAY_READY.load(Ordering::SeqCst) {
+    if !tray::TRAY_READY.load(Ordering::SeqCst) {
         return Err("当前桌面环境未启用系统托盘，已取消隐藏窗口。".to_string());
     }
-    hide_main_window(&app);
+    tray::hide_main_window(&app);
     Ok(())
 }
 
 #[tauri::command]
+fn show_main_from_tray(app: AppHandle) -> Result<(), String> {
+    tray::show_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_tray_popover_state(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> tray::TrayPopoverState {
+    tray::build_tray_popover_state(&app, state.inner())
+}
+
+#[tauri::command]
+fn tray_popover_pointer_state(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    inside: bool,
+) {
+    tray::handle_popover_pointer_state(&app, state.inner(), inside);
+}
+
+#[tauri::command]
+fn tray_popover_resize(app: AppHandle, state: State<'_, Arc<AppState>>, height: f64) {
+    tray::handle_popover_resize(&app, state.inner(), height);
+}
+
+#[tauri::command]
+fn hide_tray_popover(app: AppHandle) {
+    tray::hide_tray_popover(&app);
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle) -> Result<(), String> {
-    FORCE_EXIT.store(true, Ordering::SeqCst);
+    tray::FORCE_EXIT.store(true, Ordering::SeqCst);
     app.exit(0);
     Ok(())
 }
@@ -2656,6 +2767,7 @@ pub fn run() {
                 tauri_resource_dir.as_deref(),
             ));
             let setup_paths = state.paths.clone();
+            let state_for_tray = Arc::clone(&state);
             app.manage(state);
 
             let scope = app.asset_protocol_scope();
@@ -2670,68 +2782,40 @@ pub fn run() {
                 }
             }
 
-            // 注册系统托盘图标与右键菜单（Linux 缺少 AppIndicator 扩展时优雅降级，不阻断启动）
-            let tray_result: tauri::Result<()> = (|| {
-                let show_item =
-                    MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
-                let hide_item =
-                    MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
-                let sep_item = PredefinedMenuItem::separator(app)?;
-                let quit_item =
-                    MenuItem::with_id(app, "tray_quit", "退出程序", true, None::<&str>)?;
-                let tray_menu =
-                    Menu::with_items(app, &[&show_item, &hide_item, &sep_item, &quit_item])?;
-
-                let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
-                    .menu(&tray_menu)
-                    .tooltip("NovelVoice Studio · 有声书工坊")
-                    .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id().as_ref() {
-                        "tray_show" => show_main_window(app),
-                        "tray_hide" => hide_main_window(app),
-                        "tray_quit" => {
-                            FORCE_EXIT.store(true, Ordering::SeqCst);
-                            app.exit(0);
-                        }
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| match event {
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } => {
-                            show_main_window(tray.app_handle());
-                        }
-                        _ => {}
-                    });
-                if let Some(icon) = app.default_window_icon() {
-                    tray_builder = tray_builder.icon(icon.clone());
-                }
-                tray_builder.build(app)?;
-                Ok(())
-            })();
-
-            match tray_result {
-                Ok(()) => TRAY_READY.store(true, Ordering::SeqCst),
+            // 注册系统托盘与进度简要面板（Linux 缺少 AppIndicator 扩展时优雅降级，不阻断启动）
+            match tray::setup_system_tray(app, state_for_tray.as_ref()) {
+                Ok(()) => tray::TRAY_READY.store(true, Ordering::SeqCst),
                 Err(e) => {
-                    TRAY_READY.store(false, Ordering::SeqCst);
+                    tray::TRAY_READY.store(false, Ordering::SeqCst);
                     tracing::warn!("初始化系统托盘失败，将禁用托盘隐藏并以常规窗口模式运行：{e}");
                 }
             }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == tray::TRAY_POPOVER_LABEL {
+                match event {
+                    WindowEvent::Focused(false) => {
+                        tray::handle_popover_focus_lost(window.app_handle());
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if !tray::FORCE_EXIT.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            tray::hide_tray_popover(window.app_handle());
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
-                    if FORCE_EXIT.load(Ordering::SeqCst) || !TRAY_READY.load(Ordering::SeqCst) {
+                    if tray::FORCE_EXIT.load(Ordering::SeqCst)
+                        || !tray::TRAY_READY.load(Ordering::SeqCst)
+                    {
                         return;
                     }
                     let close_to_tray = window
@@ -2740,17 +2824,19 @@ pub fn run() {
                         .unwrap_or(true);
                     if close_to_tray {
                         api.prevent_close();
-                        let _ = window.hide();
+                        tray::hide_main_window(window.app_handle());
                     }
                 }
                 WindowEvent::Resized(_) => {
-                    if TRAY_READY.load(Ordering::SeqCst) && window.is_minimized().unwrap_or(false) {
+                    if tray::TRAY_READY.load(Ordering::SeqCst)
+                        && window.is_minimized().unwrap_or(false)
+                    {
                         let minimize_to_tray = window
                             .try_state::<Arc<AppState>>()
                             .map(|s| s.config.lock().minimize_to_tray)
                             .unwrap_or(false);
                         if minimize_to_tray {
-                            let _ = window.hide();
+                            tray::hide_main_window(window.app_handle());
                         }
                     }
                 }
@@ -2813,10 +2899,16 @@ pub fn run() {
             write_binary_export_chunk,
             finish_binary_export_session,
             abort_binary_export_session,
+            report_video_export_progress,
             check_update,
             apply_local_update_zip,
             download_and_apply_update,
             hide_to_tray,
+            show_main_from_tray,
+            get_tray_popover_state,
+            tray_popover_pointer_state,
+            tray_popover_resize,
+            hide_tray_popover,
             quit_app,
         ])
         .run(tauri::generate_context!())

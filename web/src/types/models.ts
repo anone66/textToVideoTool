@@ -765,3 +765,46 @@ export interface UpdateInfo {
   asset_name?: string;
   can_auto_apply?: boolean;
 }
+
+export interface TrayStageProgress {
+  key: "llm" | "tts" | "mastering" | "visual" | "character_sheet" | "video_export" | string;
+  label: string;
+  status: string;
+  percent: number;
+  done: number;
+  total: number;
+  unit: string;
+  inflight: number;
+  concurrency: number;
+  active: boolean;
+}
+
+export interface TrayTaskProgress {
+  task_no: number;
+  kind: "pipeline" | "character_sheet" | "storyboard_visual" | "video_export" | string;
+  state: string;
+  overall_percent: number;
+  inflight_total: number;
+  role_extract_status: string;
+  stages: TrayStageProgress[];
+}
+
+export interface TrayProgressSummary {
+  global_state: string;
+  has_active_tasks: boolean;
+  running_count: number;
+  paused_count: number;
+  active_task_count: number;
+  overall_percent: number;
+  inflight_total: number;
+  showing_recent_completed: boolean;
+  aggregate_stages: TrayStageProgress[];
+  tasks: TrayTaskProgress[];
+}
+
+export interface TrayPopoverState {
+  summary: TrayProgressSummary;
+  theme: "light" | "dark" | string;
+  main_visible: boolean;
+  pinned: boolean;
+}

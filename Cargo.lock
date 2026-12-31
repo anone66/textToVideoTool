@@ -2443,6 +2443,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-appender",
  "uuid",
