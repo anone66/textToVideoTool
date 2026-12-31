@@ -91,6 +91,7 @@ pub struct AppState {
     pub queues: Mutex<BTreeMap<String, QueueRuntime>>,
     pub queue_order: Mutex<Vec<String>>,
     pub llm_limiter: Arc<ConcurrencyLimiter>,
+    pub fish_timeout_sec: Arc<AtomicU64>,
     pub bg_jobs: Mutex<BTreeMap<String, BackgroundJobRecord>>,
     pub tray_popover: Mutex<tray::TrayPopoverController>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
@@ -117,6 +118,7 @@ impl AppState {
         let config_store = ConfigStore::new(paths.clone());
         let config = config_store.load_config();
         let initial_llm_conc = config.active_llm_profile().concurrency.max(1);
+        let initial_fish_timeout = config.fish.effective_timeout_sec();
         let secrets = SecretStore::open(paths.secrets_file());
         update_log_redaction_secrets(secrets.all_values_for_masking());
         Self {
@@ -130,6 +132,7 @@ impl AppState {
             queues: Mutex::new(BTreeMap::new()),
             queue_order: Mutex::new(Vec::new()),
             llm_limiter: ConcurrencyLimiter::new(initial_llm_conc),
+            fish_timeout_sec: Arc::new(AtomicU64::new(initial_fish_timeout)),
             bg_jobs: Mutex::new(BTreeMap::new()),
             tray_popover: Mutex::new(tray::TrayPopoverController::default()),
             llm_traces: Mutex::new(Vec::new()),
@@ -254,9 +257,13 @@ fn save_config(
         .save_config(&config)
         .map_err(|e| e.to_string())?;
     let next_llm_conc = config.active_llm_profile().concurrency.max(1);
+    let next_fish_timeout = config.fish.effective_timeout_sec();
     *state.config.lock() = config.clone();
-    // 立即热更新全局共享 LLM 并发上限，运行中的队列与等待任务立刻生效
+    // 立即热更新全局共享 LLM 并发上限与 Fish 超时时间，运行中/暂停恢复的队列立刻生效
     state.llm_limiter.set_max_concurrency(next_llm_conc);
+    state
+        .fish_timeout_sec
+        .store(next_fish_timeout, Ordering::Relaxed);
     let updated_snaps: Vec<PipelineProgressSnapshot> = {
         let mut qs = state.queues.lock();
         let mut snaps = Vec::new();
@@ -1245,6 +1252,9 @@ async fn start_pipeline(
     let app_for_fish = app.clone();
     let state_for_fish = Arc::clone(state.inner());
     let qid_for_fish = queue_id.clone();
+    state
+        .fish_timeout_sec
+        .store(cfg.fish.effective_timeout_sec(), Ordering::Relaxed);
     let fish_client = FishAudioClient::new(
         fish_key,
         cfg.fish.clone(),
@@ -1264,7 +1274,7 @@ async fn start_pipeline(
         })),
     )
     .ok()
-    .map(Arc::new);
+    .map(|cli| Arc::new(cli.with_shared_timeout(Arc::clone(&state.fish_timeout_sec))));
 
     let project_dir = state.paths.project_dir(&book.id);
     let clip_cache = ClipCache::open(project_dir.join("cache").join("clips"));

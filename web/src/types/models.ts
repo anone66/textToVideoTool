@@ -227,6 +227,7 @@ export interface FishSettings {
   language: string;
   quality_guard: boolean;
   concurrency: number;
+  timeout_sec?: number;
   min_interval_ms: number;
   budget_confirm_usd: number;
   read_chapter_title: boolean;

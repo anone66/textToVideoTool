@@ -1,6 +1,6 @@
 //! Fish Audio REST API 异步客户端（严格模型枚举校验、s3-pro-free 护栏、实时请求追踪、动态代理刷新与音色库检索）。
 
-use novelvoice_domain::{FishSettings, ProxySettings};
+use novelvoice_domain::{FishSettings, ProxySettings, resolve_fish_timeout_sec};
 use novelvoice_infra::{
     ProxyTarget, ResolvedProxy, ResourceCatalog, RouteStatusReport, resolve_proxy_for_target,
 };
@@ -11,6 +11,7 @@ use std::error::Error as StdError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
@@ -139,6 +140,7 @@ pub type FishRequestHook = Arc<dyn Fn(FishRequestEvent) + Send + Sync>;
 struct ClientBundle {
     client: reqwest::Client,
     resolved_proxy: ResolvedProxy,
+    timeout_sec: u64,
 }
 
 pub struct FishAudioClient {
@@ -146,6 +148,7 @@ pub struct FishAudioClient {
     pub settings: FishSettings,
     catalog: ResourceCatalog,
     proxy_settings: ProxySettings,
+    shared_timeout_sec: Option<Arc<AtomicU64>>,
     bundle: RwLock<ClientBundle>,
     on_route_event: Option<FishRouteHook>,
     on_request_event: Option<FishRequestHook>,
@@ -186,7 +189,10 @@ impl FishAudioClient {
     fn build_bundle(
         base_url: &str,
         proxy_settings: &ProxySettings,
+        timeout_sec: u64,
     ) -> Result<ClientBundle, FishError> {
+        let timeout_sec = resolve_fish_timeout_sec(timeout_sec);
+        let connect_timeout_sec = timeout_sec.min(20);
         let tts_url = format!("{}/v1/tts", base_url.trim_end_matches('/'));
         let resolved_proxy = resolve_proxy_for_target(proxy_settings, ProxyTarget::Fish, &tts_url);
         if resolved_proxy.source == "invalid_custom" {
@@ -205,9 +211,9 @@ impl FishAudioClient {
             .no_gzip()
             .no_deflate()
             .no_brotli()
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(90))
-            .timeout(Duration::from_secs(180))
+            .connect_timeout(Duration::from_secs(connect_timeout_sec))
+            .read_timeout(Duration::from_secs(timeout_sec))
+            .timeout(Duration::from_secs(timeout_sec))
             .pool_idle_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(4)
             .tcp_keepalive(Duration::from_secs(20));
@@ -225,6 +231,7 @@ impl FishAudioClient {
         Ok(ClientBundle {
             client,
             resolved_proxy,
+            timeout_sec,
         })
     }
 
@@ -236,21 +243,61 @@ impl FishAudioClient {
         on_route_event: Option<FishRouteHook>,
         on_request_event: Option<FishRequestHook>,
     ) -> Result<Self, FishError> {
-        let bundle = Self::build_bundle(&settings.base_url, &proxy_settings)?;
+        let timeout_sec = settings.effective_timeout_sec();
+        let bundle = Self::build_bundle(&settings.base_url, &proxy_settings, timeout_sec)?;
         Ok(Self {
             api_key: api_key.trim().to_string(),
             settings,
             catalog,
             proxy_settings,
+            shared_timeout_sec: None,
             bundle: RwLock::new(bundle),
             on_route_event,
             on_request_event,
         })
     }
 
+    /// 绑定全局共享超时原子值，使运行中/暂停恢复的队列在保存设置后立即采用最新超时时间。
+    pub fn with_shared_timeout(mut self, shared: Arc<AtomicU64>) -> Self {
+        self.shared_timeout_sec = Some(shared);
+        self
+    }
+
+    pub fn effective_timeout_sec(&self) -> u64 {
+        let raw = self
+            .shared_timeout_sec
+            .as_ref()
+            .map(|a| a.load(Ordering::Relaxed))
+            .unwrap_or(self.settings.timeout_sec);
+        resolve_fish_timeout_sec(raw)
+    }
+
+    fn current_client_and_proxy(&self) -> Result<(reqwest::Client, ResolvedProxy, u64), FishError> {
+        let desired_timeout = self.effective_timeout_sec();
+        {
+            let guard = self.bundle.read();
+            if guard.timeout_sec == desired_timeout {
+                return Ok((
+                    guard.client.clone(),
+                    guard.resolved_proxy.clone(),
+                    guard.timeout_sec,
+                ));
+            }
+        }
+        let next = Self::build_bundle(&self.settings.base_url, &self.proxy_settings, desired_timeout)?;
+        let out = (
+            next.client.clone(),
+            next.resolved_proxy.clone(),
+            next.timeout_sec,
+        );
+        *self.bundle.write() = next;
+        Ok(out)
+    }
+
     /// 重新探测最新系统代理并重建 HTTP 连接池（用于中途开关代理软件或网络恢复后继续任务）。
     pub fn refresh_proxy_client(&self) -> Result<ResolvedProxy, FishError> {
-        let next = Self::build_bundle(&self.settings.base_url, &self.proxy_settings)?;
+        let timeout_sec = self.effective_timeout_sec();
+        let next = Self::build_bundle(&self.settings.base_url, &self.proxy_settings, timeout_sec)?;
         let resolved = next.resolved_proxy.clone();
         *self.bundle.write() = next;
         Ok(resolved)
@@ -348,10 +395,7 @@ impl FishAudioClient {
 
         let payload = self.build_tts_payload(chosen_model, req);
 
-        let (client, resolved_proxy) = {
-            let guard = self.bundle.read();
-            (guard.client.clone(), guard.resolved_proxy.clone())
-        };
+        let (client, resolved_proxy, timeout_sec) = self.current_client_and_proxy()?;
 
         let request_id = if req.clip_id.is_empty() {
             Uuid::new_v4().simple().to_string()[..12].to_string()
@@ -412,7 +456,13 @@ impl FishAudioClient {
                 .map_err(|e| {
                     let ms = t0.elapsed().as_millis() as u64;
                     let detail = format_reqwest_error_chain(&e);
-                    let msg = format!("Fish Audio 网络异常：{detail}");
+                    let msg = if e.is_timeout() {
+                        format!(
+                            "Fish Audio 请求超时（当前超时 {timeout_sec} 秒，可在设置 → Fish Audio 合成中调大）：{detail}"
+                        )
+                    } else {
+                        format!("Fish Audio 网络异常：{detail}")
+                    };
                     self.emit_route(RouteStatusReport {
                         target: ProxyTarget::Fish,
                         mode: resolved_proxy.mode.clone(),
@@ -1081,6 +1131,98 @@ mod tests {
         let text = parsed["text"].as_str().unwrap_or("");
         assert_eq!(text, "好");
         assert!(text.len() <= 6, "连通性测试文本应仅占几个字节，当前为 {} 字节", text.len());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn configurable_and_hot_updated_timeout_controls_fish_request_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 模拟 Fish 接口延迟 1300ms 后返回音频
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                    let body = b"ID3slow-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        let catalog = ResourceCatalog::load(paths).unwrap();
+        let shared_timeout = Arc::new(AtomicU64::new(1));
+        let settings = FishSettings {
+            base_url: format!("http://{addr}"),
+            timeout_sec: 1,
+            ..Default::default()
+        };
+        let proxy = ProxySettings {
+            mode: "direct".to_string(),
+            ..Default::default()
+        };
+        let client = FishAudioClient::new(
+            "test-key".to_string(),
+            settings,
+            catalog,
+            proxy,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_shared_timeout(Arc::clone(&shared_timeout));
+
+        // 1) 超时设为 1s 时，1.3s 延迟的请求必须超时失败并提示当前超时秒数
+        let err = client
+            .synthesize(&SynthesizeRequest {
+                text: "好".to_string(),
+                attempt: 1,
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .await
+            .expect_err("1s timeout should fail on 1.3s slow server");
+        assert_eq!(err.kind, FishErrorKind::Network);
+        assert!(
+            err.message.contains("当前超时 1 秒"),
+            "timeout error should surface configured seconds, got: {}",
+            err.message
+        );
+
+        // 2) 热调大共享超时至 5s 后，同一个 client 立即重建连接池并成功收到音频
+        shared_timeout.store(5, Ordering::Relaxed);
+        let audio = client
+            .synthesize(&SynthesizeRequest {
+                text: "好".to_string(),
+                attempt: 1,
+                max_attempts: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("hot-updated 5s timeout should succeed on 1.3s slow server");
+        assert_eq!(audio, b"ID3slow-ok");
 
         srv.abort();
     }

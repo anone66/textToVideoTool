@@ -112,6 +112,9 @@ pub struct FishSettings {
     pub language: String,
     pub quality_guard: bool,
     pub concurrency: usize,
+    /// 单句 TTS 请求与流式读取超时时间（秒，默认 180，范围 1..=1800）
+    #[serde(default = "default_fish_timeout_sec")]
+    pub timeout_sec: u64,
     pub min_interval_ms: u64,
     pub budget_confirm_usd: f64,
     pub read_chapter_title: bool,
@@ -132,6 +135,26 @@ fn default_true() -> bool {
     true
 }
 
+pub const DEFAULT_FISH_TIMEOUT_SEC: u64 = 180;
+
+pub fn resolve_fish_timeout_sec(raw: u64) -> u64 {
+    if raw == 0 {
+        DEFAULT_FISH_TIMEOUT_SEC
+    } else {
+        raw.clamp(1, 1800)
+    }
+}
+
+fn default_fish_timeout_sec() -> u64 {
+    DEFAULT_FISH_TIMEOUT_SEC
+}
+
+impl FishSettings {
+    pub fn effective_timeout_sec(&self) -> u64 {
+        resolve_fish_timeout_sec(self.timeout_sec)
+    }
+}
+
 impl Default for FishSettings {
     fn default() -> Self {
         Self {
@@ -146,6 +169,7 @@ impl Default for FishSettings {
             language: "zh".to_string(),
             quality_guard: false,
             concurrency: 2,
+            timeout_sec: DEFAULT_FISH_TIMEOUT_SEC,
             min_interval_ms: 300,
             budget_confirm_usd: 5.0,
             read_chapter_title: true,
@@ -527,6 +551,10 @@ mod tests {
         assert_eq!(cfg.theme, "dark");
         assert_eq!(cfg.default_workflow_mode, WorkflowMode::Review);
         assert_eq!(cfg.fish.concurrency, 1);
+        assert_eq!(cfg.fish.timeout_sec, DEFAULT_FISH_TIMEOUT_SEC);
+        assert_eq!(cfg.fish.effective_timeout_sec(), DEFAULT_FISH_TIMEOUT_SEC);
+        assert_eq!(resolve_fish_timeout_sec(0), DEFAULT_FISH_TIMEOUT_SEC);
+        assert_eq!(resolve_fish_timeout_sec(3600), 1800);
         assert_eq!(cfg.fish.merge_max_chars, 320);
         assert!(cfg.audio.bgm_enable_ducking);
         assert!(!cfg.audio.normalize_loudness);

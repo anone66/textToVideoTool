@@ -131,6 +131,7 @@ export function SettingsPage() {
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [draft, setDraft] = useState<AppConfig | null>(config);
   const [llmConcurrencyInput, setLlmConcurrencyInput] = useState<string>("");
+  const [fishTimeoutInput, setFishTimeoutInput] = useState<string>("180");
   const [llmKey, setLlmKey] = useState("");
   const [imageKey, setImageKey] = useState("");
   const [fishKey, setFishKey] = useState("");
@@ -165,6 +166,13 @@ export function SettingsPage() {
       setLlmConcurrencyInput(String(Math.max(1, draftActiveProfile.concurrency || 1)));
     }
   }, [draftActiveProfile?.id, draftActiveProfile?.concurrency]);
+
+  useEffect(() => {
+    if (draft) {
+      const sec = Math.max(10, Math.min(1800, Math.floor(draft.fish.timeout_sec ?? 180) || 180));
+      setFishTimeoutInput(String(sec));
+    }
+  }, [draft?.fish.timeout_sec]);
 
   if (!draft) {
     return (
@@ -287,12 +295,22 @@ export function SettingsPage() {
         ? Math.min(64, parsedConc)
         : Math.max(1, Math.min(64, activeProfile.concurrency || 1));
     setLlmConcurrencyInput(String(clampedConc));
+    const parsedFishTimeout = Math.floor(Number(fishTimeoutInput));
+    const clampedFishTimeout =
+      Number.isFinite(parsedFishTimeout) && parsedFishTimeout >= 10
+        ? Math.min(1800, parsedFishTimeout)
+        : Math.max(10, Math.min(1800, Math.floor(draft.fish.timeout_sec ?? 180) || 180));
+    setFishTimeoutInput(String(clampedFishTimeout));
     const normalizedDraft: AppConfig = {
       ...draft,
       active_llm_profile_id: activeProfile.id,
       llm_profiles: draft.llm_profiles.map((p) =>
         p.id === activeProfile.id ? { ...p, concurrency: clampedConc } : p
       ),
+      fish: {
+        ...draft.fish,
+        timeout_sec: clampedFishTimeout,
+      },
     };
     setDraft(normalizedDraft);
     await saveConfig(normalizedDraft);
@@ -1282,7 +1300,7 @@ export function SettingsPage() {
         {tab === "fish" && (
           <div className="max-w-2xl space-y-4">
             <h2 className="text-base font-semibold">Fish Audio TTS 与免费模型护栏</h2>
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="space-y-1 text-xs">
                 <span className="block font-medium text-[var(--nv-text-muted)]">默认模型</span>
                 <UiSelect
@@ -1316,7 +1334,43 @@ export function SettingsPage() {
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm"
                 />
               </label>
-              <label className="col-span-2 space-y-1 text-xs">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-[var(--nv-text-muted)]">
+                  单句超时（秒，10~1800）
+                </span>
+                <input
+                  type="number"
+                  min={10}
+                  max={1800}
+                  value={fishTimeoutInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setFishTimeoutInput(raw);
+                    if (raw.trim() === "") return;
+                    const parsed = Math.floor(Number(raw));
+                    if (Number.isFinite(parsed) && parsed >= 10) {
+                      setDraft({
+                        ...draft,
+                        fish: { ...draft.fish, timeout_sec: Math.min(1800, parsed) },
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Math.floor(Number(fishTimeoutInput));
+                    const clamped =
+                      Number.isFinite(parsed) && parsed >= 10 ? Math.min(1800, parsed) : 180;
+                    setFishTimeoutInput(String(clamped));
+                    if (clamped !== (draft.fish.timeout_sec ?? 180)) {
+                      setDraft({
+                        ...draft,
+                        fish: { ...draft.fish, timeout_sec: clamped },
+                      });
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm"
+                />
+              </label>
+              <label className="sm:col-span-3 space-y-1 text-xs">
                 <span className="font-medium text-[var(--nv-text-muted)]">
                   Fish Audio API Key（
                   {bootstrap?.secrets_status[draft.fish.secret_key_name]
