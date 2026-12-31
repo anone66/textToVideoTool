@@ -290,7 +290,12 @@ export function SettingsPage() {
     setBusy(true);
     try {
       await persistAllSettings();
-      notify("success", "全部设置与 DPAPI 加密密钥已保存");
+      notify(
+        "success",
+        bootstrap?.platform === "linux"
+          ? "全部设置与本地密钥已保存"
+          : "全部设置与 DPAPI 加密密钥已保存"
+      );
     } catch (err) {
       notify("error", `保存失败：${String(err)}`);
     } finally {
@@ -363,7 +368,20 @@ export function SettingsPage() {
     }
   };
 
+  const isLinux = bootstrap?.platform === "linux";
+  const isPortable = bootstrap?.is_portable_mode ?? true;
+  const secretStorageLabel = isLinux ? "本机 0600 权限私有文件存储" : "Windows DPAPI 本地加密存储";
+  const canAutoApplyUpdate =
+    availableUpdate?.can_auto_apply ?? (isPortable && !isLinux);
+
   const handleInstallOnlineUpdate = async () => {
+    if (!canAutoApplyUpdate) {
+      const targetUrl = availableUpdate?.download_url || availableUpdate?.html_url;
+      if (targetUrl) {
+        await openExternalUrl(targetUrl);
+      }
+      return;
+    }
     if (!availableUpdate?.download_url) {
       if (availableUpdate?.html_url) {
         await openExternalUrl(availableUpdate.html_url);
@@ -867,7 +885,7 @@ export function SettingsPage() {
 
               <label className="sm:col-span-2 space-y-1.5 text-xs">
                 <span className="font-medium text-[var(--nv-text-muted)]">
-                  API Key（Windows DPAPI 本地加密存储；
+                  API Key（{secretStorageLabel}；
                   {bootstrap?.secrets_status[activeProfile.secret_key_name]
                     ? "当前已保存，留空不修改"
                     : "尚未填写"}
@@ -1157,7 +1175,7 @@ export function SettingsPage() {
 
               <label className="sm:col-span-2 space-y-1.5 text-xs">
                 <span className="font-medium text-[var(--nv-text-muted)]">
-                  生图 API Key（Windows DPAPI 本地加密；
+                  生图 API Key（{secretStorageLabel}；
                   {bootstrap?.secrets_status[activeImageProfile.secret_key_name]
                     ? "当前已保存，留空不修改"
                     : "尚未填写"}
@@ -1363,7 +1381,7 @@ export function SettingsPage() {
                   {
                     value: "system",
                     label: "跟随系统代理",
-                    description: "自动读取 Windows 系统代理与环境变量",
+                    description: "自动读取系统代理（Windows 注册表 / 环境变量 HTTP_PROXY）",
                   },
                   {
                     value: "none",
@@ -1458,7 +1476,9 @@ export function SettingsPage() {
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => void api.hideToTray()}
+                  onClick={() =>
+                    void api.hideToTray().catch((err) => notify("warning", String(err)))
+                  }
                   className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-3.5 py-1.5 text-xs font-medium hover:border-[var(--nv-primary)]"
                 >
                   立即最小化到托盘
@@ -1474,11 +1494,34 @@ export function SettingsPage() {
             </div>
 
             <div className="border-t border-[var(--nv-border)] pt-5 space-y-4">
-              <h2 className="text-base font-semibold">无损数据便携更新</h2>
+              <h2 className="text-base font-semibold">
+                {isPortable && !isLinux ? "无损数据便携更新" : "软件版本检查与升级"}
+              </h2>
             <p className="text-xs text-[var(--nv-text-muted)]">
-              当前版本：v{bootstrap?.version ?? "2.0.0"} · 更新过程严格保护并排除{" "}
-              <code className="rounded bg-[var(--nv-canvas)] px-1">data/</code>{" "}
-              目录，所有项目库、密钥与音频缓存 100% 保留。
+              当前版本：v{bootstrap?.version ?? "2.0.0"} ·{" "}
+              {isPortable && !isLinux ? (
+                <>
+                  更新过程严格保护并排除{" "}
+                  <code className="rounded bg-[var(--nv-canvas)] px-1">data/</code>{" "}
+                  目录，所有项目库、密钥与音频缓存 100% 保留。
+                </>
+              ) : isLinux ? (
+                <>
+                  Ubuntu (.deb) 安装模式 · 数据保存在{" "}
+                  <code className="rounded bg-[var(--nv-canvas)] px-1">
+                    {bootstrap?.data_dir ?? "~/.local/share/NovelVoice/data"}
+                  </code>
+                  ，下载新版 .deb 覆盖安装不会影响用户数据。
+                </>
+              ) : (
+                <>
+                  系统安装模式 · 数据保存在{" "}
+                  <code className="rounded bg-[var(--nv-canvas)] px-1">
+                    {bootstrap?.data_dir ?? "%LOCALAPPDATA%\\NovelVoice\\data"}
+                  </code>
+                  ，下载新版安装程序覆盖安装不会影响用户数据。
+                </>
+              )}
             </p>
             <div className="flex items-center gap-3">
               <button
@@ -1489,14 +1532,16 @@ export function SettingsPage() {
                 <Download className="h-3.5 w-3.5" />
                 检查在线新版本
               </button>
-              <button
-                onClick={handleImportUpdateZip}
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-4 py-2 text-xs font-medium hover:border-[var(--nv-primary)]"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                导入本地 .zip 更新包
-              </button>
+              {isPortable && !isLinux && (
+                <button
+                  onClick={handleImportUpdateZip}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--nv-border)] px-4 py-2 text-xs font-medium hover:border-[var(--nv-primary)]"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  导入本地 .zip 更新包
+                </button>
+              )}
             </div>
             {availableUpdate && (
               <div className="rounded-2xl border border-[var(--nv-border)] bg-[var(--nv-surface-elevated)] p-4 text-xs space-y-3">
@@ -1536,7 +1581,15 @@ export function SettingsPage() {
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
-                        {installingUpdate ? "下载校验中..." : "一键下载并无损更新"}
+                        {canAutoApplyUpdate
+                          ? installingUpdate
+                            ? "下载校验中..."
+                            : "一键下载并无损更新"
+                          : availableUpdate.download_url
+                            ? isLinux
+                              ? "下载新版 .deb 安装包"
+                              : "下载新版安装程序"
+                            : "前往 Release 页面"}
                       </button>
                     )}
                   </div>

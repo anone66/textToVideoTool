@@ -1,12 +1,14 @@
 # NovelVoice Studio（有声书与漫剧工坊）v2.1
 
-简体中文小说有声化与分镜漫剧制作 Windows 11 免安装桌面工具（**Rust + Tauri v2 + React 19 Studio UI + 纯 Rust 广播级音频引擎 + WebCodecs 原生视频导出**）。
+简体中文小说有声化与分镜漫剧制作跨平台桌面工具，支持 **Windows 10/11（NSIS 安装包 + 免安装便携包）** 与 **Ubuntu amd64（`.deb` 安装包）**（**Rust + Tauri v2 + React 19 Studio UI + 纯 Rust 广播级音频引擎 + WebCodecs 原生视频导出**）。
 
-> **v2.x 核心架构**：纯 Rust 后端 + Tauri v2 桌面端，便携包体积约 **6.3 MB**，零 Python、零 Qt6、零外置 FFmpeg；不写注册表，解压即用，对 v1.x 全部 `data/` 用户数据 **100% 无损兼容**。
+> **v2.x 核心架构**：纯 Rust 后端 + Tauri v2 桌面端，零 Python、零 Qt6、零外置 FFmpeg；Windows 便携包体积约 **6.3 MB**，解压即用，对 v1.x 全部 `data/` 用户数据 **100% 无损兼容**；Windows 安装版与 Ubuntu `.deb` 自动将用户数据持久保存在系统用户数据目录，覆盖升级 100% 保留数据。
 
 ## 核心特性（v2.1.12）
 
-- **极致轻量便携（~6.3 MB）**：Windows 11 复用系统自带 WebView2，所有项目配置、SQLite 数据库、缓存与日志集中在同目录 `data/` 下。
+- **跨平台轻量交付（Windows 10/11 & Ubuntu amd64）**：
+  - **Windows 10/11**：提供 **NSIS 安装包（自动检测并引导补装 Win10 可能缺失的 WebView2）** 与 **免安装便携 ZIP（~6.3 MB）**；
+  - **Ubuntu (amd64)**：提供标准 `.deb` 安装包（适配 Ubuntu 22.04 / 24.04 / 26.04 LTS），数据独立保存于 `~/.local/share/NovelVoice/data`。
 - **纯 Rust 32-bit 浮点广播级音频引擎（`novelvoice-audio`）**：
   - `symphonia` 多格式解码（MP3 / WAV / FLAC / OGG / AAC / M4A）+ `rubato` FFT Sinc 高精度重采样（完整尾部延迟刷新）；
   - 按发声动态类型（常态 / 惨叫 / 呻吟 / 耳语）自适应气口保护与对比度保持 RMS 均衡；
@@ -42,9 +44,14 @@ cargo test
 # 构建现代 Web 前端
 cd web && npm install && npm run build && cd ..
 
-# 构建 Windows 11 便携可执行文件（需在 Windows 11 环境）
-cargo build --release --manifest-path src-tauri/Cargo.toml --bin NovelVoice --features custom-protocol
+# 打包 Ubuntu amd64 .deb 安装包（需先安装 libwebkit2gtk-4.1-dev、libgtk-3-dev、libayatana-appindicator3-dev、librsvg2-dev、patchelf）
+./scripts/build-ubuntu-deb.sh
+
+# 打包 Windows 10/11 NSIS 安装包与便携 ZIP（需在 Windows 10/11 环境执行）
+pwsh -File scripts/build-windows.ps1
 ```
+
+> **Ubuntu 安装与说明**：安装方式 `sudo apt install ./NovelVoice-Studio_<version>_amd64.deb`；核心音频母带、多角色配音、分镜生图、字幕与剪映草稿导出均全量支持；WebCodecs 直出 MP4 受限于 Linux WebKitGTK 编解码支持，建议使用「素材包 / 剪映草稿」导出或在 Windows 10/11 下直出 MP4。
 
 ## 架构目录
 

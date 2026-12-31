@@ -20,10 +20,9 @@ use novelvoice_domain::{
 };
 use novelvoice_infra::{
     ConfigStore, PortablePaths, ProxyProbeResult, ProxyTarget, ResolvedProxy, ResourceCatalog,
-    SecretStore, UpdateInfo, check_remote_update, download_update_zip, init_logging,
-    probe_proxy_endpoint, replace_file_atomic, resolve_proxy_for_target, stage_update_zip,
-    unique_temp_path, update_log_redaction_secrets, validate_safe_id,
-    write_windows_deferred_update_script,
+    SecretStore, UpdateInfo, UpdatePlatform, check_remote_update_for_platform, download_update_zip,
+    init_logging, probe_proxy_endpoint, replace_file_atomic, resolve_proxy_for_target,
+    stage_update_zip, unique_temp_path, update_log_redaction_secrets, validate_safe_id,
 };
 use novelvoice_pipeline::{
     PipelineOrchestrator, PipelineProgressSnapshot, QueueRunMeta, TaskControlGate, VisualScheduler,
@@ -50,6 +49,7 @@ use tauri_plugin_dialog::DialogExt;
 
 static QUEUE_SEQ: AtomicU64 = AtomicU64::new(1);
 static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
 const MAIN_TRAY_ID: &str = "main_tray";
 static LAST_TRAY_TOOLTIP: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
 
@@ -156,9 +156,18 @@ pub struct AppState {
 
 impl AppState {
     pub fn bootstrap() -> Self {
-        let paths = PortablePaths::resolve(None, None);
+        Self::bootstrap_with_resource_dir(None)
+    }
+
+    pub fn bootstrap_with_resource_dir(resource_dir_hint: Option<&Path>) -> Self {
+        let paths = PortablePaths::resolve_with_resource_dir(None, None, resource_dir_hint);
         let log_guard = init_logging(&paths.logs_dir());
-        let catalog = ResourceCatalog::load(paths.clone()).expect("加载 resources/ 配置失败");
+        let catalog = ResourceCatalog::load(paths.clone()).unwrap_or_else(|e| {
+            panic!(
+                "加载 resources/ 配置失败（resources_dir={}）：{e}",
+                paths.resources_dir.display()
+            )
+        });
         let config_store = ConfigStore::new(paths.clone());
         let config = config_store.load_config();
         let secrets = SecretStore::open(paths.secrets_file());
@@ -227,6 +236,7 @@ impl AppState {
 #[derive(Debug, Serialize)]
 pub struct BootstrapInfo {
     pub version: String,
+    pub platform: String,
     pub is_portable_mode: bool,
     pub data_dir: String,
     pub config: AppConfig,
@@ -266,6 +276,7 @@ fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> Result<BootstrapInfo, 
 
     Ok(BootstrapInfo {
         version: APP_VERSION.to_string(),
+        platform: std::env::consts::OS.to_string(),
         is_portable_mode: state.paths.is_portable_mode,
         data_dir: state.paths.data_dir.to_string_lossy().to_string(),
         config,
@@ -2337,9 +2348,21 @@ fn export_jianying_drafts(
 #[tauri::command]
 async fn check_update(state: State<'_, Arc<AppState>>) -> Result<UpdateInfo, String> {
     let cfg = state.config.lock().clone();
-    check_remote_update(&cfg.update_manifest_url, APP_VERSION, &cfg.proxy)
+    let platform = UpdatePlatform::detect(state.paths.is_portable_mode);
+    check_remote_update_for_platform(&cfg.update_manifest_url, APP_VERSION, &cfg.proxy, platform)
         .await
         .map_err(|e| e.to_string())
+}
+
+fn ensure_in_app_zip_update_supported(state: &AppState) -> Result<(), String> {
+    let platform = UpdatePlatform::detect(state.paths.is_portable_mode);
+    if !platform.supports_in_app_zip_update() {
+        return Err(
+            "当前为系统安装包模式（非便携版），不支持应用内 ZIP 原地覆盖；请下载新版安装包（Ubuntu .deb 或 Windows 安装程序）升级，用户数据目录将自动完整保留。"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn apply_update_zip_impl(
@@ -2347,6 +2370,7 @@ fn apply_update_zip_impl(
     state: &AppState,
     zip_path: &Path,
 ) -> Result<(bool, String), String> {
+    ensure_in_app_zip_update_supported(state)?;
     let stage_dir = tempfile::Builder::new()
         .prefix("nv_stage_")
         .tempdir()
@@ -2358,7 +2382,7 @@ fn apply_update_zip_impl(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let persisted_stage = stage_dir.keep();
-        let script = write_windows_deferred_update_script(
+        let script = novelvoice_infra::write_windows_deferred_update_script(
             &staged_root,
             &state.paths.app_root,
             std::process::id(),
@@ -2589,6 +2613,7 @@ async fn download_and_apply_update(
     download_url: String,
     sha256: String,
 ) -> Result<(bool, String), String> {
+    ensure_in_app_zip_update_supported(state.inner())?;
     let proxy_cfg = state.config.lock().proxy.clone();
     let dl_tmp = tempfile::Builder::new()
         .prefix("nv_update_dl_")
@@ -2606,6 +2631,9 @@ async fn download_and_apply_update(
 
 #[tauri::command]
 fn hide_to_tray(app: AppHandle) -> Result<(), String> {
+    if !TRAY_READY.load(Ordering::SeqCst) {
+        return Err("当前桌面环境未启用系统托盘，已取消隐藏窗口。".to_string());
+    }
     hide_main_window(&app);
     Ok(())
 }
@@ -2619,13 +2647,17 @@ fn quit_app(app: AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let state = Arc::new(AppState::bootstrap());
-    let setup_paths = state.paths.clone();
     tauri::Builder::default()
-        .manage(state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            let tauri_resource_dir = app.path().resource_dir().ok();
+            let state = Arc::new(AppState::bootstrap_with_resource_dir(
+                tauri_resource_dir.as_deref(),
+            ));
+            let setup_paths = state.paths.clone();
+            app.manage(state);
+
             let scope = app.asset_protocol_scope();
             for dir in [
                 setup_paths.projects_dir(),
@@ -2638,48 +2670,59 @@ pub fn run() {
                 }
             }
 
-            // 注册系统托盘图标与右键菜单（支持最小化到托盘 & 关闭窗口后台继续运行）
-            let show_item =
-                MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
-            let hide_item =
-                MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
-            let sep_item = PredefinedMenuItem::separator(app)?;
-            let quit_item =
-                MenuItem::with_id(app, "tray_quit", "退出程序", true, None::<&str>)?;
-            let tray_menu =
-                Menu::with_items(app, &[&show_item, &hide_item, &sep_item, &quit_item])?;
+            // 注册系统托盘图标与右键菜单（Linux 缺少 AppIndicator 扩展时优雅降级，不阻断启动）
+            let tray_result: tauri::Result<()> = (|| {
+                let show_item =
+                    MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+                let hide_item =
+                    MenuItem::with_id(app, "tray_hide", "隐藏到托盘", true, None::<&str>)?;
+                let sep_item = PredefinedMenuItem::separator(app)?;
+                let quit_item =
+                    MenuItem::with_id(app, "tray_quit", "退出程序", true, None::<&str>)?;
+                let tray_menu =
+                    Menu::with_items(app, &[&show_item, &hide_item, &sep_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
-                .menu(&tray_menu)
-                .tooltip("NovelVoice Studio · 有声书工坊")
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "tray_show" => show_main_window(app),
-                    "tray_hide" => hide_main_window(app),
-                    "tray_quit" => {
-                        FORCE_EXIT.store(true, Ordering::SeqCst);
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                    | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        show_main_window(tray.app_handle());
-                    }
-                    _ => {}
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+                let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
+                    .menu(&tray_menu)
+                    .tooltip("NovelVoice Studio · 有声书工坊")
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "tray_show" => show_main_window(app),
+                        "tray_hide" => hide_main_window(app),
+                        "tray_quit" => {
+                            FORCE_EXIT.store(true, Ordering::SeqCst);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            show_main_window(tray.app_handle());
+                        }
+                        _ => {}
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                tray_builder.build(app)?;
+                Ok(())
+            })();
+
+            match tray_result {
+                Ok(()) => TRAY_READY.store(true, Ordering::SeqCst),
+                Err(e) => {
+                    TRAY_READY.store(false, Ordering::SeqCst);
+                    tracing::warn!("初始化系统托盘失败，将禁用托盘隐藏并以常规窗口模式运行：{e}");
+                }
             }
-            tray_builder.build(app)?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2688,7 +2731,7 @@ pub fn run() {
             }
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
-                    if FORCE_EXIT.load(Ordering::SeqCst) {
+                    if FORCE_EXIT.load(Ordering::SeqCst) || !TRAY_READY.load(Ordering::SeqCst) {
                         return;
                     }
                     let close_to_tray = window
@@ -2701,7 +2744,7 @@ pub fn run() {
                     }
                 }
                 WindowEvent::Resized(_) => {
-                    if window.is_minimized().unwrap_or(false) {
+                    if TRAY_READY.load(Ordering::SeqCst) && window.is_minimized().unwrap_or(false) {
                         let minimize_to_tray = window
                             .try_state::<Arc<AppState>>()
                             .map(|s| s.config.lock().minimize_to_tray)

@@ -375,6 +375,7 @@ export interface VisualStylePreset {
 
 export interface BootstrapInfo {
   version: string;
+  platform?: string;
   is_portable_mode: boolean;
   data_dir: string;
   config: AppConfig;
@@ -761,4 +762,6 @@ export interface UpdateInfo {
   sha256: string;
   notes: string;
   html_url: string;
+  asset_name?: string;
+  can_auto_apply?: boolean;
 }

@@ -23,6 +23,35 @@ pub enum UpdateError {
     Io(#[from] io::Error),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePlatform {
+    WindowsPortable,
+    WindowsInstaller,
+    LinuxDeb,
+}
+
+impl UpdatePlatform {
+    pub fn detect(is_portable_mode: bool) -> Self {
+        #[cfg(windows)]
+        {
+            if is_portable_mode {
+                Self::WindowsPortable
+            } else {
+                Self::WindowsInstaller
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = is_portable_mode;
+            Self::LinuxDeb
+        }
+    }
+
+    pub fn supports_in_app_zip_update(self) -> bool {
+        matches!(self, Self::WindowsPortable)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -32,6 +61,105 @@ pub struct UpdateInfo {
     pub sha256: String,
     pub notes: String,
     pub html_url: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub can_auto_apply: bool,
+}
+
+pub fn select_release_asset(
+    assets: &[Value],
+    platform: UpdatePlatform,
+) -> Option<(String, String)> {
+    let parsed: Vec<(String, String, String)> = assets
+        .iter()
+        .filter_map(|asset| {
+            let raw_name = asset.get("name").and_then(Value::as_str)?.trim();
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)?
+                .trim();
+            if raw_name.is_empty() || dl.is_empty() {
+                return None;
+            }
+            let lower = raw_name.to_ascii_lowercase();
+            if lower.ends_with(".sha256") || lower.ends_with(".sig") || lower.ends_with(".asc") {
+                return None;
+            }
+            Some((raw_name.to_string(), dl.to_string(), lower))
+        })
+        .collect();
+
+    let is_other_os = |lower: &str| {
+        lower.contains("linux")
+            || lower.contains("ubuntu")
+            || lower.contains("macos")
+            || lower.contains("darwin")
+    };
+
+    match platform {
+        UpdatePlatform::WindowsPortable => {
+            let mut fallback = None;
+            for (name, dl, lower) in &parsed {
+                if !lower.ends_with(".zip") || is_other_os(lower) {
+                    continue;
+                }
+                if fallback.is_none() {
+                    fallback = Some((name.clone(), dl.clone()));
+                }
+                if lower.contains("win") || lower.contains("portable") || lower.contains("novelvoice")
+                {
+                    return Some((name.clone(), dl.clone()));
+                }
+            }
+            fallback
+        }
+        UpdatePlatform::WindowsInstaller => {
+            let mut fallback_exe = None;
+            let mut fallback_msi = None;
+            let mut fallback_zip = None;
+            for (name, dl, lower) in &parsed {
+                if is_other_os(lower) {
+                    continue;
+                }
+                if lower.ends_with(".exe") {
+                    if lower.contains("setup")
+                        || lower.contains("nsis")
+                        || lower.contains("x64")
+                        || lower.contains("win")
+                    {
+                        return Some((name.clone(), dl.clone()));
+                    }
+                    if fallback_exe.is_none() {
+                        fallback_exe = Some((name.clone(), dl.clone()));
+                    }
+                } else if lower.ends_with(".msi") && fallback_msi.is_none() {
+                    fallback_msi = Some((name.clone(), dl.clone()));
+                } else if lower.ends_with(".zip") && fallback_zip.is_none() {
+                    fallback_zip = Some((name.clone(), dl.clone()));
+                }
+            }
+            fallback_exe.or(fallback_msi).or(fallback_zip)
+        }
+        UpdatePlatform::LinuxDeb => {
+            let mut fallback_deb = None;
+            for (name, dl, lower) in &parsed {
+                if !lower.ends_with(".deb")
+                    || lower.contains("arm64")
+                    || lower.contains("aarch64")
+                {
+                    continue;
+                }
+                if lower.contains("amd64") || lower.contains("x86_64") {
+                    return Some((name.clone(), dl.clone()));
+                }
+                if fallback_deb.is_none() {
+                    fallback_deb = Some((name.clone(), dl.clone()));
+                }
+            }
+            fallback_deb
+        }
+    }
 }
 
 fn version_part_re() -> &'static Regex {
@@ -108,6 +236,21 @@ pub async fn check_remote_update(
     manifest_url: &str,
     current_version: &str,
     proxy_settings: &ProxySettings,
+) -> Result<UpdateInfo, UpdateError> {
+    check_remote_update_for_platform(
+        manifest_url,
+        current_version,
+        proxy_settings,
+        UpdatePlatform::detect(true),
+    )
+    .await
+}
+
+pub async fn check_remote_update_for_platform(
+    manifest_url: &str,
+    current_version: &str,
+    proxy_settings: &ProxySettings,
+    platform: UpdatePlatform,
 ) -> Result<UpdateInfo, UpdateError> {
     let url = normalize_update_url(manifest_url);
     let client = build_client(proxy_settings, &url)?;
@@ -186,37 +329,11 @@ pub async fn check_remote_update(
             .cloned()
             .unwrap_or_default();
 
-        let mut download_url = String::new();
-        let mut selected_name = String::new();
-        let mut fallback_url = String::new();
-        let mut fallback_name = String::new();
-
-        for asset in &assets {
-            let raw_name = asset.get("name").and_then(Value::as_str).unwrap_or("");
-            let dl = asset
-                .get("browser_download_url")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if dl.is_empty() {
-                continue;
-            }
-            let lower = raw_name.to_ascii_lowercase();
-            if lower.ends_with(".zip") {
-                if fallback_url.is_empty() {
-                    fallback_url = dl.to_string();
-                    fallback_name = raw_name.to_string();
-                }
-                if lower.contains("win") || lower.contains("portable") || lower.contains("novelvoice") {
-                    download_url = dl.to_string();
-                    selected_name = raw_name.to_string();
-                    break;
-                }
-            }
-        }
-        if download_url.is_empty() {
-            download_url = fallback_url;
-            selected_name = fallback_name;
-        }
+        let (selected_name, download_url) =
+            select_release_asset(&assets, platform).unwrap_or_default();
+        let can_auto_apply = platform.supports_in_app_zip_update()
+            && !download_url.is_empty()
+            && selected_name.to_ascii_lowercase().ends_with(".zip");
 
         let mut sha256_hex = String::new();
         if !selected_name.is_empty() {
@@ -262,6 +379,8 @@ pub async fn check_remote_update(
             sha256: sha256_hex,
             notes,
             html_url,
+            asset_name: selected_name,
+            can_auto_apply,
         });
     }
 
@@ -275,15 +394,27 @@ pub async fn check_remote_update(
     if latest.is_empty() {
         return Err(UpdateError::Message("更新清单缺少 version 字段。".to_string()));
     }
+    let download_url = obj
+        .get("download_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let asset_name = download_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let can_auto_apply = platform.supports_in_app_zip_update()
+        && !download_url.is_empty()
+        && asset_name.to_ascii_lowercase().ends_with(".zip");
     Ok(UpdateInfo {
         current_version: current_version.to_string(),
         latest_version: latest.clone(),
         has_update: is_newer_version(&latest, current_version),
-        download_url: obj
-            .get("download_url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        download_url,
         sha256: obj
             .get("sha256")
             .and_then(Value::as_str)
@@ -302,6 +433,8 @@ pub async fn check_remote_update(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        asset_name,
+        can_auto_apply,
     })
 }
 
@@ -395,6 +528,7 @@ pub async fn download_update_zip(
 
 fn is_valid_program_root(root: &Path) -> bool {
     root.join("NovelVoice.exe").is_file()
+        || root.join("NovelVoice").is_file()
         || root.join("resources").is_dir()
         || root.join("src").join("novelvoice").is_dir()
 }
@@ -910,5 +1044,50 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err_sha.to_string().contains("SHA-256"));
+    }
+
+    #[test]
+    fn selects_platform_specific_release_assets_without_cross_os_mismatch() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "NovelVoice-win64-portable.zip",
+                "browser_download_url": "https://example.com/NovelVoice-win64-portable.zip"
+            }),
+            serde_json::json!({
+                "name": "NovelVoice-win64-portable.zip.sha256",
+                "browser_download_url": "https://example.com/NovelVoice-win64-portable.zip.sha256"
+            }),
+            serde_json::json!({
+                "name": "NovelVoice Studio_2.2.0_x64-setup.exe",
+                "browser_download_url": "https://example.com/NovelVoice-setup.exe"
+            }),
+            serde_json::json!({
+                "name": "NovelVoice-Studio_2.2.0_amd64.deb",
+                "browser_download_url": "https://example.com/NovelVoice-Studio_2.2.0_amd64.deb"
+            }),
+            serde_json::json!({
+                "name": "NovelVoice-Studio_2.2.0_amd64.deb.sha256",
+                "browser_download_url": "https://example.com/NovelVoice-Studio_2.2.0_amd64.deb.sha256"
+            }),
+        ];
+
+        let win_portable = select_release_asset(&assets, UpdatePlatform::WindowsPortable).unwrap();
+        assert_eq!(win_portable.0, "NovelVoice-win64-portable.zip");
+        assert!(UpdatePlatform::WindowsPortable.supports_in_app_zip_update());
+
+        let win_inst = select_release_asset(&assets, UpdatePlatform::WindowsInstaller).unwrap();
+        assert_eq!(win_inst.0, "NovelVoice Studio_2.2.0_x64-setup.exe");
+        assert!(!UpdatePlatform::WindowsInstaller.supports_in_app_zip_update());
+
+        let linux_deb = select_release_asset(&assets, UpdatePlatform::LinuxDeb).unwrap();
+        assert_eq!(linux_deb.0, "NovelVoice-Studio_2.2.0_amd64.deb");
+        assert!(!UpdatePlatform::LinuxDeb.supports_in_app_zip_update());
+
+        // Linux client must NEVER pick a Windows .zip when no .deb exists
+        let win_only = vec![serde_json::json!({
+            "name": "NovelVoice-win64-portable.zip",
+            "browser_download_url": "https://example.com/NovelVoice-win64-portable.zip"
+        })];
+        assert!(select_release_asset(&win_only, UpdatePlatform::LinuxDeb).is_none());
     }
 }

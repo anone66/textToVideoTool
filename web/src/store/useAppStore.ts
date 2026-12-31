@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, isTauriRuntime } from "@/lib/tauri";
+import { usePlaybackStore } from "@/store/usePlaybackStore";
 import type {
   AppConfig,
   BgmTrack,
@@ -72,8 +73,6 @@ interface AppStoreState {
 
   playlist: PlaylistItem[];
   currentTrackIndex: number;
-  currentPlaybackTrackId: string | null;
-  currentPlaybackMs: number;
   playTrigger: number;
   loopMode: "list" | "single";
   playbackRate: number;
@@ -114,7 +113,6 @@ interface AppStoreState {
   playSingle: (item: PlaylistItem) => void;
   playPlaylist: (items: PlaylistItem[], startIndex?: number) => void;
   setCurrentTrackIndex: (idx: number) => void;
-  setPlaybackPosition: (trackId: string | null, timeMs: number) => void;
   toggleLoopMode: () => void;
   setPlaybackRate: (rate: number) => void;
   closePlayer: () => void;
@@ -160,8 +158,6 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   playlist: [],
   currentTrackIndex: -1,
-  currentPlaybackTrackId: null,
-  currentPlaybackMs: 0,
   playTrigger: 0,
   loopMode: "list",
   playbackRate: 1.0,
@@ -242,7 +238,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           if (u.has_update) {
             get().notify(
               "info",
-              `发现新版本 v${u.latest_version}，点击顶栏「新版本」即可一键无损更新`
+              u.can_auto_apply === false
+                ? `发现新版本 v${u.latest_version}，点击顶栏「新版本」查看更新说明并下载安装包`
+                : `发现新版本 v${u.latest_version}，点击顶栏「新版本」即可一键无损更新`
             );
           }
         })
@@ -476,18 +474,16 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   setCurrentTrackIndex: (idx) =>
     set((s) => ({ currentTrackIndex: idx, playTrigger: s.playTrigger + 1 })),
-  setPlaybackPosition: (currentPlaybackTrackId, currentPlaybackMs) =>
-    set({ currentPlaybackTrackId, currentPlaybackMs }),
   toggleLoopMode: () =>
     set((s) => ({ loopMode: s.loopMode === "list" ? "single" : "list" })),
   setPlaybackRate: (playbackRate) => set({ playbackRate }),
-  closePlayer: () =>
+  closePlayer: () => {
+    usePlaybackStore.getState().resetPlaybackPosition();
     set({
       playlist: [],
       currentTrackIndex: -1,
-      currentPlaybackTrackId: null,
-      currentPlaybackMs: 0,
-    }),
+    });
+  },
 
   notify: (kind, message) => {
     const id = toastSeq++;

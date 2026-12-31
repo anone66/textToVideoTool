@@ -14,11 +14,12 @@ import { api, openExternalUrl } from "@/lib/tauri";
 import { useAppStore } from "@/store/useAppStore";
 
 export function UpdateDialog() {
-  const { showUpdateDialog, setShowUpdateDialog, availableUpdate, notify } = useAppStore(
+  const { showUpdateDialog, setShowUpdateDialog, availableUpdate, bootstrap, notify } = useAppStore(
     useShallow((s) => ({
       showUpdateDialog: s.showUpdateDialog,
       setShowUpdateDialog: s.setShowUpdateDialog,
       availableUpdate: s.availableUpdate,
+      bootstrap: s.bootstrap,
       notify: s.notify,
     }))
   );
@@ -26,7 +27,29 @@ export function UpdateDialog() {
 
   if (!availableUpdate) return null;
 
+  const isLinux = bootstrap?.platform === "linux";
+  const canAutoApply =
+    availableUpdate.can_auto_apply ?? (Boolean(bootstrap?.is_portable_mode) && !isLinux);
+  const primaryActionLabel = canAutoApply
+    ? installing
+      ? "下载校验中..."
+      : "一键下载并无损更新"
+    : availableUpdate.download_url
+      ? isLinux
+        ? "下载新版 .deb 安装包"
+        : "下载新版安装程序"
+      : "前往 Release 页面";
+
   const handleInstallOnline = async () => {
+    if (!canAutoApply) {
+      const targetUrl = availableUpdate.download_url || availableUpdate.html_url;
+      if (targetUrl) {
+        await openExternalUrl(targetUrl);
+      } else {
+        notify("warning", "当前版本未附带可用下载链接，请前往 Release 页手动下载");
+      }
+      return;
+    }
     if (!availableUpdate.download_url) {
       if (availableUpdate.html_url) {
         await openExternalUrl(availableUpdate.html_url);
@@ -96,9 +119,33 @@ export function UpdateDialog() {
             <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-400">
               <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
               <div className="leading-relaxed">
-                无损数据更新保障：自动校验 SHA-256 完整性，并严格跳过{" "}
-                <code className="rounded bg-black/8 px-1 font-mono dark:bg-white/10">data/</code>{" "}
-                目录，项目库、DPAPI 密钥、音频缓存与 BGM 100% 完整保留。
+                {canAutoApply ? (
+                  <>
+                    无损数据更新保障：自动校验 SHA-256 完整性，并严格跳过{" "}
+                    <code className="rounded bg-black/8 px-1 font-mono dark:bg-white/10">data/</code>{" "}
+                    目录，项目库、本地密钥、音频缓存与 BGM 100% 完整保留。
+                  </>
+                ) : isLinux ? (
+                  <>
+                    Ubuntu (.deb) 升级指引：下载新版{" "}
+                    <code className="rounded bg-black/8 px-1 font-mono dark:bg-white/10">
+                      {availableUpdate.asset_name || "*.deb"}
+                    </code>{" "}
+                    后执行{" "}
+                    <code className="rounded bg-black/8 px-1 font-mono dark:bg-white/10">
+                      sudo apt install ./{availableUpdate.asset_name || "NovelVoice-Studio_amd64.deb"}
+                    </code>{" "}
+                    即可平滑升级，用户数据目录 100% 完整保留。
+                  </>
+                ) : (
+                  <>
+                    安装版升级指引：下载新版安装程序覆盖安装即可完成升级，用户数据目录（
+                    <code className="rounded bg-black/8 px-1 font-mono dark:bg-white/10">
+                      {bootstrap?.data_dir ?? "%LOCALAPPDATA%\\NovelVoice\\data"}
+                    </code>
+                    ）100% 完整保留。
+                  </>
+                )}
               </div>
             </div>
 
@@ -153,7 +200,7 @@ export function UpdateDialog() {
                   ) : (
                     <Download className="h-3.5 w-3.5" />
                   )}
-                  {installing ? "下载校验中..." : "一键下载并无损更新"}
+                  {primaryActionLabel}
                 </button>
               )}
             </div>

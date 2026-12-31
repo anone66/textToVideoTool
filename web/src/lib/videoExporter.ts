@@ -158,7 +158,9 @@ async function pickSupportedVideoConfig(width: number, height: number): Promise<
       }
     }
   }
-  throw new Error("当前系统 WebView2 不支持 H.264 WebCodecs 视频编码");
+  throw new Error(
+    "当前桌面 WebView 不支持 H.264 WebCodecs 视频编码（Ubuntu WebKitGTK 环境可能受限，建议使用「素材包 / 剪映草稿」导出或在 Windows 10/11 下直接导出 MP4）"
+  );
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -223,7 +225,9 @@ async function pickSupportedAudioConfig(
     return { encoderConfig: opusCfg, muxerCodec: "opus", workingBuffer };
   }
 
-  throw new Error("当前系统 WebView2 不支持 AAC / Opus WebCodecs 音频编码");
+  throw new Error(
+    "当前桌面 WebView 不支持 AAC / Opus WebCodecs 音频编码（Ubuntu WebKitGTK 环境可能受限，建议使用「素材包 / 剪映草稿」导出或在 Windows 10/11 下直接导出 MP4）"
+  );
 }
 
 export async function exportChapterToMp4(
@@ -235,7 +239,9 @@ export async function exportChapterToMp4(
     typeof VideoFrame === "undefined" ||
     typeof AudioData === "undefined"
   ) {
-    throw new Error("当前运行环境不支持 WebCodecs 视频编码，请确保 Windows Edge WebView2 已更新");
+    throw new Error(
+      "当前运行环境不支持 WebCodecs 视频编码（Windows 10/11 请确认 Edge WebView2 已更新；Ubuntu WebKitGTK 环境建议使用「素材包 / 剪映草稿」导出）"
+    );
   }
 
   const report = (stage: string, pct: number) => {

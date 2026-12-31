@@ -54,7 +54,8 @@ export function HomePage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">有声书项目书架</h1>
           <p className="mt-1 text-sm text-[var(--nv-text-muted)]">
-            Rust + Tauri v2 · 纯 Rust 广播级双遍 EBU R128 母带引擎 · 便携数据目录：
+            Rust + Tauri v2 · 纯 Rust 广播级双遍 EBU R128 母带引擎 ·{" "}
+            {bootstrap?.is_portable_mode === false ? "数据目录：" : "便携数据目录："}
             <span className="font-mono text-xs">{bootstrap?.data_dir ?? "./data"}</span>
           </p>
         </div>

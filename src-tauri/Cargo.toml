@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "NovelVoice Studio v2.0 Desktop (Tauri v2)"
+default-run = "NovelVoice"
 
 [lib]
 name = "novelvoice_desktop_lib"

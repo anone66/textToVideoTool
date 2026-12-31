@@ -90,20 +90,112 @@ fn is_writable_dir(path: &Path) -> bool {
     true
 }
 
-fn detect_app_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            if dir.join("resources").is_dir() {
-                return dir.to_path_buf();
+fn has_valid_resources(dir: &Path) -> bool {
+    dir.join("config").join("fish_models.json").is_file()
+}
+
+#[cfg(unix)]
+fn is_unix_system_install_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some("/bin" | "/sbin" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin" | "/usr/local/sbin")
+    ) || path.starts_with("/usr/")
+        || path.starts_with("/opt/")
+}
+
+fn is_system_install_layout(app_root: &Path, resources_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if is_unix_system_install_dir(app_root) {
+            return true;
+        }
+        if has_valid_resources(resources_dir) && !resources_dir.starts_with(app_root) {
+            return true;
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        let _ = resources_dir;
+        // NSIS 安装版在安装目录生成 uninstall.exe；便携版不含卸载程序
+        app_root.join("uninstall.exe").is_file()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (app_root, resources_dir);
+        false
+    }
+}
+
+fn detect_resources_dir(app_root: &Path, resource_dir_hint: Option<&Path>) -> PathBuf {
+    if let Some(hint) = resource_dir_hint {
+        let nested = hint.join("resources");
+        if has_valid_resources(&nested) {
+            return canonicalize_clean(&nested);
+        }
+        if has_valid_resources(hint) {
+            return canonicalize_clean(hint);
+        }
+    }
+
+    let local = app_root.join("resources");
+    if has_valid_resources(&local) {
+        return local;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut prefixes: Vec<PathBuf> = Vec::new();
+        if let Some(parent) = app_root.parent() {
+            prefixes.push(parent.to_path_buf());
+        }
+        for fixed in ["/usr", "/usr/local"] {
+            let p = PathBuf::from(fixed);
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
             }
-            // 开发态：target/debug/NovelVoice -> 上溯找 resources/
-            for ancestor in dir.ancestors() {
-                if ancestor.join("resources").is_dir() {
-                    return ancestor.to_path_buf();
+        }
+        const APP_RESOURCE_DIRS: &[&str] = &[
+            "NovelVoice Studio",
+            "novelvoice-studio",
+            "novelvoice-desktop",
+            "NovelVoice",
+        ];
+        for prefix in prefixes {
+            for base in ["lib", "share"] {
+                for name in APP_RESOURCE_DIRS {
+                    let cand_nested = prefix.join(base).join(name).join("resources");
+                    if has_valid_resources(&cand_nested) {
+                        return canonicalize_clean(&cand_nested);
+                    }
+                    let cand_direct = prefix.join(base).join(name);
+                    if has_valid_resources(&cand_direct) {
+                        return canonicalize_clean(&cand_direct);
+                    }
                 }
             }
+        }
+    }
+
+    local
+}
+
+fn detect_app_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        if has_valid_resources(&dir.join("resources")) || dir.join("resources").is_dir() {
             return dir.to_path_buf();
         }
+        // 开发态：target/debug/NovelVoice -> 上溯找 resources/
+        for ancestor in dir.ancestors() {
+            if has_valid_resources(&ancestor.join("resources")) || ancestor.join("resources").is_dir()
+            {
+                return ancestor.to_path_buf();
+            }
+        }
+        return dir.to_path_buf();
+    }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
@@ -117,11 +209,19 @@ pub struct PortablePaths {
 
 impl PortablePaths {
     pub fn resolve(base_dir: Option<&Path>, force_data_dir: Option<&Path>) -> Self {
+        Self::resolve_with_resource_dir(base_dir, force_data_dir, None)
+    }
+
+    pub fn resolve_with_resource_dir(
+        base_dir: Option<&Path>,
+        force_data_dir: Option<&Path>,
+        resource_dir_hint: Option<&Path>,
+    ) -> Self {
         let app_root = base_dir
             .map(Path::to_path_buf)
             .unwrap_or_else(detect_app_root);
         let app_root = canonicalize_clean(&app_root);
-        let resources_dir = app_root.join("resources");
+        let resources_dir = detect_resources_dir(&app_root, resource_dir_hint);
 
         let paths = if let Some(forced) = force_data_dir {
             let _ = fs::create_dir_all(forced);
@@ -134,7 +234,8 @@ impl PortablePaths {
             }
         } else {
             let portable_data = app_root.join("data");
-            if is_writable_dir(&portable_data) {
+            let allow_portable = !is_system_install_layout(&app_root, &resources_dir);
+            if allow_portable && is_writable_dir(&portable_data) {
                 Self {
                     app_root,
                     resources_dir,
@@ -144,13 +245,16 @@ impl PortablePaths {
             } else {
                 let fallback_root = if cfg!(windows) {
                     std::env::var_os("LOCALAPPDATA")
+                        .filter(|v| !v.is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."))
                 } else {
                     std::env::var_os("XDG_DATA_HOME")
+                        .filter(|v| !v.is_empty())
                         .map(PathBuf::from)
                         .or_else(|| {
                             std::env::var_os("HOME")
+                                .filter(|v| !v.is_empty())
                                 .map(|h| PathBuf::from(h).join(".local/share"))
                         })
                         .unwrap_or_else(|| PathBuf::from("."))
@@ -263,6 +367,7 @@ impl PortablePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[test]
     fn validate_safe_id_rejects_traversal_and_abs_paths() {
@@ -272,5 +377,88 @@ mod tests {
         assert!(validate_safe_id("/tmp/evil", "project_id").is_err());
         assert!(validate_safe_id("a\\b", "project_id").is_err());
         assert!(validate_safe_id("bad id", "project_id").is_err());
+    }
+
+    #[test]
+    fn resolve_keeps_portable_mode_for_writable_app_dir_with_local_resources() {
+        let tmp = TempDir::new().unwrap();
+        let res_cfg = tmp.path().join("resources").join("config");
+        fs::create_dir_all(&res_cfg).unwrap();
+        fs::write(res_cfg.join("fish_models.json"), r#"{"models":[]}"#).unwrap();
+
+        let paths = PortablePaths::resolve_with_resource_dir(Some(tmp.path()), None, None);
+        assert!(paths.is_portable_mode);
+        assert_eq!(paths.resources_dir, canonicalize_clean(&tmp.path().join("resources")));
+        assert_eq!(paths.data_dir, canonicalize_clean(&tmp.path().join("data")));
+    }
+
+    #[test]
+    fn resolve_finds_bundled_resources_from_tauri_resource_dir_hint() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let bundled_root = tmp.path().join("lib").join("NovelVoice Studio");
+        let bundled_cfg = bundled_root.join("resources").join("config");
+        let user_data = tmp.path().join("user_data");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&bundled_cfg).unwrap();
+        fs::write(bundled_cfg.join("fish_models.json"), r#"{"models":[]}"#).unwrap();
+
+        let paths = PortablePaths::resolve_with_resource_dir(
+            Some(&bin_dir),
+            Some(&user_data),
+            Some(&bundled_root),
+        );
+        assert_eq!(
+            paths.resources_dir,
+            canonicalize_clean(&bundled_root.join("resources"))
+        );
+        assert_eq!(paths.data_dir, canonicalize_clean(&user_data));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_disables_portable_mode_when_resources_live_outside_app_root() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("usr_bin");
+        let lib_dir = tmp.path().join("usr_lib").join("NovelVoice Studio");
+        let res_cfg = lib_dir.join("resources").join("config");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&res_cfg).unwrap();
+        fs::write(res_cfg.join("fish_models.json"), r#"{"models":[]}"#).unwrap();
+
+        let paths = PortablePaths::resolve_with_resource_dir(Some(&bin_dir), None, Some(&lib_dir));
+        assert!(!paths.is_portable_mode);
+        assert!(!paths.data_dir.starts_with(&bin_dir));
+        assert_eq!(
+            paths.resources_dir,
+            canonicalize_clean(&lib_dir.join("resources"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_resources_dir_discovers_unix_lib_layout_without_hint() {
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let res_cfg = tmp
+            .path()
+            .join("lib")
+            .join("NovelVoice Studio")
+            .join("resources")
+            .join("config");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&res_cfg).unwrap();
+        fs::write(res_cfg.join("fish_models.json"), r#"{"models":[]}"#).unwrap();
+
+        let detected = detect_resources_dir(&bin_dir, None);
+        assert_eq!(
+            detected,
+            canonicalize_clean(
+                &tmp.path()
+                    .join("lib")
+                    .join("NovelVoice Studio")
+                    .join("resources")
+            )
+        );
     }
 }

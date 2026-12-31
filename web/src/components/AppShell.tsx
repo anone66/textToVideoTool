@@ -58,6 +58,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     activeQueueId,
     toggleTheme,
     bootstrap,
+    notify,
   } = useAppStore(
     useShallow((s) => ({
       nav: s.nav,
@@ -79,6 +80,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       activeQueueId: s.activeQueueId,
       toggleTheme: s.toggleTheme,
       bootstrap: s.bootstrap,
+      notify: s.notify,
     }))
   );
 
@@ -175,7 +177,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           </button>
 
           <button
-            onClick={() => void api.hideToTray()}
+            onClick={() => void api.hideToTray().catch((err) => notify("warning", String(err)))}
             title="最小化到系统托盘（后台任务继续运行，点击托盘图标可随时恢复）"
             className="flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--nv-border)] text-[var(--nv-text-muted)] transition hover:bg-[var(--nv-canvas)] hover:text-[var(--nv-text)]"
           >
