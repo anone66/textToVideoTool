@@ -2309,14 +2309,14 @@ async fn run_chapter_visuals(
             })),
         )
         .await;
-    let final_state = if summary.failed > 0 && summary.generated + summary.cached == 0 {
+    let final_state = if summary.failed_shots > 0 && summary.done_shots == 0 {
         "failed"
     } else {
         "done"
     };
-    let completed = summary.generated + summary.cached;
-    let denom = summary.total.max(total_shots);
-    let final_pct = if summary.failed == 0 {
+    let completed = summary.done_shots;
+    let denom = summary.total_shots.max(total_shots);
+    let final_pct = if summary.failed_shots == 0 {
         100
     } else if denom > 0 {
         ((completed as f64 / denom as f64) * 100.0).round() as u32
