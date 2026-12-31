@@ -588,6 +588,7 @@ export interface PipelineProgressSnapshot {
   llm_chunks_done: number;
   llm_chunks_total: number;
   llm_inflight: number;
+  llm_concurrency?: number;
   llm_prompt_tokens: number;
   llm_cached_tokens: number;
   llm_completion_tokens: number;

@@ -10,10 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::control::TaskControlGate;
+use crate::control::{ConcurrencyLimiter, TaskControlGate};
 use crate::llm_client::{ChatMessage, LlmCallMeta, LlmClient, LlmError};
 use crate::storyboard::{VisualTriggerItem, build_shots_from_visual_triggers};
 
@@ -884,7 +883,7 @@ impl NovelAnnotator {
         prev_chapter_tail: &str,
         auto_confirm_new_roles: bool,
         enable_on_demand_visual: bool,
-        llm_semaphore: Arc<Semaphore>,
+        llm_limiter: Arc<ConcurrencyLimiter>,
         control_gate: Option<Arc<TaskControlGate>>,
         on_chunk_progress: Option<ChunkProgressHook>,
     ) -> Result<AnnotationResult, LlmError> {
@@ -954,7 +953,7 @@ impl NovelAnnotator {
         for (idx0, (batch, before_ctx, after_ctx)) in batch_specs.iter().cloned().enumerate() {
             let b_idx = idx0 + 1;
             let client = Arc::clone(&llm_client);
-            let sem = Arc::clone(&llm_semaphore);
+            let limiter = Arc::clone(&llm_limiter);
             let sys_p = Arc::clone(&system_prompt);
             let rb = Arc::clone(&role_bible);
             let prev_ctx = Arc::clone(&prev_context);
@@ -991,41 +990,12 @@ impl NovelAnnotator {
                     if pending.is_empty() {
                         break;
                     }
-                    // 每次发起请求前均经过门控：暂停态立刻挂起，中止态立刻退出
-                    let permit = loop {
-                        if let Some(gate) = &gate_opt
-                            && !gate.wait_if_paused(&ch_id).await {
-                                was_cancelled = true;
-                                break None;
-                            }
-                        let acquired = if let Some(gate) = &gate_opt {
-                            tokio::select! {
-                                _ = gate.wait_cancelled(&ch_id) => {
-                                    was_cancelled = true;
-                                    None
-                                }
-                                p = sem.acquire() => Some(p.expect("semaphore closed"))
-                            }
-                        } else {
-                            Some(sem.acquire().await.expect("semaphore closed"))
-                        };
-                        let Some(p) = acquired else {
-                            break None;
-                        };
-                        if let Some(gate) = &gate_opt {
-                            if gate.is_cancelled(&ch_id) {
-                                drop(p);
-                                was_cancelled = true;
-                                break None;
-                            }
-                            if gate.is_paused(&ch_id) {
-                                drop(p);
-                                continue;
-                            }
-                        }
-                        break Some(p);
-                    };
-                    let Some(_permit) = permit else {
+                    // 每次发起请求前均经过门控与动态并发限流器：暂停态立刻挂起，中止态立刻退出，热调上限实时生效
+                    let Some(_permit) = limiter
+                        .acquire_with_gate(gate_opt.as_deref(), &ch_id)
+                        .await
+                    else {
+                        was_cancelled = true;
                         break;
                     };
 

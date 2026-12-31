@@ -130,6 +130,7 @@ export function SettingsPage() {
   );
   const [tab, setTab] = useState<SettingsTab>("audio");
   const [draft, setDraft] = useState<AppConfig | null>(config);
+  const [llmConcurrencyInput, setLlmConcurrencyInput] = useState<string>("");
   const [llmKey, setLlmKey] = useState("");
   const [imageKey, setImageKey] = useState("");
   const [fishKey, setFishKey] = useState("");
@@ -153,6 +154,17 @@ export function SettingsPage() {
   useEffect(() => {
     setTestMsg("");
   }, [tab]);
+
+  const draftActiveProfile = draft
+    ? (draft.llm_profiles.find((p) => p.id === draft.active_llm_profile_id) ??
+      draft.llm_profiles[0])
+    : undefined;
+
+  useEffect(() => {
+    if (draftActiveProfile) {
+      setLlmConcurrencyInput(String(Math.max(1, draftActiveProfile.concurrency || 1)));
+    }
+  }, [draftActiveProfile?.id, draftActiveProfile?.concurrency]);
 
   if (!draft) {
     return (
@@ -218,6 +230,7 @@ export function SettingsPage() {
   const updateProfile = (patch: Partial<typeof activeProfile>) => {
     setDraft({
       ...draft,
+      active_llm_profile_id: activeProfile.id,
       llm_profiles: draft.llm_profiles.map((p) =>
         p.id === activeProfile.id ? { ...p, ...patch } : p
       ),
@@ -268,7 +281,21 @@ export function SettingsPage() {
   };
 
   const persistAllSettings = async () => {
-    await saveConfig(draft);
+    const parsedConc = Math.floor(Number(llmConcurrencyInput));
+    const clampedConc =
+      Number.isFinite(parsedConc) && parsedConc >= 1
+        ? Math.min(64, parsedConc)
+        : Math.max(1, Math.min(64, activeProfile.concurrency || 1));
+    setLlmConcurrencyInput(String(clampedConc));
+    const normalizedDraft: AppConfig = {
+      ...draft,
+      active_llm_profile_id: activeProfile.id,
+      llm_profiles: draft.llm_profiles.map((p) =>
+        p.id === activeProfile.id ? { ...p, concurrency: clampedConc } : p
+      ),
+    };
+    setDraft(normalizedDraft);
+    await saveConfig(normalizedDraft);
     if (llmKey.trim()) {
       const has = await api.setSecret(activeProfile.secret_key_name, llmKey.trim());
       markSecretConfigured(activeProfile.secret_key_name, has);
@@ -901,15 +928,32 @@ export function SettingsPage() {
               </label>
 
               <label className="space-y-1.5 text-xs">
-                <span className="font-medium text-[var(--nv-text-muted)]">批注并发数</span>
+                <span className="font-medium text-[var(--nv-text-muted)]">
+                  LLM 并发数（1~64，保存后实时生效）
+                </span>
                 <input
                   type="number"
                   min={1}
-                  max={16}
-                  value={activeProfile.concurrency}
-                  onChange={(e) =>
-                    updateProfile({ concurrency: Math.max(1, Number(e.target.value) || 1) })
-                  }
+                  max={64}
+                  value={llmConcurrencyInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setLlmConcurrencyInput(raw);
+                    if (raw.trim() === "") return;
+                    const parsed = Math.floor(Number(raw));
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      updateProfile({ concurrency: Math.min(64, parsed) });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Math.floor(Number(llmConcurrencyInput));
+                    const clamped =
+                      Number.isFinite(parsed) && parsed >= 1 ? Math.min(64, parsed) : 1;
+                    setLlmConcurrencyInput(String(clamped));
+                    if (clamped !== activeProfile.concurrency) {
+                      updateProfile({ concurrency: clamped });
+                    }
+                  }}
                   className="w-full rounded-xl border border-[var(--nv-border)] bg-[var(--nv-canvas)] px-3 py-2 text-sm outline-none focus:border-[var(--nv-primary)]"
                 />
               </label>

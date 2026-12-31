@@ -337,3 +337,215 @@ impl Drop for InflightGuard {
         self.gate.fire_change();
     }
 }
+
+struct LimiterState {
+    active: usize,
+    max_concurrency: usize,
+}
+
+/// 支持运行中热更新并发上限的 RAII 异步并发限流器（供多阶段、多队列共享同一 LLM 并发池）。
+pub struct ConcurrencyLimiter {
+    state: Mutex<LimiterState>,
+    notify: Notify,
+}
+
+impl ConcurrencyLimiter {
+    pub fn new(max_concurrency: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(LimiterState {
+                active: 0,
+                max_concurrency: max_concurrency.max(1),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.state.lock().max_concurrency
+    }
+
+    pub fn active(&self) -> usize {
+        self.state.lock().active
+    }
+
+    /// 热更新最大并发数：调大时立即唤醒所有等待任务；调小时不再放行新任务，待已在途任务自然释放。
+    pub fn set_max_concurrency(&self, next: usize) {
+        let clamped = next.max(1);
+        let changed = {
+            let mut st = self.state.lock();
+            if st.max_concurrency == clamped {
+                false
+            } else {
+                st.max_concurrency = clamped;
+                true
+            }
+        };
+        if changed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub async fn acquire(self: &Arc<Self>) -> ConcurrencyPermit {
+        loop {
+            // 先注册并激活 waiter，再检查可用槽位，避免释放或热调上限时的 lost-wakeup 竞态
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut st = self.state.lock();
+                if st.active < st.max_concurrency {
+                    st.active += 1;
+                    return ConcurrencyPermit {
+                        limiter: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// 结合两级 `TaskControlGate` 申请并发许可：暂停时挂起不占槽位，取消时立即返回 `None`。
+    pub async fn acquire_with_gate(
+        self: &Arc<Self>,
+        gate: Option<&TaskControlGate>,
+        chapter_id: &str,
+    ) -> Option<ConcurrencyPermit> {
+        loop {
+            if let Some(g) = gate
+                && !g.wait_if_paused(chapter_id).await
+            {
+                return None;
+            }
+            let acquired = if let Some(g) = gate {
+                tokio::select! {
+                    _ = g.wait_cancelled(chapter_id) => None,
+                    p = self.acquire() => Some(p),
+                }
+            } else {
+                Some(self.acquire().await)
+            };
+            let permit = acquired?;
+            if let Some(g) = gate {
+                if g.is_cancelled(chapter_id) {
+                    drop(permit);
+                    return None;
+                }
+                if g.is_paused(chapter_id) {
+                    drop(permit);
+                    continue;
+                }
+            }
+            return Some(permit);
+        }
+    }
+}
+
+pub struct ConcurrencyPermit {
+    limiter: Arc<ConcurrencyLimiter>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        {
+            let mut st = self.limiter.state.lock();
+            st.active = st.active.saturating_sub(1);
+        }
+        self.limiter.notify.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn concurrency_limiter_enforces_exact_cap_and_reaches_full_parallelism() {
+        let limiter = ConcurrencyLimiter::new(4);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let lim = Arc::clone(&limiter);
+            let act = Arc::clone(&active);
+            let pk = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let _permit = lim.acquire().await;
+                let now = act.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                act.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(limiter.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrency_limiter_hot_updates_limit_up_and_down() {
+        let limiter = ConcurrencyLimiter::new(1);
+        let p1 = limiter.acquire().await;
+        assert_eq!(limiter.active(), 1);
+
+        // 在上限为 1 时，第二个任务必须阻塞等待
+        let lim2 = Arc::clone(&limiter);
+        let acquired_second = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&acquired_second);
+        let waiter = tokio::spawn(async move {
+            let _p2 = lim2.acquire().await;
+            flag.store(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(acquired_second.load(Ordering::SeqCst), 0);
+
+        // 运行中热调大至 3：等待中的任务应立即被唤醒并拿到许可
+        limiter.set_max_concurrency(3);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(acquired_second.load(Ordering::SeqCst), 1);
+
+        // 热调小至 1：即使当前 active >= 1，也不应再放行新任务，直到已有许可全部归还
+        limiter.set_max_concurrency(1);
+        let lim3 = Arc::clone(&limiter);
+        let third = tokio::spawn(async move {
+            let _p3 = lim3.acquire().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!third.is_finished());
+
+        drop(p1);
+        waiter.await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), third)
+            .await
+            .expect("third task should acquire once active drops below new limit")
+            .unwrap();
+        assert_eq!(limiter.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrency_limiter_respects_cancel_while_waiting() {
+        let limiter = ConcurrencyLimiter::new(1);
+        let gate = TaskControlGate::new(None);
+        let _hold = limiter.acquire().await;
+
+        let lim = Arc::clone(&limiter);
+        let g = Arc::clone(&gate);
+        let task = tokio::spawn(async move { lim.acquire_with_gate(Some(&g), "ch_1").await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!task.is_finished());
+
+        gate.request_cancel_chapter("ch_1");
+        let res = tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("waiter should wake immediately on cancel")
+            .unwrap();
+        assert!(res.is_none());
+    }
+}

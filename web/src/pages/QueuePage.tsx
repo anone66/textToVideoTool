@@ -417,8 +417,9 @@ export function QueuePage() {
             </div>
             <div className="mt-1.5 flex items-center justify-between text-[11px] tabular-nums">
               <span className="text-[var(--nv-text-muted)]">
-                在途：{snap?.llm_inflight ?? 0} · 章节 {snap?.annotate_done_chapters ?? 0}/
-                {snap?.annotate_total_chapters ?? 0}
+                在途：{snap?.llm_inflight ?? 0}
+                {(snap?.llm_concurrency ?? 0) > 0 ? ` / ${snap?.llm_concurrency}` : ""} · 章节{" "}
+                {snap?.annotate_done_chapters ?? 0}/{snap?.annotate_total_chapters ?? 0}
               </span>
               <span className="font-semibold text-[var(--nv-primary)]">
                 {formatCompact(snap?.llm_total_tokens ?? 0)} tok

@@ -339,7 +339,7 @@ fn build_pipeline_stages(snap: &PipelineProgressSnapshot, task_state: &str) -> V
         total: snap.llm_chunks_total,
         unit: "块".to_string(),
         inflight: snap.llm_inflight,
-        concurrency: 0,
+        concurrency: snap.llm_concurrency,
         active: true,
     });
 
@@ -560,7 +560,12 @@ fn merge_stages_across_tasks(tasks: &[TrayTaskProgress]) -> Vec<TrayStageProgres
         let done: usize = items.iter().map(|s| s.done).sum();
         let total: usize = items.iter().map(|s| s.total).sum();
         let inflight: usize = items.iter().map(|s| s.inflight).sum();
-        let concurrency: usize = items.iter().map(|s| s.concurrency).sum();
+        // LLM 并发池在所有队列间全局共享，聚合上限取 max 避免按队列数重复叠加
+        let concurrency: usize = if key == "llm" {
+            items.iter().map(|s| s.concurrency).max().unwrap_or(0)
+        } else {
+            items.iter().map(|s| s.concurrency).sum()
+        };
         let status = merge_stage_status(items.iter().map(|s| s.status.as_str()));
         let percent = if total > 0 && !first.unit.is_empty() {
             pct_ratio(done, total)
@@ -830,7 +835,11 @@ pub fn format_linux_tray_menu_lines(summary: &TrayProgressSummary) -> Vec<String
                 line.push_str(&format!(" · 并行 {}", st.inflight));
             }
         } else if st.inflight > 0 {
-            line.push_str(&format!(" · 在途 {}", st.inflight));
+            if st.concurrency > 0 {
+                line.push_str(&format!(" · 在途 {}/{}", st.inflight, st.concurrency));
+            } else {
+                line.push_str(&format!(" · 在途 {}", st.inflight));
+            }
         }
         lines.push(line);
     }
@@ -1433,5 +1442,44 @@ mod tests {
         });
         assert!(nx >= -1920 + 8 && nx + 320 <= -60 - 8);
         assert!(ny >= 8 && ny + 280 <= 1080 - 8);
+    }
+
+    #[test]
+    fn llm_concurrency_surfaces_and_aggregates_as_shared_pool_max() {
+        let mut q1 = sample_sensitive_queue("q_1", "书A", "批A", "第1章", "running", 40);
+        q1.llm_inflight = 2;
+        q1.llm_concurrency = 4;
+
+        let mut q2 = sample_sensitive_queue("q_2", "书B", "批B", "第2章", "running", 20);
+        q2.llm_inflight = 2;
+        q2.llm_concurrency = 4;
+
+        let summary = aggregate_tray_progress(
+            &[
+                TrayQueueInput {
+                    snapshot: &q1,
+                    finished_seq: 0,
+                },
+                TrayQueueInput {
+                    snapshot: &q2,
+                    finished_seq: 0,
+                },
+            ],
+            &[],
+        );
+
+        let llm_stage = summary
+            .aggregate_stages
+            .iter()
+            .find(|s| s.key == "llm")
+            .expect("llm aggregate stage present");
+        assert_eq!(llm_stage.inflight, 4);
+        assert_eq!(llm_stage.concurrency, 4, "共享全局 LLM 并发池上限不应按队列数翻倍");
+
+        let menu_lines = format_linux_tray_menu_lines(&summary).join("\n");
+        assert!(
+            menu_lines.contains("在途 4/4"),
+            "Linux 托盘菜单应展示 LLM 在途 4/4，实际：{menu_lines}"
+        );
     }
 }

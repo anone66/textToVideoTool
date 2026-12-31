@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Semaphore;
 
-use crate::control::TaskControlGate;
+use crate::control::{ConcurrencyLimiter, TaskControlGate};
 use crate::scheduler::{SynthesisScheduler, SynthesisSummary};
 use crate::visual_scheduler::VisualScheduler;
 
@@ -82,6 +82,8 @@ pub struct PipelineProgressSnapshot {
     pub llm_chunks_done: usize,
     pub llm_chunks_total: usize,
     pub llm_inflight: usize,
+    #[serde(default)]
+    pub llm_concurrency: usize,
     pub llm_prompt_tokens: i64,
     pub llm_cached_tokens: i64,
     pub llm_completion_tokens: i64,
@@ -220,6 +222,7 @@ pub struct PipelineOrchestrator {
     pub config: AppConfig,
     pub bgm_tracks: Vec<BgmTrack>,
     pub llm_client: Option<Arc<LlmClient>>,
+    pub llm_limiter: Option<Arc<ConcurrencyLimiter>>,
     pub fish_client: Option<Arc<FishAudioClient>>,
     pub image_client: Option<Arc<ImageClient>>,
     pub image_client_error: Option<String>,
@@ -301,6 +304,16 @@ impl PipelineOrchestrator {
         let active_export_slots = export_concurrency.min(chapters.len().max(1));
         let per_chapter_export_threads = (export_threads / active_export_slots).max(1);
 
+        let llm_conc_fallback = self
+            .llm_client
+            .as_ref()
+            .map(|c| c.profile.concurrency.max(1))
+            .unwrap_or(2);
+        let llm_limiter = self
+            .llm_limiter
+            .clone()
+            .unwrap_or_else(|| ConcurrencyLimiter::new(llm_conc_fallback));
+
         let emit_snapshot = {
             let chapters_meta: Vec<(String, i32, String)> = chapters
                 .iter()
@@ -310,7 +323,8 @@ impl PipelineOrchestrator {
             let usage_totals = Arc::clone(&usage_totals);
             let role_state = Arc::clone(&role_state);
             let gate = Arc::clone(&control_gate);
-            let finished_flag = Arc::clone(&finished_flag);
+            let finished_for_send = Arc::clone(&finished_flag);
+            let finished_for_sched = Arc::clone(&finished_flag);
             let wf = workflow_mode.as_str().to_string();
             let hook = on_snapshot.clone();
             let q_id = queue_meta.queue_id.clone();
@@ -320,28 +334,23 @@ impl PipelineOrchestrator {
             let b_title = book.title.clone();
             let visual_enabled = book.enable_visual_pipeline;
             let exp_conc = export_concurrency;
+            let llm_lim_for_snap = Arc::clone(&llm_limiter);
 
-            let last_emit = Arc::new(Mutex::new((
-                std::time::Instant::now() - std::time::Duration::from_secs(1),
-                String::new(),
-            )));
-            Arc::new(move || {
+            struct EmitThrottle {
+                last_emit: std::time::Instant,
+                last_state: String,
+                pending_flush: bool,
+            }
+
+            let throttle = Arc::new(Mutex::new(EmitThrottle {
+                last_emit: std::time::Instant::now() - std::time::Duration::from_secs(1),
+                last_state: String::new(),
+                pending_flush: false,
+            }));
+
+            let send_now: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let Some(cb) = &hook else { return };
-                let is_finished = finished_flag.load(Ordering::SeqCst);
-                let q_state_probe = gate.queue_control_state();
-                {
-                    let mut le = last_emit.lock();
-                    let state_changed = le.1 != q_state_probe;
-                    if !is_finished
-                        && !state_changed
-                        && le.0.elapsed() < std::time::Duration::from_millis(50)
-                    {
-                        return;
-                    }
-                    le.0 = std::time::Instant::now();
-                    le.1 = q_state_probe.to_string();
-                }
-
+                let is_finished = finished_for_send.load(Ordering::SeqCst);
                 let (ch_rows, done, failed, cancelled, review_waiting, annot_done, synth_done, export_done, llm_chunks_done, llm_chunks_total, synth_clips_done, synth_clips_total, score_sum, u, re_st, re_det) = {
                     let tr_map = tracks.lock();
                     let u = usage_totals.lock().clone();
@@ -559,6 +568,7 @@ impl PipelineOrchestrator {
                     llm_chunks_done,
                     llm_chunks_total,
                     llm_inflight: gate.llm_inflight(),
+                    llm_concurrency: llm_lim_for_snap.max_concurrency(),
                     llm_prompt_tokens: u.llm_prompt_tokens,
                     llm_cached_tokens: u.llm_cached_tokens,
                     llm_completion_tokens: u.llm_completion_tokens,
@@ -577,6 +587,69 @@ impl PipelineOrchestrator {
                     inflight_requests: gate.global_inflight(),
                     chapters: ch_rows,
                 });
+            });
+
+            let gate_for_sched = Arc::clone(&control_gate);
+            Arc::new(move || {
+                let is_finished = finished_for_sched.load(Ordering::SeqCst);
+                let q_state_probe = gate_for_sched.queue_control_state();
+                let mut wait_for_flush: Option<std::time::Duration> = None;
+                let should_send_now = {
+                    let mut st = throttle.lock();
+                    let state_changed = st.last_state != q_state_probe;
+                    let elapsed = st.last_emit.elapsed();
+                    if is_finished
+                        || state_changed
+                        || elapsed >= std::time::Duration::from_millis(50)
+                    {
+                        st.last_emit = std::time::Instant::now();
+                        st.last_state = q_state_probe.to_string();
+                        st.pending_flush = false;
+                        true
+                    } else {
+                        if !st.pending_flush {
+                            st.pending_flush = true;
+                            wait_for_flush =
+                                Some(std::time::Duration::from_millis(50).saturating_sub(elapsed));
+                        }
+                        false
+                    }
+                };
+
+                if should_send_now {
+                    send_now();
+                } else if let Some(wait) = wait_for_flush {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let th = Arc::clone(&throttle);
+                        let sn = Arc::clone(&send_now);
+                        let gate_flush = Arc::clone(&gate_for_sched);
+                        let fin_flush = Arc::clone(&finished_for_sched);
+                        rt.spawn(async move {
+                            tokio::time::sleep(wait).await;
+                            let do_flush = {
+                                let mut st = th.lock();
+                                if st.pending_flush && !fin_flush.load(Ordering::SeqCst) {
+                                    st.pending_flush = false;
+                                    st.last_emit = std::time::Instant::now();
+                                    st.last_state = gate_flush.queue_control_state().to_string();
+                                    true
+                                } else {
+                                    st.pending_flush = false;
+                                    false
+                                }
+                            };
+                            if do_flush && !fin_flush.load(Ordering::SeqCst) {
+                                sn();
+                            }
+                        });
+                    } else {
+                        let mut st = throttle.lock();
+                        st.pending_flush = false;
+                        st.last_emit = std::time::Instant::now();
+                        drop(st);
+                        send_now();
+                    }
+                }
             })
         };
 
@@ -593,16 +666,23 @@ impl PipelineOrchestrator {
                 let annotator =
                     NovelAnnotator::new(self.catalog.clone(), self.config.annotation.clone());
                 let sample: Vec<Chapter> = chapters.iter().take(3).cloned().collect();
-                match annotator
-                    .extract_characters(
-                        &sample,
-                        &existing_chars,
-                        llm,
-                        12000,
-                        Some(Arc::clone(&control_gate)),
-                    )
+                let extract_res = if let Some(_role_permit) = llm_limiter
+                    .acquire_with_gate(Some(control_gate.as_ref()), "")
                     .await
                 {
+                    annotator
+                        .extract_characters(
+                            &sample,
+                            &existing_chars,
+                            llm,
+                            12000,
+                            Some(Arc::clone(&control_gate)),
+                        )
+                        .await
+                } else {
+                    Err(novelvoice_core::LlmError::new("任务已中止", None, false))
+                };
+                match extract_res {
                     Ok((new_chars, logs)) => {
                         for ch in &new_chars {
                             let _ = self.repo.upsert_character(ch, false);
@@ -631,13 +711,6 @@ impl PipelineOrchestrator {
                 emit_snapshot();
             }
 
-        let llm_conc = self
-            .llm_client
-            .as_ref()
-            .map(|c| c.profile.concurrency.max(1))
-            .unwrap_or(2);
-        let llm_sem = Arc::new(Semaphore::new(llm_conc));
-
         let synth_scheduler = self.fish_client.as_ref().map(|fc| {
             Arc::new(SynthesisScheduler::new(
                 Arc::clone(&self.repo),
@@ -659,7 +732,7 @@ impl PipelineOrchestrator {
             let tr_map = Arc::clone(&tracks);
             let u_tot = Arc::clone(&usage_totals);
             let emit = Arc::clone(&emit_snapshot);
-            let llm_s = Arc::clone(&llm_sem);
+            let llm_lim = Arc::clone(&llm_limiter);
             let synth_s = synth_scheduler.clone();
             let fish_lim = fish_limiter.clone();
             let exp_sem = Arc::clone(&export_sem);
@@ -779,7 +852,7 @@ impl PipelineOrchestrator {
                             "",
                             true,
                             false,
-                            llm_s,
+                            Arc::clone(&llm_lim),
                             Some(Arc::clone(&gate)),
                             Some(Arc::new(move |done, total, p_tok, c_tok, out_tok| {
                                 {
@@ -1274,6 +1347,7 @@ impl PipelineOrchestrator {
                                                     &chars_all,
                                                     Some(&ch_timeline),
                                                     &llm,
+                                                    Some(Arc::clone(&llm_lim)),
                                                     Some(Arc::clone(&gate)),
                                                     None,
                                                 )

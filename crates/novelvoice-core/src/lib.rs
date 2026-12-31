@@ -15,7 +15,9 @@ pub use annotator::{
     AnnotationResult, ChunkProgressHook, NovelAnnotator, normalize_vocal_intensity,
     sanitize_inline_tags, sanitize_vocal_tts_script, strip_allowed_inline_tags, validate_verbatim,
 };
-pub use control::{InflightGuard, InflightKind, TaskControlGate};
+pub use control::{
+    ConcurrencyLimiter, ConcurrencyPermit, InflightGuard, InflightKind, TaskControlGate,
+};
 pub use fish_client::{
     FishAudioClient, FishError, FishErrorKind, FishRequestEvent, FishRequestHook, FishRouteHook,
     FishVoiceModel, SynthesizeRequest,

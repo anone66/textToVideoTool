@@ -315,7 +315,9 @@ function StageRow({ stage }: { stage: TrayStageProgress }) {
           : `并行 ${stage.inflight}`
         : null
       : stage.inflight > 0
-        ? `在途 ${stage.inflight}`
+        ? stage.concurrency > 0
+          ? `在途 ${stage.inflight}/${stage.concurrency}`
+          : `在途 ${stage.inflight}`
         : null;
 
   return (

@@ -837,7 +837,7 @@ impl FishAudioClient {
         let t0 = Instant::now();
         let audio = self
             .synthesize(&SynthesizeRequest {
-                text: "测试".to_string(),
+                text: "好".to_string(),
                 step_label: "连通性测试".to_string(),
                 attempt: 1,
                 max_attempts: 1,
@@ -1022,6 +1022,65 @@ mod tests {
         assert!(reqs[0].starts_with("POST /v1/tts HTTP/1.1"));
         assert!(reqs[0].to_ascii_lowercase().contains("accept-encoding: identity"));
         assert!(reqs[1].to_ascii_lowercase().contains("connection: close"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_connection_uses_short_few_byte_text() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_body = Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured_body);
+
+        let srv = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some((_, body)) = raw.split_once("\r\n\r\n") {
+                    *captured_srv.lock() = body.to_string();
+                }
+                let body = b"ID3ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        let catalog = ResourceCatalog::load(paths).unwrap();
+        let settings = FishSettings {
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let proxy = ProxySettings {
+            mode: "direct".to_string(),
+            ..Default::default()
+        };
+        let client =
+            FishAudioClient::new("test-key".to_string(), settings, catalog, proxy, None, None)
+                .unwrap();
+
+        let (ok, _msg) = client.test_connection().await.expect("test_connection should succeed");
+        assert!(ok);
+        let parsed: Value = serde_json::from_str(&captured_body.lock()).expect("valid JSON body");
+        let text = parsed["text"].as_str().unwrap_or("");
+        assert_eq!(text, "好");
+        assert!(text.len() <= 6, "连通性测试文本应仅占几个字节，当前为 {} 字节", text.len());
 
         srv.abort();
     }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::control::TaskControlGate;
+use crate::control::{ConcurrencyLimiter, TaskControlGate};
 use crate::llm_client::{ChatMessage, LlmCallMeta, LlmClient, LlmError};
 use crate::renderer::extract_paragraph_key;
 
@@ -775,6 +775,7 @@ impl StoryboardDirector {
         characters: &[Character],
         timeline: Option<&ChapterTimeline>,
         llm_client: &LlmClient,
+        llm_limiter: Option<Arc<ConcurrencyLimiter>>,
         control_gate: Option<Arc<TaskControlGate>>,
         on_progress: Option<StoryboardChunkHook>,
     ) -> Result<StoryboardPlanResult, LlmError> {
@@ -969,6 +970,32 @@ impl StoryboardDirector {
             // 若 LLM 首次误返回空 shots 数组，自动纠偏重试 1 次，确保产出真正详尽的全文分镜
             let mut final_data = json!({ "shots": [] });
             for attempt in 0..2u32 {
+                let _permit = if let Some(limiter) = &llm_limiter {
+                    match limiter
+                        .acquire_with_gate(control_gate.as_deref(), &chapter.id)
+                        .await
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            return Ok(StoryboardPlanResult {
+                                shots: all_shots,
+                                usage_logs,
+                                cancelled: true,
+                            });
+                        }
+                    }
+                } else {
+                    if let Some(gate) = &control_gate
+                        && !gate.wait_if_paused(&chapter.id).await
+                    {
+                        return Ok(StoryboardPlanResult {
+                            shots: all_shots,
+                            usage_logs,
+                            cancelled: true,
+                        });
+                    }
+                    None
+                };
                 let _inflight = control_gate
                     .as_ref()
                     .map(|g| g.track_llm_inflight(&chapter.id));
@@ -989,6 +1016,8 @@ impl StoryboardDirector {
                 let (data, resp) = if let Some(gate) = &control_gate {
                     tokio::select! {
                         _ = gate.wait_cancelled(&chapter.id) => {
+                            drop(_inflight);
+                            drop(_permit);
                             return Ok(StoryboardPlanResult {
                                 shots: all_shots,
                                 usage_logs,
@@ -1001,6 +1030,7 @@ impl StoryboardDirector {
                     llm_client.chat_json(&messages, None, call_meta).await?
                 };
                 drop(_inflight);
+                drop(_permit);
 
                 usage_logs.push(UsageLog {
                     provider: "llm".to_string(),
@@ -1266,5 +1296,123 @@ mod tests {
         );
         assert_eq!(fallback_shots.len(), 1);
         assert_eq!(fallback_shots[0].segment_ids.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn plan_chapter_respects_shared_llm_concurrency_limiter() {
+        use novelvoice_domain::{LlmProfile, ProxySettings};
+        use novelvoice_infra::PortablePaths;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let act_srv = Arc::clone(&active);
+        let pk_srv = Arc::clone(&peak);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let act = Arc::clone(&act_srv);
+                let pk = Arc::clone(&pk_srv);
+                tokio::spawn(async move {
+                    let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 16384];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    let content = json!({
+                        "shots": [{
+                            "start_index": 1,
+                            "scene_id": "sc_001",
+                            "location": "街道",
+                            "time_weather": "晴",
+                            "shot_type": "中景",
+                            "character_ids": [],
+                            "use_prev_scene_ref": false,
+                            "visual_prompt": "阳光洒落在青石板街道上"
+                        }]
+                    })
+                    .to_string();
+                    let body = json!({
+                        "model": "mock-llm",
+                        "choices": [{ "message": { "content": content } }],
+                        "usage": { "prompt_tokens": 10, "completion_tokens": 10 }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    act.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let paths = PortablePaths::resolve(Some(&root), Some(&root.join("data")));
+        let catalog = ResourceCatalog::load(paths).unwrap();
+        let profile = LlmProfile {
+            base_url: format!("http://{addr}/v1"),
+            model: "mock-llm".to_string(),
+            concurrency: 2,
+            ..Default::default()
+        };
+        let proxy = ProxySettings {
+            mode: "none".to_string(),
+            ..Default::default()
+        };
+        let llm = Arc::new(LlmClient::new(profile, String::new(), catalog.clone(), proxy, None, None).unwrap());
+        let limiter = ConcurrencyLimiter::new(2);
+        let book = Book::default();
+        let mut handles = Vec::new();
+        for idx in 1..=5 {
+            let dir = StoryboardDirector::new(catalog.clone());
+            let b = book.clone();
+            let cli = Arc::clone(&llm);
+            let lim = Arc::clone(&limiter);
+            handles.push(tokio::spawn(async move {
+                let ch = Chapter {
+                    id: format!("ch_{idx}"),
+                    chapter_index: idx,
+                    title: format!("第{idx}章"),
+                    ..Default::default()
+                };
+                let segs = vec![Segment {
+                    id: format!("ch_{idx}-p1-s1"),
+                    chapter_id: ch.id.clone(),
+                    raw_text: "晴日里的街道人声鼎沸。".to_string(),
+                    speaker_id: "narrator".to_string(),
+                    ..Default::default()
+                }];
+                dir.plan_chapter(&b, &ch, &segs, &[], None, &cli, Some(lim), None, None)
+                    .await
+                    .expect("plan_chapter should succeed")
+            }));
+        }
+        for h in handles {
+            let res = h.await.unwrap();
+            assert!(!res.shots.is_empty());
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "多章并发分镜规划必须受共享 LLM 并发上限 2 约束"
+        );
+        srv.abort();
     }
 }

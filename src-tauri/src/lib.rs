@@ -27,8 +27,8 @@ use novelvoice_infra::{
     stage_update_zip, unique_temp_path, update_log_redaction_secrets, validate_safe_id,
 };
 use novelvoice_pipeline::{
-    BackgroundJobKind, BackgroundJobRecord, PipelineOrchestrator, PipelineProgressSnapshot,
-    QueueRunMeta, TaskControlGate, VisualScheduler, VisualSummary,
+    BackgroundJobKind, BackgroundJobRecord, ConcurrencyLimiter, PipelineOrchestrator,
+    PipelineProgressSnapshot, QueueRunMeta, TaskControlGate, VisualScheduler, VisualSummary,
 };
 use novelvoice_storage::{
     ClipCache, ClipCacheKeyInput, ImageCache, ProjectManager, ProjectRepository, UsageSummary,
@@ -90,6 +90,7 @@ pub struct AppState {
     pub repos: Mutex<HashMap<String, Arc<ProjectRepository>>>,
     pub queues: Mutex<BTreeMap<String, QueueRuntime>>,
     pub queue_order: Mutex<Vec<String>>,
+    pub llm_limiter: Arc<ConcurrencyLimiter>,
     pub bg_jobs: Mutex<BTreeMap<String, BackgroundJobRecord>>,
     pub tray_popover: Mutex<tray::TrayPopoverController>,
     pub llm_traces: Mutex<Vec<LlmRequestEvent>>,
@@ -115,6 +116,7 @@ impl AppState {
         });
         let config_store = ConfigStore::new(paths.clone());
         let config = config_store.load_config();
+        let initial_llm_conc = config.active_llm_profile().concurrency.max(1);
         let secrets = SecretStore::open(paths.secrets_file());
         update_log_redaction_secrets(secrets.all_values_for_masking());
         Self {
@@ -127,6 +129,7 @@ impl AppState {
             repos: Mutex::new(HashMap::new()),
             queues: Mutex::new(BTreeMap::new()),
             queue_order: Mutex::new(Vec::new()),
+            llm_limiter: ConcurrencyLimiter::new(initial_llm_conc),
             bg_jobs: Mutex::new(BTreeMap::new()),
             tray_popover: Mutex::new(tray::TrayPopoverController::default()),
             llm_traces: Mutex::new(Vec::new()),
@@ -250,7 +253,24 @@ fn save_config(
         .config_store
         .save_config(&config)
         .map_err(|e| e.to_string())?;
+    let next_llm_conc = config.active_llm_profile().concurrency.max(1);
     *state.config.lock() = config.clone();
+    // 立即热更新全局共享 LLM 并发上限，运行中的队列与等待任务立刻生效
+    state.llm_limiter.set_max_concurrency(next_llm_conc);
+    let updated_snaps: Vec<PipelineProgressSnapshot> = {
+        let mut qs = state.queues.lock();
+        let mut snaps = Vec::new();
+        for rt in qs.values_mut() {
+            if rt.snapshot.is_running && rt.snapshot.llm_concurrency != next_llm_conc {
+                rt.snapshot.llm_concurrency = next_llm_conc;
+                snaps.push(rt.snapshot.clone());
+            }
+        }
+        snaps
+    };
+    for snap in updated_snaps {
+        let _ = app.emit("pipeline:progress", &snap);
+    }
     tray::sync_tray_state(&app, state.inner());
     Ok(config)
 }
@@ -702,7 +722,7 @@ async fn audition_voice(
     let mut display_name = payload.voice_name.unwrap_or_default().trim().to_string();
     let mut from_fallback_pool = false;
     let mut model = cfg.fish.model.clone();
-    let mut default_text = "夜色深沉，微风拂过青石板路，远处的灯火在雨幕中轻轻摇曳。".to_string();
+    let default_text = "你好".to_string();
 
     if let Ok((book, repo)) = state.open_active_repo() {
         if !book.fish_model.is_empty() {
@@ -719,12 +739,6 @@ async fn audition_voice(
             if let Some(ch) = chars.iter().find(|c| c.id == cid) {
                 if display_name.is_empty() {
                     display_name = ch.name.clone();
-                }
-                if ch.id != "narrator" {
-                    default_text = format!(
-                        "你好，我是{}，这是当前的配音试听效果，听听语速和语气是否合适。",
-                        ch.name
-                    );
                 }
                 let saved_va = assignments.get(&ch.id);
                 if payload.speed.is_none() {
@@ -1199,6 +1213,8 @@ async fn start_pipeline(
 
     let cfg = state.config.lock().clone();
     let profile = cfg.active_llm_profile();
+    let llm_conc = profile.concurrency.max(1);
+    state.llm_limiter.set_max_concurrency(llm_conc);
     let llm_key = state.secrets.lock().get(&profile.secret_key_name);
     let fish_key = state.secrets.lock().get(&cfg.fish.secret_key_name);
 
@@ -1291,6 +1307,7 @@ async fn start_pipeline(
         config: cfg,
         bgm_tracks,
         llm_client,
+        llm_limiter: Some(Arc::clone(&state.llm_limiter)),
         fish_client,
         image_client,
         image_client_error,
@@ -1311,6 +1328,7 @@ async fn start_pipeline(
         annotate_total_chapters: selected_chapters.len(),
         synth_total_chapters: selected_chapters.len(),
         export_total_chapters: selected_chapters.len(),
+        llm_concurrency: llm_conc,
         summary_text: format!("正在启动队列：{label}"),
         queue_state: "running".to_string(),
         ..Default::default()
@@ -1369,11 +1387,24 @@ async fn start_pipeline(
                 gate,
                 q_meta,
                 Some(Arc::new(move |snap| {
-                    if let Some(rt) = state_for_snap.queues.lock().get_mut(&qid_for_snap) {
-                        rt.snapshot = snap.clone();
+                    let applied = {
+                        let mut qs = state_for_snap.queues.lock();
+                        if let Some(rt) = qs.get_mut(&qid_for_snap) {
+                            // 终态守卫：防止延迟尾帧在队列收尾完成后覆写已结束状态
+                            if rt.finished_seq != 0 {
+                                false
+                            } else {
+                                rt.snapshot = snap.clone();
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if applied {
+                        let _ = app_for_snap.emit("pipeline:progress", &snap);
+                        tray::sync_tray_state(&app_for_snap, &state_for_snap);
                     }
-                    let _ = app_for_snap.emit("pipeline:progress", &snap);
-                    tray::sync_tray_state(&app_for_snap, &state_for_snap);
                 })),
             )
             .await;
@@ -1828,10 +1859,12 @@ async fn extract_missing_appearances(
     let llm = build_llm_client_for_app(&app, state.inner(), Some(&book.llm_profile_id))?;
     let annot_cfg = state.config.lock().annotation.clone();
     let annotator = NovelAnnotator::new(state.catalog.clone(), annot_cfg);
+    let _llm_permit = state.llm_limiter.acquire().await;
     let (map, logs) = annotator
         .extract_missing_appearances(&chapters, &missing, &llm, 12000, None)
         .await
         .map_err(|e| e.to_string())?;
+    drop(_llm_permit);
     for ul in &logs {
         let _ = repo.add_usage_log(ul);
     }
@@ -2040,6 +2073,7 @@ async fn plan_chapter_storyboard(
             &chars,
             timeline.as_ref(),
             &llm,
+            Some(Arc::clone(&state.llm_limiter)),
             None,
             None,
         )
@@ -2258,6 +2292,7 @@ async fn run_chapter_visuals(
                 &chars,
                 timeline.as_ref(),
                 &llm,
+                Some(Arc::clone(&state.llm_limiter)),
                 None,
                 None,
             )
