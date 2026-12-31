@@ -180,9 +180,9 @@ jobs:
           dpkg-deb --info "$DEB_OUT"
           echo "=== .deb contents check ==="
           CONTENTS=$(dpkg-deb --contents "$DEB_OUT")
-          echo "$CONTENTS" | head -n 40
-          echo "$CONTENTS" | grep -q '/usr/bin/NovelVoice'
-          echo "$CONTENTS" | grep -q 'resources/config/fish_models.json'
+          printf '%s\n' "$CONTENTS" | head -n 40 || true
+          grep -qE '(^|[[:space:]./])usr/bin/NovelVoice([[:space:]]|$)' <<< "$CONTENTS"
+          grep -qF 'resources/config/fish_models.json' <<< "$CONTENTS"
 
           (cd dist && sha256sum "$DEB_NAME" > "${DEB_NAME}.sha256")
           echo "Ubuntu .deb ready: $DEB_OUT ($(du -h "$DEB_OUT" | cut -f1))"

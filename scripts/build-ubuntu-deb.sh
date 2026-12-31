@@ -50,8 +50,8 @@ cp -f "$DEB_SRC" "$DEB_OUT"
 
 echo "==> 校验 .deb 包内容..."
 CONTENTS="$(dpkg-deb --contents "$DEB_OUT")"
-echo "$CONTENTS" | grep -q '/usr/bin/NovelVoice'
-echo "$CONTENTS" | grep -q 'resources/config/fish_models.json'
+grep -qE '(^|[[:space:]./])usr/bin/NovelVoice([[:space:]]|$)' <<< "$CONTENTS"
+grep -qF 'resources/config/fish_models.json' <<< "$CONTENTS"
 
 (cd dist && sha256sum "$DEB_NAME" > "${DEB_NAME}.sha256")
 echo "完成：$DEB_OUT ($(du -h "$DEB_OUT" | cut -f1))"
